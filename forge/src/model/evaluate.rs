@@ -18,7 +18,14 @@ pub fn train_evaluate(
     y_test: &[f32],
 ) -> Result<EvaluationReport, ForgeError> {
     model.fit(x_train, y_train)?;
+    evaluate(model, x_test, y_test)
+}
 
+pub fn evaluate(
+    model: &dyn Model,
+    x_test: &[Vec<f32>],
+    y_test: &[f32],
+) -> Result<EvaluationReport, ForgeError> {
     let y_pred = model.predict(x_test)?;
 
     Ok(EvaluationReport {
@@ -88,7 +95,10 @@ mod tests {
 
         // y_test = [17, 19, 21]
         for (pred, expected) in report.predictions.iter().zip(y_test.iter()) {
-            assert!((pred - expected).abs() < 1e-3, "{pred} au lieu de {expected}");
+            assert!(
+                (pred - expected).abs() < 1e-3,
+                "{pred} au lieu de {expected}"
+            );
         }
     }
 

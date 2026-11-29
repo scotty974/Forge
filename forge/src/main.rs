@@ -1,12 +1,7 @@
 use std::fs::File;
 
 use ml::{
-    error::error::ForgeError,
-    linear::multiple_linear::MultipleLinearRegression,
-    model::{evaluate::train_evaluate, model::Model},
-    plot::plotter::{plot_loss, plot_predictions},
-    preprocessing::scaler::StandardScaler,
-    utils::split::train_test_split,
+    error::error::ForgeError, linear::multiple_linear::MultipleLinearRegression, model::{callback::Control, evaluate::evaluate, model::Model}, plot::plotter::{plot_loss, plot_predictions}, preprocessing::scaler::StandardScaler, utils::split::train_test_split,
 };
 
 fn main() -> Result<(), ForgeError> {
@@ -25,7 +20,13 @@ fn main() -> Result<(), ForgeError> {
 
     // 4. Entraînement et évaluation
     let mut model = MultipleLinearRegression::new(0.005, 100_000).with_tolerance(1e-6);
-    let result = train_evaluate(&mut model, &x_train_scaled, &y_train, &x_test_scaled, &y_test)?;
+    model.fit_with_callback(&x_train_scaled, &y_train, &mut |info|{
+        if info.epoch % 1000 == 0 {
+            println!("epoch {:>6} | loss {:.4}", info.epoch, info.loss);
+        }
+        Control::Continue
+    })?;
+    let result = evaluate(&model, &x_test_scaled, &y_test)?;
 
 
         // 5. Résultats
@@ -39,12 +40,8 @@ fn main() -> Result<(), ForgeError> {
     println!("R2  (test)         : {:.4}", result.r2);
     println!("MAE (test)         : {:.4}", result.mae);
 
-    // 6. Graphiques
-    plot_loss(loss)?;
-    plot_predictions(&y_test, &result.predictions)?;
-    println!("\nGraphiques : result/loss_graph.png, result/predictions_graph.png");
 
-    // 7. Graphiques
+    // 76 Graphiques
     plot_loss(model.loss_history())?;
     println!("\nCourbe de loss : result/loss_graph.png");
     plot_predictions(&y_test, &result.predictions)?;

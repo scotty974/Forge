@@ -1,5 +1,10 @@
 use crate::{
-    error::error::ForgeError, metrics::error::mse::mean_squared_error, model::model::Model,
+    error::error::ForgeError,
+    metrics::error::mse::mean_squared_error,
+    model::{
+        callback::{Control, EpochInfo},
+        model::Model,
+    },
 };
 
 pub struct MultipleLinearRegression {
@@ -47,6 +52,10 @@ impl Model for MultipleLinearRegression {
         "Multiple Linear Regression"
     }
 
+    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
+        self.fit_with_callback(x, y, &mut |_| Control::Continue)
+    }
+
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
         let mut pred: Vec<f32> = Vec::new();
 
@@ -70,7 +79,12 @@ impl Model for MultipleLinearRegression {
         Ok(pred)
     }
 
-    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
+    fn fit_with_callback(
+        &mut self,
+        x: &[Vec<f32>],
+        y: &[f32],
+        callback: &mut dyn FnMut(EpochInfo) -> Control,
+    ) -> Result<(), ForgeError> {
         if x.is_empty() {
             return Err(ForgeError::EmptyData {
                 context: "MultipleLinearRegression::fit",
@@ -105,15 +119,19 @@ impl Model for MultipleLinearRegression {
                 let gradient = 2.0 * sum / n_samples as f32;
                 self.weights[j] -= self.lr * gradient;
             }
-            let mse = mean_squared_error(y, &predict)?;
-            if !mse.is_finite() {
-                return Err(ForgeError::Diverged { epoch });
-            }
             let mean_error: f32 = errors.iter().sum::<f32>() / errors.len() as f32;
             let gradient_b = 2.0 * mean_error;
 
             self.bias -= self.lr * gradient_b;
+
+            let mse = mean_squared_error(y, &predict)?;
+            if !mse.is_finite() {
+                return Err(ForgeError::Diverged { epoch });
+            }
             self.loss_history.push(mse);
+            if matches!(callback(EpochInfo { epoch, loss: mse }), Control::Stop) {
+                break;
+            }
             if let Some(tol) = self.tol {
                 let n = self.loss_history.len();
                 if n >= 2 {

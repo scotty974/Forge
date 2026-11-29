@@ -1,4 +1,8 @@
-use crate::{error::error::ForgeError, model::model::Model, utils::calcul_linear::get_coefficient};
+use crate::{
+    error::error::ForgeError,
+    model::model::Model,
+    utils::calcul_linear::get_coefficient,
+};
 
 pub struct LinearRegression {
     weights: f32,
@@ -27,7 +31,11 @@ impl Model for LinearRegression {
         "Linear Regression"
     }
 
-    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
+    fn fit(
+        &mut self,
+        x: &[Vec<f32>],
+        y: &[f32],
+    ) -> Result<(), ForgeError> {
         let mut x_row = Vec::new();
         for row in x {
             if row.len() != 1 {
