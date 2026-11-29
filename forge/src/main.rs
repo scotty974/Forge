@@ -1,6 +1,7 @@
 use std::fs::File;
 
 use ml::{
+    model::model::Model,
     error::error::ForgeError,
     linear::multiple_linear::MultipleLinearRegression, metrics::error::{mae::mae, r2::r2}, plot::plotter::{plot_loss, plot_predictions}, preprocessing::scaler::StandardScaler, utils::split::train_test_split,
 };

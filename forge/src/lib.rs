@@ -5,3 +5,4 @@ pub mod preprocessing;
 pub mod plot;
 pub mod bench;
 pub mod error;
+pub mod model;

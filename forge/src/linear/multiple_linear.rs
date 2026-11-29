@@ -1,4 +1,6 @@
-use crate::{error::error::ForgeError, metrics::error::mse::mean_squared_error};
+use crate::{
+    error::error::ForgeError, metrics::error::mse::mean_squared_error, model::model::Model,
+};
 
 pub struct MultipleLinearRegression {
     weights: Vec<f32>,
@@ -22,7 +24,30 @@ impl MultipleLinearRegression {
         }
     }
 
-    pub fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+    pub fn with_tolerance(mut self, tol: f32) -> Self {
+        self.tol = Some(tol);
+        self
+    }
+
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+
+    pub fn bias(&self) -> f32 {
+        self.bias
+    }
+
+    pub fn loss_history(&self) -> &[f32] {
+        &self.loss_history
+    }
+}
+
+impl Model for MultipleLinearRegression {
+    fn name(&self) -> &'static str {
+        "Multiple Linear Regression"
+    }
+
+    fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
         let mut pred: Vec<f32> = Vec::new();
 
         for item in x {
@@ -45,7 +70,7 @@ impl MultipleLinearRegression {
         Ok(pred)
     }
 
-    pub fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
+    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
         if x.is_empty() {
             return Err(ForgeError::EmptyData {
                 context: "MultipleLinearRegression::fit",
@@ -100,22 +125,6 @@ impl MultipleLinearRegression {
             }
         }
         Ok(())
-    }
-    pub fn with_tolerance(mut self, tol: f32) -> Self {
-        self.tol = Some(tol);
-        self
-    }
-
-    pub fn weights(&self) -> &[f32] {
-        &self.weights
-    }
-
-    pub fn bias(&self) -> f32 {
-        self.bias
-    }
-
-    pub fn loss_history(&self) -> &[f32] {
-        &self.loss_history
     }
 }
 
