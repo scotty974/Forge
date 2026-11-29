@@ -16,6 +16,8 @@ pub enum ForgeError {
     ConstantTarget {context :&'static str},
     Csv(csv::Error),
     Plot(String),
+    UnknowColumn {context:&'static str, name:String},
+    DuplicateColumn {context:&'static str, name:String}
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -37,6 +39,8 @@ impl fmt::Display for ForgeError{
             ForgeError::Csv(e) => write!(f, "CSV error : {e}"),
             ForgeError::Plot(e) => write!(f, "plot error : {e}"),
             ForgeError::InvalidParameter { context, name, value, expected } => write!(f, "{context} : invalid {name} ({value}), expected {expected}"),
+            ForgeError::UnknowColumn { context, name } => write!(f, "{context} : {name}"),
+            ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}")
         }
     }
 }
