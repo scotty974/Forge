@@ -45,9 +45,8 @@ impl Pipeline {
                 id,
             })
     }
-
-    pub fn connect(
-        &mut self,
+    pub fn check_link(
+        &self,
         from: NodeId,
         from_port: &str,
         to: NodeId,
@@ -83,7 +82,18 @@ impl Pipeline {
                 found: out_port.value_type.name(),
             });
         }
+        Ok(())
+    }
 
+    pub fn connect(
+        &mut self,
+        from: NodeId,
+        from_port: &str,
+        to: NodeId,
+        to_port: &str,
+    ) -> Result<(), ForgeError> {
+
+        self.check_link(from, from_port, to, to_port)?;
         if self
             .links
             .iter()
@@ -105,13 +115,11 @@ impl Pipeline {
         Ok(())
     }
 
-
-
-    pub fn nodes(&self) -> &[Node]{
+    pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }
 
-    pub fn links(&self) -> &[Link]{
+    pub fn links(&self) -> &[Link] {
         &self.links
     }
 }
@@ -121,15 +129,22 @@ mod tests {
     use crate::pipelines::block::{DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
 
     fn load() -> BlockKind {
-        BlockKind::LoadCsv { path: "data.csv".to_string() }
+        BlockKind::LoadCsv {
+            path: "data.csv".to_string(),
+        }
     }
 
     fn split_target() -> BlockKind {
-        BlockKind::SplitTarget { target: "y".to_string() }
+        BlockKind::SplitTarget {
+            target: "y".to_string(),
+        }
     }
 
     fn train_test_split() -> BlockKind {
-        BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) }
+        BlockKind::TrainTestSplit {
+            test_size: 0.2,
+            seed: Some(42),
+        }
     }
 
     // ---------- add_blocks / node ----------
@@ -204,7 +219,11 @@ mod tests {
         let split = p.add_blocks(split_target());
         let tts = p.add_blocks(train_test_split());
         let scaler = p.add_blocks(BlockKind::StandardScale);
-        let reg = p.add_blocks(BlockKind::MultipleLinearRegression { lr: 0.005, epochs: 1_000, tol: None });
+        let reg = p.add_blocks(BlockKind::MultipleLinearRegression {
+            lr: 0.005,
+            epochs: 1_000,
+            tol: None,
+        });
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();
@@ -219,7 +238,14 @@ mod tests {
         p.connect(tts, Y_TEST, eval, Y).unwrap();
 
         assert_eq!(p.links().len(), 10);
-        assert!(p.node(eval).unwrap().kind.outputs().iter().any(|port| port.name == REPORT));
+        assert!(
+            p.node(eval)
+                .unwrap()
+                .kind
+                .outputs()
+                .iter()
+                .any(|port| port.name == REPORT)
+        );
     }
 
     // ---------- connect : erreurs ----------

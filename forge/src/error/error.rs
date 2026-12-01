@@ -22,7 +22,8 @@ pub enum ForgeError {
     MissingInput {context:&'static str, port:String},
     UnknowNode { context: &'static str, id: usize },
     UnknowPort { context: &'static str, node : usize, port: String },
-    InputAlreadyConnected { context: &'static str, node : usize, port: String }
+    InputAlreadyConnected { context: &'static str, node : usize, port: String },
+    Cycle { context: &'static str }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -50,7 +51,8 @@ impl fmt::Display for ForgeError{
             ForgeError::MissingInput { context, port } => write!(f, "{context}"),
             ForgeError::UnknowNode { context, id } => write!(f, "{context} : {id}"),
             ForgeError::UnknowPort { context, node, port } => write!(f, "{context} : {node}-{port}"),
-            ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}")
+            ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}"),
+            ForgeError::Cycle { context } => write!(f, "{context}")
         }
     }
 }
