@@ -52,3 +52,225 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
 
     Ok(shop)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input_treat::loader::load_csv,
+        linear::multiple_linear::MultipleLinearRegression,
+        model::{evaluate::evaluate, model::Model},
+        pipelines::block::{
+            BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN,
+        },
+        preprocessing::scaler::StandardScaler,
+        utils::split::train_test_split,
+    };
+
+    // Écrit un CSV y = 3x + 2 sur 20 points dans le dossier temporaire.
+    // Un nom de fichier par test : les tests tournent en parallèle.
+    fn write_csv(name: &str) -> String {
+        let mut content = String::from("x,y\n");
+        for i in 0..20 {
+            let x = i as f32;
+            content.push_str(&format!("{},{}\n", x, 3.0 * x + 2.0));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn multiple_regression() -> BlockKind {
+        BlockKind::MultipleLinearRegression {
+            lr: 0.05,
+            epochs: 5_000,
+            tol: None,
+        }
+    }
+
+    // Le pipeline complet : chargement, cible, split, scaler, régression, évaluation.
+    // Renvoie le pipeline et l'identifiant du bloc Evaluate.
+    fn build(path: String, regression: BlockKind) -> (Pipeline, NodeId) {
+        let mut p = Pipeline::new();
+        let load = p.add_blocks(BlockKind::LoadCsv { path });
+        let split = p.add_blocks(BlockKind::SplitTarget {
+            target: "y".to_string(),
+        });
+        let tts = p.add_blocks(BlockKind::TrainTestSplit {
+            test_size: 0.2,
+            seed: Some(42),
+        });
+        let scaler = p.add_blocks(BlockKind::StandardScale);
+        let reg = p.add_blocks(regression);
+        let eval = p.add_blocks(BlockKind::Evaluate);
+
+        p.connect(load, DATASET, split, DATASET).unwrap();
+        p.connect(split, X, tts, X).unwrap();
+        p.connect(split, Y, tts, Y).unwrap();
+        p.connect(tts, X_TRAIN, scaler, X_TRAIN).unwrap();
+        p.connect(tts, X_TEST, scaler, X_TEST).unwrap();
+        p.connect(scaler, X_TRAIN, reg, X).unwrap();
+        p.connect(tts, Y_TRAIN, reg, Y).unwrap();
+        p.connect(reg, MODEL, eval, MODEL).unwrap();
+        p.connect(scaler, X_TEST, eval, X).unwrap();
+        p.connect(tts, Y_TEST, eval, Y).unwrap();
+
+        (p, eval)
+    }
+
+    fn r2_of(shop: &HashMap<(NodeId, String), Value>, eval: NodeId) -> f32 {
+        shop.get(&(eval, REPORT.to_string()))
+            .expect("rapport absent du magasin")
+            .as_report()
+            .unwrap()
+            .r2
+    }
+
+    // ---------- exécution complète ----------
+
+    #[test]
+    fn execute_full_pipeline_with_simple_regression() {
+        let path = write_csv("forge_exec_simple.csv");
+        let (p, eval) = build(path, BlockKind::SimpleLinearRegression);
+
+        let shop = execute(&p).unwrap();
+
+        let r2 = r2_of(&shop, eval);
+        assert!(r2 > 0.999, "R2 = {r2}");
+    }
+
+    #[test]
+    fn execute_full_pipeline_with_multiple_regression() {
+        let path = write_csv("forge_exec_multiple.csv");
+        let (p, eval) = build(path, multiple_regression());
+
+        let shop = execute(&p).unwrap();
+
+        let r2 = r2_of(&shop, eval);
+        assert!(r2 > 0.999, "R2 = {r2}");
+    }
+
+    #[test]
+    fn execute_gives_same_r2_as_calling_functions_by_hand() {
+        let path = write_csv("forge_exec_by_hand.csv");
+
+        // à la main, comme dans le main
+        let dataset = load_csv(&path).unwrap();
+        let (x, y) = dataset.split_target("y").unwrap();
+        let (x_train, x_test, y_train, y_test) = train_test_split(&x, &y, 0.2, Some(42)).unwrap();
+        let mut scaler = StandardScaler::new();
+        scaler.fit(&x_train).unwrap();
+        let x_train = scaler.transform(&x_train).unwrap();
+        let x_test = scaler.transform(&x_test).unwrap();
+        let mut model = MultipleLinearRegression::new(0.05, 5_000);
+        model.fit(&x_train, &y_train).unwrap();
+        let by_hand = evaluate(&model, &x_test, &y_test).unwrap().r2;
+
+        // avec le pipeline
+        let (p, eval) = build(path, multiple_regression());
+        let shop = execute(&p).unwrap();
+        let by_pipeline = r2_of(&shop, eval);
+
+        assert!(
+            (by_hand - by_pipeline).abs() < 1e-6,
+            "à la main : {by_hand}, pipeline : {by_pipeline}"
+        );
+    }
+
+    #[test]
+    fn shop_contains_every_output_of_every_block() {
+        let path = write_csv("forge_exec_shop.csv");
+        let (p, _) = build(path, BlockKind::SimpleLinearRegression);
+
+        let shop = execute(&p).unwrap();
+
+        for node in p.nodes() {
+            for port in node.kind.outputs() {
+                let key = (node.id, port.name.to_string());
+                let value = shop.get(&key).unwrap_or_else(|| {
+                    panic!("sortie manquante : bloc {}, port {}", node.id, port.name)
+                });
+                assert_eq!(value.value_type(), port.value_type);
+            }
+        }
+    }
+
+    #[test]
+    fn one_output_can_feed_two_blocks() {
+        let path = write_csv("forge_exec_fanout.csv");
+        let mut p = Pipeline::new();
+        let load = p.add_blocks(BlockKind::LoadCsv { path });
+        let split = p.add_blocks(BlockKind::SplitTarget {
+            target: "y".to_string(),
+        });
+        let simple = p.add_blocks(BlockKind::SimpleLinearRegression);
+        // données non normalisées : il faut un learning rate plus petit
+        let multiple = p.add_blocks(BlockKind::MultipleLinearRegression {
+            lr: 0.001,
+            epochs: 1_000,
+            tol: None,
+        });
+
+        p.connect(load, DATASET, split, DATASET).unwrap();
+        // les mêmes x et y alimentent les deux régressions
+        p.connect(split, X, simple, X).unwrap();
+        p.connect(split, Y, simple, Y).unwrap();
+        p.connect(split, X, multiple, X).unwrap();
+        p.connect(split, Y, multiple, Y).unwrap();
+
+        let shop = execute(&p).unwrap();
+
+        assert!(shop.contains_key(&(simple, MODEL.to_string())));
+        assert!(shop.contains_key(&(multiple, MODEL.to_string())));
+    }
+
+    // ---------- erreurs ----------
+
+    #[test]
+    fn execute_empty_pipeline_returns_error() {
+        let p = Pipeline::new();
+
+        let result = execute(&p);
+
+        assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    #[test]
+    fn execute_validates_before_running() {
+        // SplitTarget sans entrée : refusé avant toute exécution
+        let mut p = Pipeline::new();
+        p.add_blocks(BlockKind::SplitTarget {
+            target: "y".to_string(),
+        });
+
+        let result = execute(&p);
+
+        assert!(matches!(result, Err(ForgeError::MissingInput { .. })));
+    }
+
+    #[test]
+    fn execute_propagates_block_error_missing_file() {
+        let mut p = Pipeline::new();
+        p.add_blocks(BlockKind::LoadCsv {
+            path: "ce/fichier/n_existe/pas.csv".to_string(),
+        });
+
+        let result = execute(&p);
+
+        assert!(matches!(result, Err(ForgeError::Io(_))));
+    }
+
+    #[test]
+    fn execute_propagates_block_error_unknown_target() {
+        let path = write_csv("forge_exec_bad_target.csv");
+        let mut p = Pipeline::new();
+        let load = p.add_blocks(BlockKind::LoadCsv { path });
+        let split = p.add_blocks(BlockKind::SplitTarget {
+            target: "prix".to_string(),
+        });
+        p.connect(load, DATASET, split, DATASET).unwrap();
+
+        let result = execute(&p);
+
+        assert!(matches!(result, Err(ForgeError::UnknowColumn { .. })));
+    }
+}
