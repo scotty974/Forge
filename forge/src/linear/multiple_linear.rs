@@ -1,6 +1,5 @@
 use crate::{
     error::error::ForgeError,
-    metrics::error::mse::mean_squared_error,
     model::{
         callback::{Control, EpochInfo},
         model::Model,
@@ -103,28 +102,42 @@ impl Model for MultipleLinearRegression {
         let n_samples = x.len();
         let n_features = x[0].len();
 
+        // Toutes les lignes ont la même largeur : vérifié une fois, pas à chaque epoch
+        if let Some(row) = x.iter().find(|row| row.len() != n_features) {
+            return Err(ForgeError::LengthMismatch {
+                context: "MultipleLinearRegression::fit",
+                left: row.len(),
+                right: n_features,
+            });
+        }
+
         self.weights = vec![0.0; n_features];
         self.bias = 0.0;
+        let n = n_samples as f32;
+        let mut grad = vec![0.0f32; n_features];
 
         for epoch in 1..=self.epoch {
-            let predict = self.predict(x)?;
-
-            let errors: Vec<f32> = predict.iter().zip(y).map(|(p, yi)| p - yi).collect();
-
-            for j in 0..n_features {
-                let mut sum = 0.0;
-                for i in 0..n_samples {
-                    sum += x[i][j] * errors[i];
+            // Un seul passage ligne par ligne : prédiction, erreur, gradients et MSE.
+            // Même ordre de sommation qu'avant, donc mêmes résultats, sans allocation.
+            grad.fill(0.0);
+            let mut sum_error = 0.0f32;
+            let mut sum_sq = 0.0f32;
+            for (row, &yi) in x.iter().zip(y) {
+                let p = row.iter().zip(&self.weights).map(|(v, w)| v * w).sum::<f32>() + self.bias;
+                let e = p - yi;
+                for (g, v) in grad.iter_mut().zip(row) {
+                    *g += v * e;
                 }
-                let gradient = 2.0 * sum / n_samples as f32;
-                self.weights[j] -= self.lr * gradient;
+                sum_error += e;
+                sum_sq += e * e;
             }
-            let mean_error: f32 = errors.iter().sum::<f32>() / errors.len() as f32;
-            let gradient_b = 2.0 * mean_error;
 
-            self.bias -= self.lr * gradient_b;
+            for (w, g) in self.weights.iter_mut().zip(&grad) {
+                *w -= self.lr * (2.0 * g / n);
+            }
+            self.bias -= self.lr * (2.0 * (sum_error / n));
 
-            let mse = mean_squared_error(y, &predict)?;
+            let mse = sum_sq / n;
             if !mse.is_finite() {
                 return Err(ForgeError::Diverged { epoch });
             }

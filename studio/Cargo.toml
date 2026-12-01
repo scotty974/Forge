@@ -1,0 +1,21 @@
+[package]
+name = "forge-studio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
+ml = { version = "0.1.0", path = "../forge" }
+rfd = "0.18.0"
+serde_json = "1.0.154"
+
+# En dev, les dépendances (moteur ml, iced, wgpu) sont compilées optimisées :
+# l'entraînement et le rendu restent fluides, et seul forge-studio est recompilé vite.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ml]
+opt-level = 3
+
+[build-dependencies]
+winresource = "0.1"

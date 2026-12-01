@@ -1,0 +1,78 @@
+//! Accès rapide aux fichiers, pour éviter d'ouvrir le sélecteur de Windows,
+//! lent à s'afficher (shell, OneDrive, page « Accueil ») :
+//! fichiers récents mémorisés et CSV du même dossier.
+
+use std::path::{Path, PathBuf};
+
+const MAX_RECENT: usize = 8;
+
+fn recent_file() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("ForgeStudio").join("recent.txt"))
+}
+
+pub fn is_csv(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
+}
+
+/// Les fichiers récents qui existent encore.
+pub fn load_recent() -> Vec<String> {
+    let Some(content) = recent_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    content.lines().filter(|l| Path::new(l).is_file()).take(MAX_RECENT).map(str::to_owned).collect()
+}
+
+/// Ajoute un fichier en tête des récents et enregistre la liste.
+pub fn remember(recent: &mut Vec<String>, path: &str) {
+    recent.retain(|p| p != path);
+    recent.insert(0, path.to_string());
+    recent.truncate(MAX_RECENT);
+    if let Some(file) = recent_file() {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, recent.join("\n"));
+    }
+}
+
+/// Les CSV d'un dossier, triés par nom.
+pub fn csv_in_dir(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_csv(p))
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    files.sort_by_key(|p| p.to_lowercase());
+    files.truncate(12);
+    files
+}
+
+pub fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().to_string())
+}
+
+pub fn folder_name(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .map_or(String::new(), |n| n.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_csv_files() {
+        let dir = std::env::temp_dir().join("forge_studio_files_test");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("b.csv"), "x\n1\n").unwrap();
+        std::fs::write(dir.join("a.CSV"), "x\n1\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "#").unwrap();
+        let names: Vec<String> = csv_in_dir(&dir).iter().map(|p| file_name(p)).collect();
+        assert_eq!(names, vec!["a.CSV", "b.csv"]);
+    }
+}

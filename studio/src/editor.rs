@@ -1,0 +1,513 @@
+//! La toile de l'atelier : grille de points, blocs à ports typés, fils à angles
+//! droits, glisser-déposer, zoom.
+
+use std::cell::Cell;
+
+use iced::mouse::{self, Cursor, ScrollDelta};
+use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry, LineDash, Path, Stroke, Text};
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector, alignment, border};
+
+use crate::charts;
+use crate::fmt;
+use crate::graph::{BlockType, HEADER_H, NODE_W, Node, footer_rows, type_color};
+use crate::style;
+use crate::{App, Message, NodeRun};
+
+const PORT_HIT: f32 = 10.0;
+const GRID: f32 = 20.0;
+
+pub struct Editor<'a> {
+    pub app: &'a App,
+}
+
+#[derive(Default)]
+pub enum Drag {
+    #[default]
+    None,
+    Node { id: usize, grab: Vector, start: Point, moved: bool },
+    Pan { last: Point, moved: bool },
+    Wire,
+}
+
+#[derive(Default)]
+pub struct State {
+    drag: Drag,
+    cursor: Option<Point>,
+    grid: Cache,
+    grid_key: Cell<Option<(Vector, Size, u32)>>,
+}
+
+impl Editor<'_> {
+    fn to_world(&self, screen: Point) -> Point {
+        let app = self.app;
+        Point::new((screen.x - app.offset.x) / app.zoom, (screen.y - app.offset.y) / app.zoom)
+    }
+
+    fn hit_node(&self, p: Point) -> Option<&Node> {
+        self.app.graph.nodes.iter().rev().find(|n| n.rect().contains(p))
+    }
+
+    fn hit_output(&self, p: Point) -> Option<(usize, &'static str)> {
+        self.app.graph.nodes.iter().rev().find_map(|n| {
+            n.outputs_with_anchor().into_iter().find(|(_, q)| q.distance(p) < PORT_HIT).map(|(port, _)| (n.id, port.name))
+        })
+    }
+
+    fn hit_input(&self, p: Point) -> Option<(usize, &'static str)> {
+        self.app.graph.nodes.iter().rev().find_map(|n| {
+            n.inputs_with_anchor().into_iter().find(|(_, q)| q.distance(p) < PORT_HIT).map(|(port, _)| (n.id, port.name))
+        })
+    }
+}
+
+impl canvas::Program<Message> for Editor<'_> {
+    type State = State;
+
+    fn update(&self, state: &mut State, event: &Event, bounds: Rectangle, cursor: Cursor) -> Option<Action<Message>> {
+        let app = self.app;
+
+        // la taille de la toile sert au zoom, au recentrage et à l'ajout au centre
+        let size = bounds.size();
+        if (size.width - app.canvas_size.width).abs() > 0.5 || (size.height - app.canvas_size.height).abs() > 0.5 {
+            return Some(Action::publish(Message::CanvasResized(size)));
+        }
+
+        let Some(pos) = cursor.position_in(bounds) else {
+            if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event {
+                return match std::mem::take(&mut state.drag) {
+                    Drag::Wire => Some(Action::publish(Message::WireEnd(None))),
+                    Drag::None => None,
+                    _ => Some(Action::request_redraw()),
+                };
+            }
+            if state.cursor.take().is_some() && app.placing.is_some() {
+                return Some(Action::request_redraw());
+            }
+            return None;
+        };
+        let world = self.to_world(pos);
+
+        match event {
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let factor = match delta {
+                    ScrollDelta::Lines { y, .. } => 1.12f32.powf(*y),
+                    ScrollDelta::Pixels { y, .. } => 1.0015f32.powf(*y),
+                };
+                Some(Action::publish(Message::ZoomAt(factor, pos)).and_capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                state.cursor = Some(world);
+                match &mut state.drag {
+                    Drag::Node { id, grab, start, moved } => {
+                        if !*moved && world.distance(*start) > 3.0 {
+                            *moved = true;
+                        }
+                        moved.then(|| Action::publish(Message::NodeMoved(*id, world - *grab)))
+                    }
+                    Drag::Pan { last, moved } => {
+                        let delta = pos - *last;
+                        *last = pos;
+                        if delta.x.abs() + delta.y.abs() > 0.5 {
+                            *moved = true;
+                        }
+                        Some(Action::publish(Message::Pan(delta)))
+                    }
+                    Drag::Wire => {
+                        let hover = self.hit_input(world);
+                        if app.wiring.map(|w| w.hover) != Some(hover) {
+                            Some(Action::publish(Message::WireHover(hover)))
+                        } else {
+                            Some(Action::request_redraw())
+                        }
+                    }
+                    Drag::None => app.placing.map(|_| Action::request_redraw()),
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(kind) = app.placing {
+                    return Some(Action::publish(Message::Place(kind, world - Vector::new(NODE_W / 2.0, 20.0))).and_capture());
+                }
+                if app.is_running() {
+                    // pendant un run, on peut seulement sélectionner et déplacer la vue
+                    if let Some(node) = self.hit_node(world) {
+                        return Some(Action::publish(Message::Select(Some(node.id))).and_capture());
+                    }
+                    state.drag = Drag::Pan { last: pos, moved: false };
+                    return Some(Action::capture());
+                }
+                if let Some((from, port)) = self.hit_output(world) {
+                    state.drag = Drag::Wire;
+                    return Some(Action::publish(Message::WireStart(from, port)).and_capture());
+                }
+                if let Some((to, port)) = self.hit_input(world) {
+                    // tirer sur une entrée branchée décroche le fil
+                    if app.graph.input_link(to, port).is_some() {
+                        state.drag = Drag::Wire;
+                        return Some(Action::publish(Message::Detach(to, port)).and_capture());
+                    }
+                }
+                if let Some(node) = self.hit_node(world) {
+                    state.drag = Drag::Node { id: node.id, grab: world - node.pos, start: world, moved: false };
+                    return Some(Action::capture());
+                }
+                state.drag = Drag::Pan { last: pos, moved: false };
+                Some(Action::capture())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(kind) = app.placing {
+                    // glissé depuis la bibliothèque et relâché sur la toile
+                    return Some(Action::publish(Message::Place(kind, world - Vector::new(NODE_W / 2.0, 20.0))));
+                }
+                match std::mem::take(&mut state.drag) {
+                    Drag::Node { id, moved: false, .. } => Some(Action::publish(Message::Select(Some(id)))),
+                    Drag::Pan { moved: false, .. } => Some(Action::publish(Message::Select(None))),
+                    Drag::Wire => Some(Action::publish(Message::WireEnd(self.hit_input(world)))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(&self, state: &State, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: Cursor) -> Vec<Geometry> {
+        let app = self.app;
+        let (offset, zoom) = (app.offset, app.zoom);
+
+        // grille de points, mise en cache tant que la vue ne bouge pas
+        let key = Some((offset, bounds.size(), zoom.to_bits()));
+        if state.grid_key.get() != key {
+            state.grid.clear();
+            state.grid_key.set(key);
+        }
+        let grid = state.grid.draw(renderer, bounds.size(), |frame| {
+            frame.fill_rectangle(Point::ORIGIN, frame.size(), style::WHITE);
+            let step = GRID * zoom;
+            if step < 6.0 {
+                return;
+            }
+            let mut y = offset.y.rem_euclid(step);
+            while y < bounds.height {
+                let mut x = offset.x.rem_euclid(step);
+                while x < bounds.width {
+                    frame.fill_rectangle(Point::new(x - 0.9, y - 0.9), Size::new(1.8, 1.8), style::DOT);
+                    x += step;
+                }
+                y += step;
+            }
+        });
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.translate(offset);
+        frame.scale(zoom);
+
+        // fils
+        for edge in &app.graph.edges {
+            let (Some(a), Some(b)) = (app.graph.node(edge.from), app.graph.node(edge.to)) else { continue };
+            let (Some(from), Some(to)) = (a.output_anchor(edge.from_port), b.input_anchor(edge.to_port)) else { continue };
+            let ty = a.kind.outputs().into_iter().find(|p| p.name == edge.from_port).map(|p| p.ty);
+            let color = ty.map_or(style::WIRE_IDLE, type_color);
+            let out_i = a.kind.outputs().iter().position(|p| p.name == edge.from_port).unwrap_or(0) as f32;
+            let in_i = b.kind.inputs().iter().position(|p| p.name == edge.to_port).unwrap_or(0) as f32;
+            let points = route(from, to, a.rect(), b.rect(), out_i, in_i);
+            let pending = app.is_running() && app.node_run(edge.from) != NodeRun::Done;
+            let s = if pending { stroke(style::WIRE_IDLE, 1.6, true) } else { stroke(color, 1.8, false) };
+            frame.stroke(&rounded(&points, 9.0), s);
+        }
+
+        // fil en cours de tracé
+        if let (Some(w), Drag::Wire, Some(c)) = (app.wiring, &state.drag, state.cursor) {
+            if let Some(from) = app.graph.node(w.from).and_then(|n| n.output_anchor(w.from_port)) {
+                frame.stroke(&Path::line(from, c), stroke(type_color(w.ty), 1.8, true));
+            }
+        }
+
+        // blocs
+        for node in &app.graph.nodes {
+            draw_node(&mut frame, app, node);
+        }
+
+        // bulle de vérification du type au-dessus de l'entrée visée
+        if let Some(w) = app.wiring {
+            if let Some((to, port)) = w.hover {
+                if let Some(node) = app.graph.node(to) {
+                    let target = node.kind.inputs().into_iter().find(|p| p.name == port);
+                    if let (Some(t), Some(anchor)) = (target, node.input_anchor(port)) {
+                        let ok = t.ty == w.ty;
+                        let label = format!("{}  {} → {}", if ok { "✓" } else { "✕" }, w.ty.name(), t.ty.name());
+                        let width = label.chars().count() as f32 * 7.4 + 22.0;
+                        let tl = Point::new(anchor.x - width / 2.0, node.pos.y - 8.0);
+                        let bg = Path::rounded_rectangle(tl, Size::new(width, 26.0), border::Radius::from(6.0));
+                        frame.fill(&bg, if ok { style::INK } else { style::BRAISE });
+                        frame.fill_text(Text {
+                            font: style::MONO,
+                            ..label_text(&label, tl + Vector::new(11.0, 13.0), 12.0, style::WHITE)
+                        });
+                    }
+                }
+            }
+        }
+
+        // fantôme du bloc glissé depuis la bibliothèque
+        if let (Some(kind), Some(c)) = (app.placing, state.cursor) {
+            let tl = c - Vector::new(NODE_W / 2.0, 20.0);
+            let zone = Path::rounded_rectangle(tl - Vector::new(14.0, 14.0), Size::new(NODE_W + 28.0, 180.0), border::Radius::from(14.0));
+            frame.fill(&zone, Color { a: 0.05, ..style::BRAISE });
+            let body = Path::rounded_rectangle(tl, Size::new(NODE_W, 78.0), border::Radius::from(10.0));
+            frame.fill(&body, Color { a: 0.96, ..style::WHITE });
+            frame.stroke(&body, stroke(style::BRAISE, 1.2, true));
+            charts::draw_icon(&mut frame, kind, tl + Vector::new(22.0, 20.0), 20.0);
+            frame.fill_text(Text { font: style::BOLD, ..label_text(kind.title(), tl + Vector::new(40.0, 20.0), 14.0, style::INK) });
+            frame.stroke(
+                &Path::line(tl + Vector::new(0.0, HEADER_H), tl + Vector::new(NODE_W, HEADER_H)),
+                stroke(Color { a: 0.5, ..style::BRAISE }, 1.0, true),
+            );
+            frame.fill_text(label_text("Relâchez pour ajouter", tl + Vector::new(14.0, 59.0), 12.5, style::MUTED));
+        }
+
+        vec![grid, frame.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, state: &State, bounds: Rectangle, cursor: Cursor) -> mouse::Interaction {
+        match state.drag {
+            Drag::Node { moved: true, .. } | Drag::Pan { moved: true, .. } => return mouse::Interaction::Grabbing,
+            Drag::Wire => return mouse::Interaction::Crosshair,
+            _ => {}
+        }
+        let Some(pos) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
+        let world = self.to_world(pos);
+        if self.app.placing.is_some() {
+            mouse::Interaction::Copy
+        } else if !self.app.is_running() && (self.hit_output(world).is_some() || self.hit_input(world).is_some()) {
+            mouse::Interaction::Crosshair
+        } else if self.hit_node(world).is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::Grab
+        }
+    }
+}
+
+fn stroke(color: Color, width: f32, dashed: bool) -> Stroke<'static> {
+    let mut s = Stroke::default().with_color(color).with_width(width);
+    if dashed {
+        s.line_dash = LineDash { segments: &[5.0, 4.0], offset: 0 };
+    }
+    s
+}
+
+/// Tracé à angles droits d'une sortie vers une entrée. Les « couloirs »
+/// (index des ports) écartent les fils parallèles les uns des autres.
+fn route(from: Point, to: Point, src: Rectangle, dst: Rectangle, out_i: f32, in_i: f32) -> Vec<Point> {
+    if (from.y - to.y).abs() < 0.5 && to.x > from.x {
+        return vec![from, to];
+    }
+    if to.x - from.x >= 36.0 {
+        let mx = ((from.x + to.x) / 2.0 + (out_i - in_i) * 7.0).clamp(from.x + 12.0, to.x - 12.0);
+        return vec![from, Point::new(mx, from.y), Point::new(mx, to.y), to];
+    }
+    // retour vers la gauche : on contourne par dessous
+    let x1 = from.x + 16.0 + out_i * 9.0;
+    let x2 = to.x - 16.0 - in_i * 9.0;
+    let src_bottom = src.y + src.height;
+    let yb = if dst.y > src_bottom + 20.0 {
+        (src_bottom + dst.y) / 2.0 + (out_i + in_i) * 8.0 - 12.0
+    } else {
+        src_bottom.max(dst.y + dst.height) + 22.0 + (out_i + in_i) * 8.0
+    };
+    vec![from, Point::new(x1, from.y), Point::new(x1, yb), Point::new(x2, yb), Point::new(x2, to.y), to]
+}
+
+/// Polyligne aux coins arrondis.
+fn rounded(points: &[Point], radius: f32) -> Path {
+    Path::new(|b| {
+        b.move_to(points[0]);
+        for i in 1..points.len().saturating_sub(1) {
+            let (a, c, d) = (points[i - 1], points[i], points[i + 1]);
+            let r = radius.min(a.distance(c) / 2.0).min(c.distance(d) / 2.0);
+            if r < 0.5 {
+                b.line_to(c);
+            } else {
+                b.arc_to(c, d, r);
+            }
+        }
+        b.line_to(*points.last().unwrap());
+    })
+}
+
+pub fn label_text(content: &str, position: Point, size: f32, color: Color) -> Text {
+    Text {
+        content: content.to_string(),
+        position,
+        color,
+        size: size.into(),
+        font: iced::Font::DEFAULT,
+        align_y: alignment::Vertical::Center,
+        ..Text::default()
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>().trim_end())
+    }
+}
+
+fn fade(c: Color, faded: bool) -> Color {
+    if faded { Color { a: c.a * 0.45, ..c } } else { c }
+}
+
+/// Lignes (libellé, valeur) du pied d'un bloc.
+fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
+    let p = &node.params;
+    match node.kind {
+        BlockType::LoadCsv => {
+            let name = std::path::Path::new(&p.path).file_name().map_or("—".into(), |n| n.to_string_lossy().to_string());
+            let size = app
+                .datasets
+                .get(&p.path)
+                .map_or("—".into(), |d| format!("{} × {}", fmt::int(d.dataset.n_row()), d.dataset.n_cols() - p.excluded.len()));
+            vec![("fichier".into(), truncate(&name, 17)), ("taille".into(), size)]
+        }
+        BlockType::SelectTarget => {
+            vec![("cible".into(), if p.target.is_empty() { "—".into() } else { truncate(&p.target, 16) })]
+        }
+        BlockType::TrainTestSplit => vec![
+            ("test".into(), format!("{} %", (p.test_size * 100.0).round())),
+            ("graine".into(), if p.shuffle { "42".into() } else { "aucune".into() }),
+        ],
+        BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
+        BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
+        BlockType::MultipleRegression => vec![
+            ("lr".into(), fmt::short(p.lr)),
+            ("epochs".into(), fmt::int(p.epochs)),
+            ("tol".into(), if p.early_stop { fmt::short(p.tol) } else { "désactivé".into() }),
+        ],
+        BlockType::Evaluate => vec![("métriques".into(), "R², MAE".into())],
+    }
+}
+
+fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
+    let size = node.size();
+    let p = node.pos;
+    let run = app.node_run(node.id);
+    let faded = run == NodeRun::Pending;
+    let selected = app.selected == Some(node.id);
+    let highlighted = selected || run == NodeRun::Running;
+
+    // ombre douce et corps
+    for (dy, alpha) in [(4.0, 0.03), (1.0, 0.04)] {
+        let shadow = Path::rounded_rectangle(p + Vector::new(0.0, dy), size, border::Radius::from(11.0));
+        frame.fill(&shadow, Color { a: alpha, ..style::INK });
+    }
+    let body = Path::rounded_rectangle(p, size, border::Radius::from(10.0));
+    frame.fill(&body, style::WHITE);
+    let border_stroke = if highlighted {
+        Stroke::default().with_color(style::BRAISE).with_width(2.2)
+    } else {
+        Stroke::default().with_color(style::LINE).with_width(1.0)
+    };
+    frame.stroke(&body, border_stroke);
+
+    // en-tête : icône, titre, état
+    if faded {
+        frame.fill(&Path::rounded_rectangle(p + Vector::new(10.0, 9.0), Size::new(22.0, 22.0), border::Radius::from(6.0)), style::SURFACE);
+    } else {
+        charts::draw_icon(frame, node.kind, p + Vector::new(21.0, 20.0), 22.0);
+    }
+    let max_chars = if run == NodeRun::Pending { 9 } else { 16 };
+    frame.fill_text(Text {
+        font: style::BOLD,
+        ..label_text(&truncate(node.kind.title(), max_chars), p + Vector::new(40.0, 20.0), 14.0, fade(style::INK, faded))
+    });
+    let right = p + Vector::new(NODE_W - 18.0, 20.0);
+    match run {
+        NodeRun::Done => {
+            let check = Path::new(|b| {
+                b.move_to(right + Vector::new(-5.0, 0.0));
+                b.line_to(right + Vector::new(-1.5, 3.5));
+                b.line_to(right + Vector::new(5.0, -4.0));
+            });
+            frame.stroke(&check, Stroke::default().with_color(style::PATINE).with_width(1.8));
+        }
+        NodeRun::Running => charts::draw_spinner(frame, right, 5.5, style::BRAISE),
+        NodeRun::Pending => frame.fill_text(Text {
+            align_x: alignment::Horizontal::Right.into(),
+            ..label_text("en attente", right + Vector::new(6.0, 0.0), 11.5, style::MUTED)
+        }),
+        NodeRun::Idle => {}
+    }
+    let line = Stroke::default().with_color(style::LINE).with_width(1.0);
+    frame.stroke(&Path::line(Point::new(p.x, p.y + HEADER_H), Point::new(p.x + NODE_W, p.y + HEADER_H)), line);
+
+    // ports : entrées à gauche, sorties à droite
+    let wiring = app.wiring;
+    for (port, a) in node.inputs_with_anchor() {
+        let color = type_color(port.ty);
+        let incompatible = wiring.is_some_and(|w| w.ty != port.ty || w.from == node.id);
+        let hovered = wiring.and_then(|w| w.hover) == Some((node.id, port.name)) && !incompatible;
+        let connected = app.graph.input_link(node.id, port.name).is_some();
+        let dim = faded || incompatible;
+        if hovered {
+            frame.fill(&Path::circle(a, 9.0), Color { a: 0.2, ..color });
+        }
+        if connected {
+            frame.fill(&Path::circle(a, 4.5), fade(color, dim));
+        } else {
+            frame.fill(&Path::circle(a, 4.5), style::WHITE);
+            frame.stroke(&Path::circle(a, 4.5), Stroke::default().with_color(fade(color, dim)).with_width(1.6));
+        }
+        frame.fill_text(Text {
+            font: style::MONO,
+            ..label_text(port.name, a + Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, dim))
+        });
+    }
+    for (port, a) in node.outputs_with_anchor() {
+        let color = type_color(port.ty);
+        let connected = !app.graph.output_links(node.id, port.name).is_empty();
+        let active = wiring.is_some_and(|w| w.from == node.id && w.from_port == port.name);
+        if connected || active {
+            frame.fill(&Path::circle(a, 4.5), fade(color, faded));
+        } else {
+            frame.fill(&Path::circle(a, 4.5), style::WHITE);
+            frame.stroke(&Path::circle(a, 4.5), Stroke::default().with_color(fade(color, faded)).with_width(1.6));
+        }
+        frame.fill_text(Text {
+            font: style::MONO,
+            align_x: alignment::Horizontal::Right.into(),
+            ..label_text(port.name, a - Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, faded))
+        });
+    }
+
+    // pied : les réglages, en clair
+    let top = node.ports_bottom();
+    frame.stroke(&Path::line(Point::new(p.x, top), Point::new(p.x + NODE_W, top)), line);
+    let mut y = top + 19.0;
+    for (label, value) in footer(app, node) {
+        frame.fill_text(label_text(&label, Point::new(p.x + 14.0, y), 12.0, fade(style::MUTED, faded)));
+        frame.fill_text(Text {
+            font: style::MONO,
+            align_x: alignment::Horizontal::Right.into(),
+            ..label_text(&value, Point::new(p.x + NODE_W - 14.0, y), 12.0, fade(style::INK, faded))
+        });
+        y += 18.0;
+    }
+    debug_assert!(footer_rows(node.kind) == footer(app, node).len());
+
+    // pendant l'entraînement : epoch et loss en direct
+    if node.kind == BlockType::MultipleRegression && run == NodeRun::Running {
+        if let Some(losses) = app.live_losses.get(&node.id).filter(|l| !l.is_empty()) {
+            y += 4.0;
+            frame.fill_text(Text {
+                font: style::MONO,
+                ..label_text(&format!("epoch {}", fmt::int(losses.len())), Point::new(p.x + 14.0, y), 12.0, style::BRAISE)
+            });
+            frame.fill_text(Text {
+                font: style::MONO,
+                align_x: alignment::Horizontal::Right.into(),
+                ..label_text(&fmt::num(*losses.last().unwrap(), 1), Point::new(p.x + NODE_W - 14.0, y), 12.0, style::BRAISE)
+            });
+        }
+    }
+}

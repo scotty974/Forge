@@ -1,0 +1,506 @@
+//! Le graphe visuel de l'atelier : un bloc par bloc du moteur, reliés port à port.
+//!
+//! Les ports (noms et types) viennent directement de `ml::pipelines::block::BlockKind` :
+//! l'atelier montre exactement ce que le moteur exécute.
+
+use iced::{Color, Point, Rectangle, Size};
+use ml::pipelines::{block::BlockKind, value::ValueType};
+
+use crate::style;
+
+pub const NODE_W: f32 = 190.0;
+pub const HEADER_H: f32 = 40.0;
+pub const ROW_H: f32 = 24.0;
+const PORTS_PAD: f32 = 8.0;
+const FOOTER_ROW: f32 = 18.0;
+const FOOTER_PAD: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    Data,
+    Prep,
+    Model,
+    Eval,
+}
+
+impl Category {
+    pub const ALL: [Category; 4] = [Category::Data, Category::Prep, Category::Model, Category::Eval];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Data => "Données",
+            Category::Prep => "Préparation",
+            Category::Model => "Modèle",
+            Category::Eval => "Évaluation",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Category::Data => style::ACIER,
+            Category::Prep => style::AMBRE,
+            Category::Model => style::BRAISE,
+            Category::Eval => style::PATINE,
+        }
+    }
+}
+
+/// Couleur d'un type de valeur : la même sur les ports, les fils et la légende.
+pub fn type_color(t: ValueType) -> Color {
+    match t {
+        ValueType::Dataset => style::ACIER,
+        ValueType::Features => style::FEATURES,
+        ValueType::Target => style::AMBRE,
+        ValueType::Model => style::BRAISE,
+        ValueType::Report => style::PATINE,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockType {
+    LoadCsv,
+    SelectTarget,
+    TrainTestSplit,
+    Normalisation,
+    SimpleRegression,
+    MultipleRegression,
+    Evaluate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Port {
+    pub name: &'static str,
+    pub ty: ValueType,
+}
+
+impl BlockType {
+    pub const ALL: [BlockType; 7] = [
+        BlockType::LoadCsv,
+        BlockType::SelectTarget,
+        BlockType::TrainTestSplit,
+        BlockType::Normalisation,
+        BlockType::SimpleRegression,
+        BlockType::MultipleRegression,
+        BlockType::Evaluate,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            BlockType::LoadCsv => "Charger CSV",
+            BlockType::SelectTarget => "Choisir la cible",
+            BlockType::TrainTestSplit => "Train / test split",
+            BlockType::Normalisation => "Normalisation",
+            BlockType::SimpleRegression => "Régression simple",
+            BlockType::MultipleRegression => "Régression multiple",
+            BlockType::Evaluate => "Évaluer",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            BlockType::LoadCsv => "Lit un fichier CSV numérique (séparateur virgule, point-virgule ou tabulation) et le transmet en dataset.",
+            BlockType::SelectTarget => "Sépare la colonne à prédire (y) des variables explicatives (x).",
+            BlockType::TrainTestSplit => "Réserve une part des lignes pour le test. Le mélange avec la graine 42 rend le découpage reproductible.",
+            BlockType::Normalisation => "Centre et réduit chaque variable (moyenne 0, écart-type 1). Appris sur le train uniquement, appliqué au test.",
+            BlockType::SimpleRegression => "Moindres carrés sur une seule variable explicative. Calcul direct, sans epochs.",
+            BlockType::MultipleRegression => "Ajuste un poids par variable par descente de gradient. Branchez-la après une normalisation pour un entraînement stable.",
+            BlockType::Evaluate => "Mesure le modèle sur les données de test : R² et erreur absolue moyenne (MAE).",
+        }
+    }
+
+    pub fn category(self) -> Category {
+        match self {
+            BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
+            BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
+            BlockType::SimpleRegression | BlockType::MultipleRegression => Category::Model,
+            BlockType::Evaluate => Category::Eval,
+        }
+    }
+
+    pub fn color(self) -> Color {
+        self.category().color()
+    }
+
+    pub fn is_model(self) -> bool {
+        self.category() == Category::Model
+    }
+
+    /// Le bloc moteur correspondant, avec des réglages quelconques (pour lire ses ports).
+    fn engine_shape(self) -> BlockKind {
+        Params::default().engine(self)
+    }
+
+    pub fn inputs(self) -> Vec<Port> {
+        self.engine_shape().inputs().into_iter().map(|p| Port { name: p.name, ty: p.value_type }).collect()
+    }
+
+    pub fn outputs(self) -> Vec<Port> {
+        self.engine_shape().outputs().into_iter().map(|p| Port { name: p.name, ty: p.value_type }).collect()
+    }
+}
+
+/// Réglages d'un bloc. Chaque type n'utilise que les champs qui le concernent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Params {
+    // Charger CSV
+    pub path: String,
+    pub excluded: Vec<String>,
+    // Choisir la cible
+    pub target: String,
+    // Train / test split
+    pub test_size: f32,
+    pub shuffle: bool,
+    // Régression multiple
+    pub lr: f32,
+    pub epochs: usize,
+    pub early_stop: bool,
+    pub tol: f32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            path: String::new(),
+            excluded: Vec::new(),
+            target: String::new(),
+            test_size: 0.2,
+            shuffle: true,
+            lr: 0.01,
+            epochs: 1_000,
+            early_stop: false,
+            tol: 1e-6,
+        }
+    }
+}
+
+impl Params {
+    pub fn tol(&self) -> Option<f32> {
+        self.early_stop.then_some(self.tol)
+    }
+
+    /// Le bloc moteur, avec ces réglages. `path` peut être remplacé (CSV filtré).
+    pub fn engine(&self, kind: BlockType) -> BlockKind {
+        match kind {
+            BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
+            BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
+            BlockType::TrainTestSplit => BlockKind::TrainTestSplit {
+                test_size: self.test_size,
+                seed: self.shuffle.then_some(42),
+            },
+            BlockType::Normalisation => BlockKind::StandardScale,
+            BlockType::SimpleRegression => BlockKind::SimpleLinearRegression,
+            BlockType::MultipleRegression => BlockKind::MultipleLinearRegression {
+                lr: self.lr,
+                epochs: self.epochs,
+                tol: self.tol(),
+            },
+            BlockType::Evaluate => BlockKind::Evaluate,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub id: usize,
+    pub kind: BlockType,
+    pub pos: Point,
+    pub params: Params,
+}
+
+/// Nombre de lignes du pied de bloc (réglages affichés).
+pub fn footer_rows(kind: BlockType) -> usize {
+    match kind {
+        BlockType::LoadCsv | BlockType::TrainTestSplit => 2,
+        BlockType::MultipleRegression => 3,
+        _ => 1,
+    }
+}
+
+impl Node {
+    pub fn port_rows(&self) -> usize {
+        self.kind.inputs().len().max(self.kind.outputs().len()).max(1)
+    }
+
+    pub fn ports_bottom(&self) -> f32 {
+        self.pos.y + HEADER_H + PORTS_PAD * 2.0 + self.port_rows() as f32 * ROW_H
+    }
+
+    pub fn size(&self) -> Size {
+        let footer = FOOTER_PAD * 2.0 + footer_rows(self.kind) as f32 * FOOTER_ROW;
+        // place pour la ligne « epoch … » pendant l'entraînement
+        let extra = if self.kind == BlockType::MultipleRegression { FOOTER_ROW + 4.0 } else { 0.0 };
+        Size::new(NODE_W, self.ports_bottom() - self.pos.y + footer + extra)
+    }
+
+    pub fn rect(&self) -> Rectangle {
+        Rectangle::new(self.pos, self.size())
+    }
+
+    fn row_y(&self, i: usize) -> f32 {
+        self.pos.y + HEADER_H + PORTS_PAD + i as f32 * ROW_H + ROW_H / 2.0
+    }
+
+    pub fn input_anchor(&self, port: &str) -> Option<Point> {
+        let i = self.kind.inputs().iter().position(|p| p.name == port)?;
+        Some(Point::new(self.pos.x, self.row_y(i)))
+    }
+
+    pub fn output_anchor(&self, port: &str) -> Option<Point> {
+        let i = self.kind.outputs().iter().position(|p| p.name == port)?;
+        Some(Point::new(self.pos.x + NODE_W, self.row_y(i)))
+    }
+
+    pub fn inputs_with_anchor(&self) -> Vec<(Port, Point)> {
+        self.kind.inputs().into_iter().enumerate().map(|(i, p)| (p, Point::new(self.pos.x, self.row_y(i)))).collect()
+    }
+
+    pub fn outputs_with_anchor(&self) -> Vec<(Port, Point)> {
+        self.kind
+            .outputs()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (p, Point::new(self.pos.x + NODE_W, self.row_y(i))))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    pub from: usize,
+    pub from_port: &'static str,
+    pub to: usize,
+    pub to_port: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    next_id: usize,
+}
+
+impl Graph {
+    pub fn add(&mut self, kind: BlockType, pos: Point) -> usize {
+        self.add_with(kind, pos, Params::default())
+    }
+
+    pub fn add_with(&mut self, kind: BlockType, pos: Point, params: Params) -> usize {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.nodes.push(Node { id, kind, pos, params });
+        id
+    }
+
+    pub fn node(&self, id: usize) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: usize) -> Option<&mut Node> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn kind(&self, id: usize) -> Option<BlockType> {
+        self.node(id).map(|n| n.kind)
+    }
+
+    pub fn remove(&mut self, id: usize) {
+        self.nodes.retain(|n| n.id != id);
+        self.edges.retain(|e| e.from != id && e.to != id);
+    }
+
+    /// Met le bloc au premier plan (dessiné en dernier, cliqué en premier).
+    pub fn raise(&mut self, id: usize) {
+        if let Some(i) = self.nodes.iter().position(|n| n.id == id) {
+            let node = self.nodes.remove(i);
+            self.nodes.push(node);
+        }
+    }
+
+    /// Le fil qui arrive sur une entrée.
+    pub fn input_link(&self, to: usize, port: &str) -> Option<&Edge> {
+        self.edges.iter().find(|e| e.to == to && e.to_port == port)
+    }
+
+    pub fn output_links(&self, from: usize, port: &str) -> Vec<&Edge> {
+        self.edges.iter().filter(|e| e.from == from && e.from_port == port).collect()
+    }
+
+    pub fn first(&self, pred: impl Fn(BlockType) -> bool) -> Option<usize> {
+        self.nodes.iter().find(|n| pred(n.kind)).map(|n| n.id)
+    }
+
+    /// Remonte tous les fils entrants jusqu'au premier bloc qui vérifie `pred`.
+    pub fn upstream(&self, id: usize, pred: impl Fn(BlockType) -> bool) -> Option<usize> {
+        let mut stack: Vec<usize> = self.edges.iter().filter(|e| e.to == id).map(|e| e.from).collect();
+        let mut seen = Vec::new();
+        while let Some(n) = stack.pop() {
+            if seen.contains(&n) {
+                continue;
+            }
+            seen.push(n);
+            if self.kind(n).is_some_and(&pred) {
+                return Some(n);
+            }
+            stack.extend(self.edges.iter().filter(|e| e.to == n).map(|e| e.from));
+        }
+        None
+    }
+
+    fn reaches(&self, from: usize, to: usize) -> bool {
+        let mut stack = vec![from];
+        let mut seen = Vec::new();
+        while let Some(n) = stack.pop() {
+            if n == to {
+                return true;
+            }
+            if !seen.contains(&n) {
+                seen.push(n);
+                stack.extend(self.edges.iter().filter(|e| e.from == n).map(|e| e.to));
+            }
+        }
+        false
+    }
+
+    /// Les vérifications d'un lien, dans l'ordre affiché par l'inspecteur.
+    pub fn check_link(&self, from: usize, from_port: &str, to: usize, to_port: &str) -> Vec<(&'static str, bool)> {
+        let a = self.node(from);
+        let b = self.node(to);
+        let out = a.and_then(|n| n.kind.outputs().into_iter().find(|p| p.name == from_port));
+        let inp = b.and_then(|n| n.kind.inputs().into_iter().find(|p| p.name == to_port));
+        let types = matches!((out, inp), (Some(o), Some(i)) if o.ty == i.ty);
+        vec![
+            ("Les deux blocs existent", a.is_some() && b.is_some() && from != to),
+            ("Le port de sortie existe", out.is_some()),
+            ("Les types sont identiques", types),
+            ("L'entrée est libre", self.input_link(to, to_port).is_none()),
+            ("Pas de boucle", from != to && !self.reaches(to, from)),
+        ]
+    }
+
+    /// Relie une sortie à une entrée. Une entrée déjà branchée est remplacée.
+    pub fn connect(&mut self, from: usize, from_port: &str, to: usize, to_port: &str) -> Result<(), String> {
+        let (Some(a), Some(b)) = (self.node(from), self.node(to)) else {
+            return Err("Bloc inconnu".into());
+        };
+        if from == to {
+            return Err("Un bloc ne peut pas se relier à lui-même".into());
+        }
+        let Some(out) = a.kind.outputs().into_iter().find(|p| p.name == from_port) else {
+            return Err(format!("« {} » n'a pas de sortie {from_port}", a.kind.title()));
+        };
+        let Some(inp) = b.kind.inputs().into_iter().find(|p| p.name == to_port) else {
+            return Err(format!("« {} » n'a pas d'entrée {to_port}", b.kind.title()));
+        };
+        if out.ty != inp.ty {
+            return Err(format!("{} → {} : types différents", out.ty.name(), inp.ty.name()));
+        }
+        if self.reaches(to, from) {
+            return Err("Ce lien créerait une boucle".into());
+        }
+        self.edges.retain(|e| !(e.to == to && e.to_port == inp.name));
+        self.edges.push(Edge { from, from_port: out.name, to, to_port: inp.name });
+        Ok(())
+    }
+
+    pub fn disconnect_input(&mut self, to: usize, port: &str) -> Option<Edge> {
+        let i = self.edges.iter().position(|e| e.to == to && e.to_port == port)?;
+        Some(self.edges.remove(i))
+    }
+
+    /// Les entrées sans fil : ce qui empêche le lancement.
+    pub fn unconnected_inputs(&self) -> Vec<(usize, &'static str)> {
+        self.nodes
+            .iter()
+            .flat_map(|n| n.kind.inputs().into_iter().map(move |p| (n.id, p.name)))
+            .filter(|(id, port)| self.input_link(*id, port).is_none())
+            .collect()
+    }
+
+    pub fn bounds(&self) -> Option<Rectangle> {
+        let mut it = self.nodes.iter().map(Node::rect);
+        let first = it.next()?;
+        Some(it.fold(first, |a, b| a.union(&b)))
+    }
+
+    /// Le pipeline immobilier des maquettes (captures scriptées et tests).
+    #[cfg(any(test, debug_assertions))]
+    pub fn demo(path: String, target: String) -> Self {
+        use ml::pipelines::block::{DATASET, MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
+        let mut g = Graph::default();
+        let load = g.add(BlockType::LoadCsv, Point::new(60.0, 80.0));
+        let select = g.add(BlockType::SelectTarget, Point::new(340.0, 80.0));
+        let split = g.add(BlockType::TrainTestSplit, Point::new(620.0, 80.0));
+        let norm = g.add(BlockType::Normalisation, Point::new(60.0, 370.0));
+        let reg = g.add(BlockType::MultipleRegression, Point::new(340.0, 370.0));
+        let eval = g.add(BlockType::Evaluate, Point::new(620.0, 370.0));
+        g.node_mut(load).unwrap().params.path = path;
+        g.node_mut(select).unwrap().params.target = target;
+        if let Some(n) = g.node_mut(reg) {
+            n.params.lr = 0.005;
+            n.params.epochs = 100_000;
+            n.params.early_stop = true;
+        }
+        for (a, ap, b, bp) in [
+            (load, DATASET, select, DATASET),
+            (select, X, split, X),
+            (select, Y, split, Y),
+            (split, X_TRAIN, norm, X_TRAIN),
+            (split, X_TEST, norm, X_TEST),
+            (norm, X_TRAIN, reg, X),
+            (split, Y_TRAIN, reg, Y),
+            (reg, MODEL, eval, MODEL),
+            (norm, X_TEST, eval, X),
+            (split, Y_TEST, eval, Y),
+        ] {
+            g.connect(a, ap, b, bp).unwrap();
+        }
+        g
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml::pipelines::block::{DATASET, MODEL, X, X_TRAIN, Y};
+
+    #[test]
+    fn demo_graph_matches_the_engine_pipeline() {
+        let g = Graph::demo("x.csv".into(), "y".into());
+        assert_eq!(g.nodes.len(), 6);
+        assert_eq!(g.edges.len(), 10);
+        assert!(g.unconnected_inputs().is_empty());
+    }
+
+    #[test]
+    fn ports_come_from_the_engine() {
+        let names: Vec<_> = BlockType::Evaluate.inputs().iter().map(|p| p.name).collect();
+        assert_eq!(names, vec![MODEL, X, Y]);
+        assert_eq!(BlockType::LoadCsv.outputs()[0].ty, ValueType::Dataset);
+    }
+
+    #[test]
+    fn connect_refuses_type_mismatch_and_loops() {
+        let mut g = Graph::default();
+        let s = g.add(BlockType::SelectTarget, Point::ORIGIN);
+        let t = g.add(BlockType::TrainTestSplit, Point::ORIGIN);
+        assert!(g.connect(s, X, t, Y).is_err());
+        assert!(g.connect(s, X, t, X).is_ok());
+
+        let a = g.add(BlockType::Normalisation, Point::ORIGIN);
+        let b = g.add(BlockType::Normalisation, Point::ORIGIN);
+        g.connect(a, X_TRAIN, b, X_TRAIN).unwrap();
+        assert!(g.connect(b, X_TRAIN, a, X_TRAIN).is_err());
+    }
+
+    #[test]
+    fn connect_replaces_the_existing_input() {
+        let mut g = Graph::default();
+        let a = g.add(BlockType::LoadCsv, Point::ORIGIN);
+        let b = g.add(BlockType::LoadCsv, Point::ORIGIN);
+        let s = g.add(BlockType::SelectTarget, Point::ORIGIN);
+        g.connect(a, DATASET, s, DATASET).unwrap();
+        g.connect(b, DATASET, s, DATASET).unwrap();
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.input_link(s, DATASET).unwrap().from, b);
+    }
+}

@@ -1,0 +1,1112 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Forge Studio : un atelier visuel de machine learning, bloc par bloc.
+
+mod charts;
+mod editor;
+mod files;
+mod fmt;
+mod graph;
+mod icon;
+mod runner;
+#[cfg(debug_assertions)]
+mod shots;
+mod style;
+mod views;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use iced::futures::channel::mpsc;
+use iced::keyboard::{self, key};
+use iced::{Color, Element, Point, Size, Subscription, Task, Vector};
+use ml::input_treat::{dataset::Dataset, stats::describe};
+use ml::pipelines::value::ValueType;
+
+use graph::{BlockType, Graph};
+use runner::{Controls, ModelOut, RunEvent, RunResult};
+
+/// Valeurs proposées par le curseur du learning rate (échelle logarithmique).
+pub const LRS: [f32; 13] = [1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0];
+
+pub fn lr_index(lr: f32) -> usize {
+    LRS.iter()
+        .enumerate()
+        .min_by(|a, b| (a.1.ln() - lr.ln()).abs().total_cmp(&(b.1.ln() - lr.ln()).abs()))
+        .map_or(6, |(i, _)| i)
+}
+
+pub const SEARCH_ID: &str = "block-search";
+
+fn main() -> iced::Result {
+    iced::application(App::new, App::update, views::view)
+        .title(App::title)
+        .theme(|_: &App| style::theme())
+        .subscription(App::subscription)
+        .window(iced::window::Settings {
+            size: Size::new(1440.0, 900.0),
+            position: iced::window::Position::Centered,
+            icon: iced::window::icon::from_rgba(icon::rgba(64), 64, 64).ok(),
+            ..Default::default()
+        })
+        .antialiasing(true)
+        .run()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Editeur,
+    Executions,
+    Donnees,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeRun {
+    Idle,
+    Pending,
+    Running,
+    Done,
+}
+
+/// Le fichier chargé, pour la page Données et les blocs « Charger CSV ».
+pub struct DataInfo {
+    pub path: String,
+    pub name: String,
+    pub separator: &'static str,
+    pub dataset: Dataset,
+    pub stats: Vec<ml::input_treat::stats::ColumnStats>,
+    pub hist: Vec<Vec<u32>>,
+}
+
+impl DataInfo {
+    fn load(path: &str) -> Result<DataInfo, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let dataset = ml::input_treat::loader::parse_csv(&content).map_err(|e| e.to_string())?;
+        let stats = describe(&dataset).map_err(|e| e.to_string())?;
+        let first_line = content.lines().next().unwrap_or_default();
+        let separator = if first_line.contains(';') {
+            "point-virgule"
+        } else if first_line.contains('\t') {
+            "tabulation"
+        } else {
+            "virgule"
+        };
+        let hist = stats
+            .iter()
+            .enumerate()
+            .map(|(j, s)| {
+                let mut bins = vec![0u32; 8];
+                let span = (s.max - s.min).max(1e-9);
+                for row in dataset.rows() {
+                    let b = (((row[j] - s.min) / span) * 8.0) as usize;
+                    bins[b.min(7)] += 1;
+                }
+                bins
+            })
+            .collect();
+        Ok(DataInfo {
+            path: path.to_string(),
+            name: Path::new(path).file_name().map_or(path.to_string(), |n| n.to_string_lossy().to_string()),
+            separator,
+            dataset,
+            stats,
+            hist,
+        })
+    }
+
+    pub fn mean_of(&self, column: &str) -> Option<f32> {
+        self.stats.iter().find(|s| s.name == column).map(|s| s.mean)
+    }
+}
+
+/// Valeurs en cours de saisie dans l'inspecteur.
+#[derive(Debug, Clone, Default)]
+pub struct Draft {
+    pub lr: String,
+    pub epochs: String,
+    pub early_stop: bool,
+    pub tol: String,
+    pub test_size: f32,
+    pub shuffle: bool,
+    pub target: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Un lien en cours de tracé.
+#[derive(Debug, Clone, Copy)]
+pub struct Wiring {
+    pub from: usize,
+    pub from_port: &'static str,
+    pub ty: ValueType,
+    pub hover: Option<(usize, &'static str)>,
+}
+
+/// Une ligne du journal d'exécution.
+#[derive(Debug, Clone)]
+pub struct JournalLine {
+    pub label: String,
+    pub status: String,
+    pub color: Color,
+    pub sub: bool,
+}
+
+/// Une ligne de l'historique des exécutions.
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    pub lr: Option<f32>,
+    pub normalized: bool,
+    pub epochs: usize,
+    pub r2: Option<f32>,
+    pub mae: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Nav(Page),
+    Escape,
+    Enter,
+    FocusSearch,
+    DeleteKey,
+    // toile
+    CanvasResized(Size),
+    NodeMoved(usize, Point),
+    Pan(Vector),
+    ZoomAt(f32, Point),
+    ZoomStep(f32),
+    Fit,
+    WireStart(usize, &'static str),
+    WireHover(Option<(usize, &'static str)>),
+    WireEnd(Option<(usize, &'static str)>),
+    Detach(usize, &'static str),
+    Select(Option<usize>),
+    Place(BlockType, Point),
+    // bibliothèque
+    LibraryQuery(String),
+    LibraryPress(BlockType),
+    // inspecteur
+    DraftLr(String),
+    DraftLrIndex(usize),
+    DraftEpochs(String),
+    DraftEarlyStop(bool),
+    DraftTol(String),
+    DraftTestSize(f32),
+    DraftShuffle(bool),
+    DraftTarget(String),
+    ApplyDraft,
+    ResetDraft,
+    DeleteSelected,
+    Duplicate,
+    ChooseFile(usize),
+    FileChosen(usize, Option<PathBuf>),
+    LoadPath(usize, String),
+    FileHovered(bool),
+    FileDropped(PathBuf),
+    // page Données
+    SetTarget(String),
+    ToggleFeature(String, bool),
+    // exécution
+    Launch,
+    TogglePause,
+    StopTraining,
+    CancelAll,
+    Run(RunEvent),
+    CloseRunPanel,
+    // résultats
+    PredictInput(usize, String),
+    Predict,
+    ExportModel,
+    ExportReport,
+    CopyReport,
+    Exported(Result<String, String>),
+    DismissToast,
+    #[cfg(debug_assertions)]
+    Shot(shots::Shot),
+}
+
+pub struct App {
+    pub page: Page,
+    pub graph: Graph,
+    pub offset: Vector,
+    pub zoom: f32,
+    pub canvas_size: Size,
+    pub selected: Option<usize>,
+    pub library_query: String,
+    pub library_pick: Option<BlockType>,
+    pub placing: Option<BlockType>,
+    pub wiring: Option<Wiring>,
+    pub draft: Draft,
+    pub datasets: HashMap<String, DataInfo>,
+    /// Fichiers récents et CSV voisins : chargement en un clic, sans sélecteur Windows.
+    pub recent: Vec<String>,
+    pub nearby: Vec<String>,
+    pub drop_hover: bool,
+    pub controls: Option<Arc<Controls>>,
+    pub paused: bool,
+    pub node_runs: HashMap<usize, NodeRun>,
+    pub live_losses: HashMap<usize, Vec<f32>>,
+    pub journal: Vec<JournalLine>,
+    journal_index: HashMap<usize, usize>,
+    pub run_panel: bool,
+    pub result: Option<Arc<RunResult>>,
+    pub dirty: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub history: Vec<RunRecord>,
+    pending_record: Option<RunRecord>,
+    pub predict_inputs: Vec<String>,
+    pub prediction: Option<f32>,
+}
+
+impl App {
+    fn new() -> (Self, Task<Message>) {
+        #[cfg(debug_assertions)]
+        if shots::dir().is_some() {
+            let mut app = Self::init();
+            app.load_demo();
+            let first = std::env::var("FORGE_SHOTS_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            return (app, Task::done(Message::Shot(shots::Shot::Step(first))));
+        }
+        let mut app = Self::init();
+        app.recent = files::load_recent();
+        app.refresh_nearby();
+        (app, Task::none())
+    }
+
+    /// Pipeline immobilier des maquettes, pour les captures scriptées.
+    #[cfg(debug_assertions)]
+    fn load_demo(&mut self) {
+        let Some(path) = ["data/immobilier.csv", "../data/immobilier.csv", "../../data/immobilier.csv"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            return;
+        };
+        if let Ok(info) = DataInfo::load(path) {
+            let target = info.dataset.headers().last().cloned().unwrap_or_default();
+            self.datasets.insert(path.to_string(), info);
+            self.graph = Graph::demo(path.to_string(), target);
+        }
+    }
+
+    /// L'atelier démarre vide : aucun bloc, aucun fichier.
+    fn init() -> Self {
+        App {
+            page: Page::Editeur,
+            graph: Graph::default(),
+            offset: Vector::new(0.0, 0.0),
+            zoom: 1.0,
+            canvas_size: Size::new(900.0, 700.0),
+            selected: None,
+            library_query: String::new(),
+            library_pick: None,
+            placing: None,
+            wiring: None,
+            draft: Draft::default(),
+            datasets: HashMap::new(),
+            recent: Vec::new(),
+            nearby: Vec::new(),
+            drop_hover: false,
+            controls: None,
+            paused: false,
+            node_runs: HashMap::new(),
+            live_losses: HashMap::new(),
+            journal: Vec::new(),
+            journal_index: HashMap::new(),
+            run_panel: false,
+            result: None,
+            dirty: false,
+            error: None,
+            notice: None,
+            history: Vec::new(),
+            pending_record: None,
+            predict_inputs: Vec::new(),
+            prediction: None,
+        }
+    }
+
+    fn title(&self) -> String {
+        format!("Forge Studio · {}", self.project_name())
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let files = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::FileHovered(true)),
+            iced::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Message::FileHovered(false)),
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            _ => None,
+        });
+        let keys = keyboard::listen().filter_map(|event| {
+            let keyboard::Event::KeyPressed { key, modifiers, .. } = event else { return None };
+            match key.as_ref() {
+                keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
+                keyboard::Key::Named(key::Named::Enter) if modifiers.control() => Some(Message::Launch),
+                keyboard::Key::Named(key::Named::Enter) => Some(Message::Enter),
+                keyboard::Key::Named(key::Named::Delete) => Some(Message::DeleteKey),
+                keyboard::Key::Character("/") => Some(Message::FocusSearch),
+                _ => None,
+            }
+        });
+        Subscription::batch([keys, files])
+    }
+
+    // ---------- lecture de l'état ----------
+
+    pub fn project_name(&self) -> String {
+        self.load_node()
+            .and_then(|n| Path::new(&n.params.path).file_stem().map(|s| s.to_string_lossy().to_string()))
+            .map(|s| views::pretty(&s))
+            .unwrap_or_else(|| "Sans titre".into())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.controls.is_some()
+    }
+
+    pub fn load_node(&self) -> Option<&graph::Node> {
+        self.graph.first(|k| k == BlockType::LoadCsv).and_then(|i| self.graph.node(i))
+    }
+
+    pub fn target_node(&self) -> Option<&graph::Node> {
+        self.graph.first(|k| k == BlockType::SelectTarget).and_then(|i| self.graph.node(i))
+    }
+
+    /// Le fichier du premier bloc « Charger CSV ».
+    pub fn data(&self) -> Option<&DataInfo> {
+        self.datasets.get(&self.load_node()?.params.path)
+    }
+
+    /// Colonnes du fichier qui alimente un bloc (en remontant les fils).
+    pub fn headers_for(&self, id: usize) -> Vec<String> {
+        let load = if self.graph.kind(id) == Some(BlockType::LoadCsv) {
+            Some(id)
+        } else {
+            self.graph.upstream(id, |k| k == BlockType::LoadCsv)
+        };
+        load.and_then(|l| self.graph.node(l))
+            .and_then(|n| self.datasets.get(&n.params.path))
+            .map(|d| d.dataset.headers().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn model_id(&self) -> Option<usize> {
+        self.graph.first(BlockType::is_model)
+    }
+
+    /// Résultat du dernier run, s'il correspond encore au graphe affiché.
+    pub fn fresh_result(&self) -> Option<&RunResult> {
+        self.result.as_deref().filter(|_| !self.dirty)
+    }
+
+    pub fn model_out(&self) -> Option<&ModelOut> {
+        self.result.as_deref().and_then(|r| r.model(self.model_id()?))
+    }
+
+    pub fn eval_out(&self) -> Option<&runner::EvalOut> {
+        let r = self.result.as_deref()?;
+        let model = self.model_id()?;
+        self.graph.nodes.iter().find_map(|n| r.eval(n.id).filter(|e| e.model == model))
+    }
+
+    pub fn node_run(&self, id: usize) -> NodeRun {
+        if self.is_running() {
+            return self.node_runs.get(&id).copied().unwrap_or(NodeRun::Pending);
+        }
+        match self.fresh_result() {
+            Some(r) if r.nodes.contains_key(&id) => NodeRun::Done,
+            _ => NodeRun::Idle,
+        }
+    }
+
+    /// Les losses à afficher : en direct pendant un run, sinon le dernier résultat.
+    pub fn losses_of(&self, model: usize) -> Option<&[f32]> {
+        if self.is_running() {
+            return self.live_losses.get(&model).map(Vec::as_slice);
+        }
+        self.result.as_deref().and_then(|r| r.model(model)).map(|m| m.losses.as_slice())
+    }
+
+    /// Le bloc en cours d'exécution et le nombre de blocs commencés.
+    pub fn run_progress(&self) -> (usize, usize, Option<usize>) {
+        let done = self.node_runs.values().filter(|r| **r == NodeRun::Done).count();
+        let current = self.node_runs.iter().find(|(_, r)| **r == NodeRun::Running).map(|(id, _)| *id);
+        (done, self.graph.nodes.len(), current)
+    }
+
+    pub fn status(&self) -> (String, Color) {
+        if self.is_running() {
+            let (done, total, _) = self.run_progress();
+            let k = (done + 1).min(total);
+            if self.paused {
+                (format!("En pause · bloc {k} sur {total}"), style::AMBRE)
+            } else {
+                (format!("Exécution · bloc {k} sur {total}"), style::BRAISE)
+            }
+        } else if self.error.is_some() && self.result.is_none() {
+            ("Dernière exécution en échec".into(), style::BRAISE)
+        } else if self.result.is_some() && self.dirty {
+            ("Modifié, à relancer".into(), style::AMBRE)
+        } else if self.result.is_some() {
+            ("Dernière exécution réussie".into(), style::PATINE)
+        } else {
+            ("Brouillon".into(), style::MUTED)
+        }
+    }
+
+    /// État de validation pour la barre du bas.
+    pub fn validation(&self) -> (String, Color) {
+        if self.graph.nodes.is_empty() {
+            return ("Atelier vide".into(), style::MUTED);
+        }
+        let n = self.graph.unconnected_inputs().len();
+        if n > 0 {
+            let s = if n > 1 { "s" } else { "" };
+            return (format!("{n} entrée{s} non branchée{s}"), style::AMBRE);
+        }
+        if self.graph.nodes.iter().any(|n| n.kind == BlockType::LoadCsv && n.params.path.is_empty()) {
+            return ("Fichier CSV manquant".into(), style::AMBRE);
+        }
+        if self.graph.nodes.iter().any(|n| n.kind == BlockType::SelectTarget && n.params.target.is_empty()) {
+            return ("Colonne cible manquante".into(), style::AMBRE);
+        }
+        ("Validation OK".into(), style::PATINE)
+    }
+
+    pub fn features(&self) -> Vec<String> {
+        let (Some(load), Some(target)) = (self.load_node(), self.target_node()) else { return Vec::new() };
+        self.headers_for(load.id)
+            .into_iter()
+            .filter(|h| *h != target.params.target && !load.params.excluded.contains(h))
+            .collect()
+    }
+
+    /// Point du monde au centre de la vue.
+    fn view_center(&self) -> Point {
+        let c = Point::new(self.canvas_size.width / 2.0, self.canvas_size.height / 2.0);
+        Point::new((c.x - self.offset.x) / self.zoom, (c.y - self.offset.y) / self.zoom)
+    }
+
+    // ---------- modifications ----------
+
+    fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    fn open_draft(&mut self, id: usize) {
+        let Some(node) = self.graph.node(id) else { return };
+        let p = &node.params;
+        self.draft = Draft {
+            lr: fmt::short(p.lr),
+            epochs: p.epochs.to_string(),
+            early_stop: p.early_stop,
+            tol: fmt::short(p.tol),
+            test_size: p.test_size,
+            shuffle: p.shuffle,
+            target: (!p.target.is_empty()).then(|| p.target.clone()),
+            error: None,
+        };
+    }
+
+    fn load_file(&mut self, id: usize, path: String) {
+        // chemin absolu : les récents restent valides quel que soit le dossier de lancement
+        let path = std::path::absolute(&path).map_or(path, |p| p.to_string_lossy().to_string());
+        match DataInfo::load(&path) {
+            Ok(info) => {
+                let headers = info.dataset.headers().to_vec();
+                self.datasets.insert(path.clone(), info);
+                files::remember(&mut self.recent, &path);
+                self.refresh_nearby();
+                if let Some(node) = self.graph.node_mut(id) {
+                    node.params.path = path;
+                    node.params.excluded.clear();
+                }
+                // une cible vide en aval prend la dernière colonne
+                let targets: Vec<usize> = self
+                    .graph
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == BlockType::SelectTarget)
+                    .filter(|n| self.graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(id))
+                    .map(|n| n.id)
+                    .collect();
+                for t in targets {
+                    if let Some(n) = self.graph.node_mut(t) {
+                        if !headers.contains(&n.params.target) {
+                            n.params.target = headers.last().cloned().unwrap_or_default();
+                        }
+                    }
+                }
+                self.touch();
+            }
+            Err(e) => self.error = Some(format!("Impossible de lire ce fichier : {e}")),
+        }
+    }
+
+    /// Les CSV du dossier du dernier fichier utilisé.
+    fn refresh_nearby(&mut self) {
+        self.nearby = self
+            .recent
+            .first()
+            .and_then(|p| Path::new(p).parent())
+            .map(files::csv_in_dir)
+            .unwrap_or_default();
+    }
+
+    /// Le bloc « Charger CSV » qui reçoit un fichier déposé : le bloc sélectionné,
+    /// sinon le premier, sinon un nouveau au centre de la vue.
+    fn drop_target(&mut self) -> usize {
+        if let Some(id) = self.selected.filter(|id| self.graph.kind(*id) == Some(BlockType::LoadCsv)) {
+            return id;
+        }
+        if let Some(id) = self.graph.first(|k| k == BlockType::LoadCsv) {
+            return id;
+        }
+        let c = self.view_center();
+        self.add_block(BlockType::LoadCsv, Point::new(c.x - graph::NODE_W / 2.0, c.y - 60.0));
+        self.selected.unwrap_or_default()
+    }
+
+    fn add_block(&mut self, kind: BlockType, pos: Point) {
+        let id = self.graph.add(kind, pos);
+        self.placing = None;
+        self.library_pick = None;
+        self.selected = Some(id);
+        self.open_draft(id);
+        self.touch();
+    }
+
+    fn launch(&mut self) -> Task<Message> {
+        if self.is_running() {
+            return Task::none();
+        }
+        if let Err(e) = self.ready() {
+            self.notice = Some(e);
+            return Task::none();
+        }
+        self.error = None;
+        self.notice = None;
+        self.dirty = false;
+        self.paused = false;
+        self.node_runs.clear();
+        self.live_losses.clear();
+        self.journal.clear();
+        self.journal_index.clear();
+        self.run_panel = true;
+        self.prediction = None;
+
+        let model = self.model_id().and_then(|m| self.graph.node(m));
+        self.pending_record = model.map(|n| RunRecord {
+            lr: (n.kind == BlockType::MultipleRegression).then_some(n.params.lr),
+            normalized: self
+                .graph
+                .input_link(n.id, ml::pipelines::block::X)
+                .is_some_and(|e| self.graph.kind(e.from) == Some(BlockType::Normalisation)),
+            epochs: 0,
+            r2: None,
+            mae: None,
+        });
+
+        let controls = Arc::new(Controls::default());
+        self.controls = Some(controls.clone());
+        let (tx, rx) = mpsc::unbounded();
+        let graph = self.graph.clone();
+        std::thread::spawn(move || runner::run(graph, controls, tx));
+        Task::run(rx, Message::Run)
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        let (label, color) = self.validation();
+        if color == style::PATINE { Ok(()) } else { Err(format!("Impossible de lancer : {}.", label.to_lowercase())) }
+    }
+
+    fn journal_step(epochs: usize) -> usize {
+        match epochs {
+            0..1_000 => 100,
+            1_000..10_000 => 1_000,
+            _ => 10_000,
+        }
+    }
+
+    fn on_run_event(&mut self, event: RunEvent) {
+        match event {
+            RunEvent::Started(id) => {
+                self.node_runs.insert(id, NodeRun::Running);
+                let title = self.graph.kind(id).map_or("?", BlockType::title);
+                self.journal_index.insert(id, self.journal.len());
+                self.journal.push(JournalLine { label: title.into(), status: "démarré".into(), color: style::BRAISE, sub: false });
+            }
+            RunEvent::Finished(id) => {
+                self.node_runs.insert(id, NodeRun::Done);
+                if let Some(line) = self.journal_index.get(&id).and_then(|&i| self.journal.get_mut(i)) {
+                    line.status = "terminé".into();
+                    line.color = style::PATINE;
+                }
+            }
+            RunEvent::Losses { node, chunk } => {
+                let losses = self.live_losses.entry(node).or_default();
+                let before = losses.len();
+                losses.extend(chunk);
+                let after = losses.len();
+                let mut e = before + 1;
+                while e <= after {
+                    let step = Self::journal_step(e);
+                    if e % step == 0 {
+                        let loss = self.live_losses[&node][e - 1];
+                        self.journal.push(JournalLine {
+                            label: format!("epoch {}", fmt::int(e)),
+                            status: format!("loss {}", fmt::num(loss, 1)),
+                            color: style::MUTED,
+                            sub: true,
+                        });
+                    }
+                    e += 1;
+                }
+            }
+            RunEvent::Done(result) => {
+                self.controls = None;
+                self.paused = false;
+                self.result = Some(result);
+                if let Some(mut rec) = self.pending_record.take() {
+                    if let Some(m) = self.model_out() {
+                        rec.epochs = m.epochs;
+                    }
+                    if let Some(e) = self.eval_out() {
+                        rec.r2 = Some(e.r2);
+                        rec.mae = Some(e.mae);
+                    }
+                    self.history.push(rec);
+                }
+                self.journal.push(JournalLine {
+                    label: "Exécution".into(),
+                    status: "réussie".into(),
+                    color: style::PATINE,
+                    sub: false,
+                });
+                self.reset_prediction_inputs();
+            }
+            RunEvent::Failed(e) => {
+                self.finish_failed();
+                self.journal.push(JournalLine { label: "Exécution".into(), status: "échec".into(), color: style::BRAISE, sub: false });
+                self.error = Some(e);
+            }
+            RunEvent::Cancelled => {
+                self.finish_failed();
+                self.journal.push(JournalLine { label: "Exécution".into(), status: "annulée".into(), color: style::MUTED, sub: false });
+                self.notice = Some("Exécution annulée.".into());
+            }
+        }
+    }
+
+    fn finish_failed(&mut self) {
+        self.controls = None;
+        self.paused = false;
+        self.pending_record = None;
+        self.dirty = true;
+    }
+
+    fn reset_prediction_inputs(&mut self) {
+        let Some(m) = self.model_out() else { return };
+        let inputs = m
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let mean = self
+                    .data()
+                    .and_then(|d| d.mean_of(f))
+                    .or_else(|| m.scaling.as_ref().map(|(mu, _)| mu[i]))
+                    .unwrap_or(0.0);
+                let decimals = if mean.abs() >= 100.0 { 0 } else { 1 };
+                fmt::num(mean, decimals).replace('\u{a0}', "")
+            })
+            .collect();
+        self.predict_inputs = inputs;
+        self.prediction = None;
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Nav(page) => {
+                self.page = page;
+                self.placing = None;
+                self.wiring = None;
+            }
+            Message::Escape => {
+                if self.wiring.take().is_none() && self.placing.take().is_none() && self.library_pick.take().is_none() {
+                    self.selected = None;
+                }
+            }
+            Message::Enter => {
+                if let (Some(kind), Page::Editeur) = (self.library_pick, self.page) {
+                    let c = self.view_center();
+                    self.add_block(kind, Point::new(c.x - graph::NODE_W / 2.0, c.y - 60.0));
+                }
+            }
+            Message::FocusSearch => {
+                if self.page == Page::Editeur {
+                    return iced::widget::operation::focus(iced::widget::Id::new(SEARCH_ID));
+                }
+            }
+            Message::DeleteKey => {
+                if self.page == Page::Editeur && !self.is_running() {
+                    return self.update(Message::DeleteSelected);
+                }
+            }
+
+            // ---------- toile ----------
+            Message::CanvasResized(size) => self.canvas_size = size,
+            Message::NodeMoved(id, pos) => {
+                if let Some(n) = self.graph.node_mut(id) {
+                    n.pos = pos;
+                }
+            }
+            Message::Pan(delta) => self.offset = self.offset + delta,
+            Message::ZoomAt(factor, screen) => {
+                let zoom = (self.zoom * factor).clamp(0.4, 2.0);
+                // le point sous le curseur reste immobile
+                let world = Point::new((screen.x - self.offset.x) / self.zoom, (screen.y - self.offset.y) / self.zoom);
+                self.offset = Vector::new(screen.x - world.x * zoom, screen.y - world.y * zoom);
+                self.zoom = zoom;
+            }
+            Message::ZoomStep(factor) => {
+                let c = Point::new(self.canvas_size.width / 2.0, self.canvas_size.height / 2.0);
+                return self.update(Message::ZoomAt(factor, c));
+            }
+            Message::Fit => {
+                if let Some(b) = self.graph.bounds() {
+                    let pad = 60.0;
+                    let zoom = ((self.canvas_size.width - pad * 2.0) / b.width)
+                        .min((self.canvas_size.height - pad * 2.0) / b.height)
+                        .clamp(0.4, 1.0);
+                    self.zoom = zoom;
+                    self.offset = Vector::new(
+                        (self.canvas_size.width - b.width * zoom) / 2.0 - b.x * zoom,
+                        (self.canvas_size.height - b.height * zoom) / 2.0 - b.y * zoom,
+                    );
+                }
+            }
+            Message::WireStart(from, port) => {
+                let ty = self.graph.kind(from).and_then(|k| k.outputs().into_iter().find(|p| p.name == port));
+                if let Some(p) = ty {
+                    self.wiring = Some(Wiring { from, from_port: p.name, ty: p.ty, hover: None });
+                    self.selected = None;
+                }
+            }
+            Message::WireHover(target) => {
+                if let Some(w) = &mut self.wiring {
+                    w.hover = target;
+                }
+            }
+            Message::WireEnd(target) => {
+                if let (Some(w), Some((to, port))) = (self.wiring.take(), target) {
+                    match self.graph.connect(w.from, w.from_port, to, port) {
+                        Ok(()) => self.touch(),
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+            }
+            Message::Detach(to, port) => {
+                if let Some(edge) = self.graph.disconnect_input(to, port) {
+                    self.touch();
+                    return self.update(Message::WireStart(edge.from, edge.from_port));
+                }
+            }
+            Message::Select(id) => {
+                self.selected = id;
+                self.library_pick = None;
+                if let Some(id) = id {
+                    self.graph.raise(id);
+                    self.open_draft(id);
+                }
+            }
+            Message::Place(kind, pos) => self.add_block(kind, pos),
+
+            // ---------- bibliothèque ----------
+            Message::LibraryQuery(q) => self.library_query = q,
+            Message::LibraryPress(kind) => {
+                self.library_pick = Some(kind);
+                self.placing = Some(kind);
+                self.selected = None;
+            }
+
+            // ---------- inspecteur ----------
+            Message::DraftLr(s) => self.draft.lr = s,
+            Message::DraftLrIndex(i) => self.draft.lr = fmt::short(LRS[i]),
+            Message::DraftEpochs(s) => self.draft.epochs = s,
+            Message::DraftEarlyStop(b) => self.draft.early_stop = b,
+            Message::DraftTol(s) => self.draft.tol = s,
+            Message::DraftTestSize(v) => self.draft.test_size = v,
+            Message::DraftShuffle(b) => self.draft.shuffle = b,
+            Message::DraftTarget(t) => self.draft.target = Some(t),
+            Message::ResetDraft => {
+                if let Some(id) = self.selected {
+                    self.open_draft(id);
+                }
+            }
+            Message::ApplyDraft => {
+                let Some(id) = self.selected else { return Task::none() };
+                let d = self.draft.clone();
+                let Some(node) = self.graph.node_mut(id) else { return Task::none() };
+                let before = node.params.clone();
+                match node.kind {
+                    BlockType::MultipleRegression => {
+                        let lr = fmt::parse(&d.lr).filter(|v| *v > 0.0);
+                        let epochs = d.epochs.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok().filter(|e| *e > 0);
+                        let tol = fmt::parse(&d.tol).filter(|v| *v >= 0.0);
+                        match (lr, epochs, tol) {
+                            (Some(lr), Some(e), Some(t)) => {
+                                node.params.lr = lr;
+                                node.params.epochs = e;
+                                node.params.early_stop = d.early_stop;
+                                node.params.tol = t;
+                            }
+                            _ => {
+                                self.draft.error = Some(
+                                    "Learning rate > 0, epochs entier positif, tolérance ≥ 0 (ex. 1e-6).".into(),
+                                );
+                                return Task::none();
+                            }
+                        }
+                    }
+                    BlockType::TrainTestSplit => {
+                        node.params.test_size = d.test_size;
+                        node.params.shuffle = d.shuffle;
+                    }
+                    BlockType::SelectTarget => {
+                        if let Some(t) = d.target {
+                            node.params.target = t;
+                        }
+                    }
+                    _ => {}
+                }
+                self.draft.error = None;
+                if node.params != before {
+                    self.touch();
+                }
+            }
+            Message::DeleteSelected => {
+                if let Some(id) = self.selected.take() {
+                    self.graph.remove(id);
+                    self.touch();
+                }
+            }
+            Message::Duplicate => {
+                if let Some(node) = self.selected.and_then(|id| self.graph.node(id)).cloned() {
+                    let id = self.graph.add_with(node.kind, node.pos + Vector::new(28.0, 28.0), node.params);
+                    self.selected = Some(id);
+                    self.open_draft(id);
+                    self.touch();
+                }
+            }
+            Message::ChooseFile(id) => {
+                let dir = self.recent.first().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
+                return file_dialog(move |dialog| {
+                    let dialog = dialog.add_filter("CSV", &["csv", "txt"]).set_title("Choisir un fichier CSV");
+                    match dir {
+                        Some(d) => dialog.set_directory(d),
+                        None => dialog,
+                    }
+                    .pick_file()
+                })
+                .map(move |f| Message::FileChosen(id, f.map(|h| h.path().to_path_buf())));
+            }
+            Message::LoadPath(id, path) => self.load_file(id, path),
+            Message::FileHovered(on) => self.drop_hover = on,
+            Message::FileDropped(path) => {
+                self.drop_hover = false;
+                if !files::is_csv(&path) {
+                    self.notice = Some("Seuls les fichiers .csv ou .txt peuvent être chargés.".into());
+                } else if !self.is_running() {
+                    let id = self.drop_target();
+                    self.load_file(id, path.to_string_lossy().to_string());
+                    self.selected = Some(id);
+                    self.open_draft(id);
+                }
+            }
+            Message::FileChosen(id, Some(path)) => self.load_file(id, path.to_string_lossy().to_string()),
+            Message::FileChosen(_, None) => {}
+
+            // ---------- page Données ----------
+            Message::SetTarget(t) => {
+                if let Some(id) = self.target_node().map(|n| n.id) {
+                    if let Some(n) = self.graph.node_mut(id) {
+                        n.params.target = t.clone();
+                    }
+                    if let Some(load) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
+                        load.params.excluded.retain(|c| *c != t);
+                    }
+                    self.touch();
+                }
+            }
+            Message::ToggleFeature(col, on) => {
+                let n_features = self.features().len();
+                if let Some(load) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
+                    if on {
+                        load.params.excluded.retain(|c| *c != col);
+                    } else if n_features > 1 {
+                        load.params.excluded.push(col);
+                    } else {
+                        self.notice = Some("Gardez au moins une variable.".into());
+                        return Task::none();
+                    }
+                    self.touch();
+                }
+            }
+
+            // ---------- exécution ----------
+            Message::Launch => return self.launch(),
+            Message::TogglePause => {
+                if let Some(c) = &self.controls {
+                    self.paused = !self.paused;
+                    c.paused.store(self.paused, Ordering::Relaxed);
+                }
+            }
+            Message::StopTraining => {
+                if let Some(c) = &self.controls {
+                    c.stop.store(true, Ordering::Relaxed);
+                    self.paused = false;
+                }
+            }
+            Message::CancelAll => {
+                if let Some(c) = &self.controls {
+                    c.cancel.store(true, Ordering::Relaxed);
+                    self.paused = false;
+                }
+            }
+            Message::Run(event) => self.on_run_event(event),
+            Message::CloseRunPanel => self.run_panel = false,
+
+            // ---------- résultats ----------
+            Message::PredictInput(i, s) => {
+                if let Some(v) = self.predict_inputs.get_mut(i) {
+                    *v = s;
+                }
+            }
+            Message::Predict => {
+                let values: Option<Vec<f32>> = self.predict_inputs.iter().map(|s| fmt::parse(s)).collect();
+                match (values, self.model_out()) {
+                    (Some(v), Some(m)) => self.prediction = Some(m.predict(&v)),
+                    (None, _) => self.notice = Some("Chaque champ doit contenir un nombre.".into()),
+                    _ => {}
+                }
+            }
+            Message::ExportModel => {
+                let Some(json) = self.model_json() else { return Task::none() };
+                return save_file("modele.json", json);
+            }
+            Message::ExportReport => {
+                let Some(report) = self.report_markdown() else { return Task::none() };
+                return save_file("rapport.md", report);
+            }
+            Message::CopyReport => {
+                let Some(report) = self.report_markdown() else { return Task::none() };
+                self.notice = Some("Rapport copié dans le presse-papiers.".into());
+                return iced::clipboard::write(report);
+            }
+            Message::Exported(Ok(path)) => self.notice = Some(format!("Enregistré : {path}")),
+            Message::Exported(Err(e)) => {
+                if !e.is_empty() {
+                    self.error = Some(e);
+                }
+            }
+            Message::DismissToast => {
+                self.error = None;
+                self.notice = None;
+            }
+            #[cfg(debug_assertions)]
+            Message::Shot(shot) => return self.shot(shot),
+        }
+        Task::none()
+    }
+
+    // ---------- exports ----------
+
+    pub fn target_name(&self) -> Option<String> {
+        self.target_node().map(|n| n.params.target.clone()).filter(|t| !t.is_empty())
+    }
+
+    fn model_json(&self) -> Option<String> {
+        let m = self.model_out()?;
+        let value = serde_json::json!({
+            "model": match m.kind { BlockType::SimpleRegression => "simple_linear_regression", _ => "multiple_linear_regression" },
+            "target": self.target_name(),
+            "features": m.features,
+            "weights": m.weights,
+            "bias": m.bias,
+            "scaler": m.scaling.as_ref().map(|(mean, std)| serde_json::json!({ "mean": mean, "std": std })),
+            "training": {
+                "epochs": m.epochs,
+                "max_epochs": m.max_epochs,
+                "stop": m.stop.label(),
+                "r2_train": m.r2_train,
+                "n_train": m.n_train,
+            },
+            "evaluation": self.eval_out().map(|e| serde_json::json!({ "r2": e.r2, "mae": e.mae, "n_test": e.y_true.len() })),
+        });
+        serde_json::to_string_pretty(&value).ok()
+    }
+
+    fn report_markdown(&self) -> Option<String> {
+        let m = self.model_out()?;
+        let mut s = format!("# Rapport Forge Studio · {}\n\n", self.project_name());
+        if let Some(d) = self.data() {
+            s += &format!("- Fichier : `{}` ({} lignes)\n", d.name, d.dataset.n_row());
+        }
+        if let Some(t) = self.target_name() {
+            s += &format!("- Cible : {t}\n");
+        }
+        s += &format!("- Variables : {}\n", m.features.join(", "));
+        s += &format!("- Epochs : {} (max {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
+        s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
+        s += &format!("- R² train : {}\n", fmt::num(m.r2_train, 4));
+        if let Some(e) = self.eval_out() {
+            s += &format!("- R² test : {}\n- MAE test : {}\n", fmt::num(e.r2, 4), fmt::num(e.mae, 3));
+        }
+        s += "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n";
+        for (f, w) in m.features.iter().zip(&m.weights) {
+            s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
+        }
+        s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
+        if !self.history.is_empty() {
+            s += "\n## Historique des exécutions\n\n| Run | Learning rate | Normalisation | Epochs | R² test | MAE test |\n|---|---|---|---|---|---|\n";
+            for (i, r) in self.history.iter().enumerate() {
+                s += &format!(
+                    "| {} | {} | {} | {} | {} | {} |\n",
+                    i + 1,
+                    r.lr.map_or("—".into(), fmt::short),
+                    if r.normalized { "Oui" } else { "Non" },
+                    r.epochs,
+                    r.r2.map_or("—".into(), |v| fmt::num(v, 3)),
+                    r.mae.map_or("—".into(), |v| fmt::num(v, 2)),
+                );
+            }
+        }
+        Some(s)
+    }
+}
+
+fn save_file(name: &'static str, content: String) -> Task<Message> {
+    file_dialog(move |dialog| dialog.set_file_name(name).save_file()).map(move |handle| {
+        let Some(handle) = handle else { return Message::Exported(Err(String::new())) };
+        let path = handle.path().to_path_buf();
+        Message::Exported(
+            std::fs::write(&path, &content).map(|_| path.to_string_lossy().to_string()).map_err(|e| e.to_string()),
+        )
+    })
+}
+
+/// Ouvre un sélecteur de fichiers (asynchrone : l'interface reste réactive).
+///
+/// Le sélecteur n'est pas rattaché à la fenêtre : rfd l'affiche depuis un thread
+/// à part, et Windows refuse alors un propriétaire appartenant au thread principal
+/// (le dialogue ne s'ouvre pas du tout).
+fn file_dialog<F, Fut, T>(build: F) -> Task<T>
+where
+    F: FnOnce(rfd::AsyncFileDialog) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    Task::future(build(rfd::AsyncFileDialog::new()))
+}
+
+pub type El<'a> = Element<'a, Message>;
