@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     error::error::ForgeError,
+    model::callback::{Control, EpochInfo},
     pipelines::{
         graph::{NodeId, Pipeline},
         validate::{topological_order, validate},
@@ -9,7 +10,25 @@ use crate::{
     },
 };
 
+// Ce que l'exécuteur raconte pendant qu'il travaille
+pub enum ExecEvent {
+    BlockStarted { node: NodeId },
+    Epoch { node: NodeId, info: EpochInfo },
+    BlockFinished { node: NodeId },
+}
+
+// Raccourci : exécute le pipeline sans écouter les événements
 pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, ForgeError> {
+    execute_with_events(pipeline, &mut |_| Control::Continue)
+}
+
+// Exécute le pipeline en envoyant un événement à chaque étape.
+// Répondre Stop sur un BlockStarted annule l'exécution (Cancelled).
+// Répondre Stop sur un Epoch arrête seulement l'entraînement en cours.
+pub fn execute_with_events(
+    pipeline: &Pipeline,
+    on_event: &mut dyn FnMut(ExecEvent) -> Control,
+) -> Result<HashMap<(NodeId, String), Value>, ForgeError> {
     validate(pipeline)?;
     let order = topological_order(pipeline)?;
     let mut shop: HashMap<(NodeId, String), Value> = HashMap::new();
@@ -17,7 +36,14 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
     for id in order {
         let bloc = pipeline.node(id)?;
 
-        // a + b + c : rassembler les entrées, puis lancer le bloc
+        // prévenir que le bloc démarre, et s'arrêter si on nous le demande
+        if matches!(on_event(ExecEvent::BlockStarted { node: id }), Control::Stop) {
+            return Err(ForgeError::Cancelled {
+                context: "execute_with_events",
+            });
+        }
+
+        // rassembler les entrées, puis lancer le bloc
         let outputs = {
             let mut inputs: HashMap<&'static str, &Value> = HashMap::new();
 
@@ -27,31 +53,36 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
                     .iter()
                     .find(|l| l.to == id && l.to_port == port.name)
                     .ok_or_else(|| ForgeError::MissingInput {
-                        context: "execute",
+                        context: "execute_with_events",
                         port: port.name.to_string(),
                     })?;
 
                 let value = shop
                     .get(&(link.from, link.from_port.clone()))
                     .ok_or_else(|| ForgeError::MissingInput {
-                        context: "execute",
+                        context: "execute_with_events",
                         port: port.name.to_string(),
                     })?;
 
                 inputs.insert(port.name, value);
             }
 
-            bloc.kind.run(&inputs)?
+            // chaque epoch du bloc devient un événement, avec le numéro du bloc
+            bloc.kind
+                .run(&inputs, &mut |info| on_event(ExecEvent::Epoch { node: id, info }))?
         };
 
-        // d : ranger les sorties dans le magasin
+        // ranger les sorties dans le magasin
         for (port, value) in outputs {
             shop.insert((id, port.to_string()), value);
         }
+
+        on_event(ExecEvent::BlockFinished { node: id });
     }
 
     Ok(shop)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,8 +119,8 @@ mod tests {
     }
 
     // Le pipeline complet : chargement, cible, split, scaler, régression, évaluation.
-    // Renvoie le pipeline et l'identifiant du bloc Evaluate.
-    fn build(path: String, regression: BlockKind) -> (Pipeline, NodeId) {
+    // Renvoie le pipeline, l'identifiant de la régression et celui d'Evaluate.
+    fn build(path: String, regression: BlockKind) -> (Pipeline, NodeId, NodeId) {
         let mut p = Pipeline::new();
         let load = p.add_blocks(BlockKind::LoadCsv { path });
         let split = p.add_blocks(BlockKind::SplitTarget {
@@ -114,7 +145,7 @@ mod tests {
         p.connect(scaler, X_TEST, eval, X).unwrap();
         p.connect(tts, Y_TEST, eval, Y).unwrap();
 
-        (p, eval)
+        (p, reg, eval)
     }
 
     fn r2_of(shop: &HashMap<(NodeId, String), Value>, eval: NodeId) -> f32 {
@@ -130,7 +161,7 @@ mod tests {
     #[test]
     fn execute_full_pipeline_with_simple_regression() {
         let path = write_csv("forge_exec_simple.csv");
-        let (p, eval) = build(path, BlockKind::SimpleLinearRegression);
+        let (p, _, eval) = build(path, BlockKind::SimpleLinearRegression);
 
         let shop = execute(&p).unwrap();
 
@@ -141,7 +172,7 @@ mod tests {
     #[test]
     fn execute_full_pipeline_with_multiple_regression() {
         let path = write_csv("forge_exec_multiple.csv");
-        let (p, eval) = build(path, multiple_regression());
+        let (p, _, eval) = build(path, multiple_regression());
 
         let shop = execute(&p).unwrap();
 
@@ -166,7 +197,7 @@ mod tests {
         let by_hand = evaluate(&model, &x_test, &y_test).unwrap().r2;
 
         // avec le pipeline
-        let (p, eval) = build(path, multiple_regression());
+        let (p, _, eval) = build(path, multiple_regression());
         let shop = execute(&p).unwrap();
         let by_pipeline = r2_of(&shop, eval);
 
@@ -179,7 +210,7 @@ mod tests {
     #[test]
     fn shop_contains_every_output_of_every_block() {
         let path = write_csv("forge_exec_shop.csv");
-        let (p, _) = build(path, BlockKind::SimpleLinearRegression);
+        let (p, _, _) = build(path, BlockKind::SimpleLinearRegression);
 
         let shop = execute(&p).unwrap();
 
@@ -221,6 +252,117 @@ mod tests {
 
         assert!(shop.contains_key(&(simple, MODEL.to_string())));
         assert!(shop.contains_key(&(multiple, MODEL.to_string())));
+    }
+
+    // ---------- événements ----------
+
+    #[test]
+    fn events_follow_execution_order() {
+        let path = write_csv("forge_exec_events_order.csv");
+        let mut p = Pipeline::new();
+        let load = p.add_blocks(BlockKind::LoadCsv { path });
+        let split = p.add_blocks(BlockKind::SplitTarget {
+            target: "y".to_string(),
+        });
+        p.connect(load, DATASET, split, DATASET).unwrap();
+
+        let mut events: Vec<(&'static str, NodeId)> = Vec::new();
+        execute_with_events(&p, &mut |event| {
+            match event {
+                ExecEvent::BlockStarted { node } => events.push(("started", node)),
+                ExecEvent::Epoch { node, .. } => events.push(("epoch", node)),
+                ExecEvent::BlockFinished { node } => events.push(("finished", node)),
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                ("started", load),
+                ("finished", load),
+                ("started", split),
+                ("finished", split),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_epoch_is_reported_with_its_block() {
+        let path = write_csv("forge_exec_events_epochs.csv");
+        let (p, reg, _) = build(
+            path,
+            BlockKind::MultipleLinearRegression {
+                lr: 0.05,
+                epochs: 50,
+                tol: None,
+            },
+        );
+
+        let mut epoch_nodes: Vec<NodeId> = Vec::new();
+        execute_with_events(&p, &mut |event| {
+            if let ExecEvent::Epoch { node, .. } = event {
+                epoch_nodes.push(node);
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(epoch_nodes.len(), 50);
+        assert!(epoch_nodes.iter().all(|&n| n == reg));
+    }
+
+    #[test]
+    fn losses_can_be_collected_from_events() {
+        let path = write_csv("forge_exec_events_losses.csv");
+        let (p, _, _) = build(path, multiple_regression());
+
+        let mut losses: Vec<f32> = Vec::new();
+        execute_with_events(&p, &mut |event| {
+            if let ExecEvent::Epoch { info, .. } = event {
+                losses.push(info.loss);
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        // la loss diminue au fil de l'entraînement
+        assert!(!losses.is_empty());
+        assert!(losses.last().unwrap() < losses.first().unwrap());
+    }
+
+    #[test]
+    fn stop_on_epoch_stops_training_but_finishes_the_pipeline() {
+        let path = write_csv("forge_exec_events_stop_epoch.csv");
+        let (p, _, eval) = build(path, multiple_regression());
+
+        let mut epochs = 0;
+        let shop = execute_with_events(&p, &mut |event| {
+            if let ExecEvent::Epoch { .. } = event {
+                epochs += 1;
+                return Control::Stop;
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        // une seule epoch, puis l'évaluation a quand même eu lieu
+        assert_eq!(epochs, 1);
+        assert!(shop.contains_key(&(eval, REPORT.to_string())));
+    }
+
+    #[test]
+    fn stop_on_block_started_cancels_execution() {
+        let path = write_csv("forge_exec_events_cancel.csv");
+        let (p, _, eval) = build(path, BlockKind::SimpleLinearRegression);
+
+        let result = execute_with_events(&p, &mut |event| match event {
+            ExecEvent::BlockStarted { node } if node == eval => Control::Stop,
+            _ => Control::Continue,
+        });
+
+        assert!(matches!(result, Err(ForgeError::Cancelled { .. })));
     }
 
     // ---------- erreurs ----------

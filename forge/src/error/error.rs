@@ -23,7 +23,8 @@ pub enum ForgeError {
     UnknowNode { context: &'static str, id: usize },
     UnknowPort { context: &'static str, node : usize, port: String },
     InputAlreadyConnected { context: &'static str, node : usize, port: String },
-    Cycle { context: &'static str }
+    Cycle { context: &'static str },
+    Cancelled { context: &'static str }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -52,7 +53,8 @@ impl fmt::Display for ForgeError{
             ForgeError::UnknowNode { context, id } => write!(f, "{context} : {id}"),
             ForgeError::UnknowPort { context, node, port } => write!(f, "{context} : {node}-{port}"),
             ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}"),
-            ForgeError::Cycle { context } => write!(f, "{context}")
+            ForgeError::Cycle { context } => write!(f, "{context}"),
+            ForgeError::Cancelled { context } => write!(f, "{context}")
         }
     }
 }

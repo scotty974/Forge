@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use ml::{
     error::error::ForgeError,
     input_treat::stats::describe,
+    model::callback::Control,
     pipelines::{
         block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN},
-        executor::execute,
+        executor::{execute_with_events, ExecEvent},
         graph::{NodeId, Pipeline},
         value::Value,
     },
-    plot::plotter::plot_predictions,
+    plot::plotter::{plot_loss, plot_predictions},
 };
 
 fn main() -> Result<(), ForgeError> {
@@ -38,12 +39,29 @@ fn main() -> Result<(), ForgeError> {
     p.connect(scaler, X_TEST, eval, X)?;
     p.connect(tts, Y_TEST, eval, Y)?;
 
-    // 3. Exécution (validation comprise)
-    let shop = execute(&p)?;
+    // 3. Exécution, en suivant la progression
+    let mut losses: Vec<f32> = Vec::new();
+    let shop = execute_with_events(&p, &mut |event| {
+        match event {
+            ExecEvent::BlockStarted { node } => {
+                if let Ok(n) = p.node(node) {
+                    println!("> {}", n.kind.name());
+                }
+            }
+            ExecEvent::Epoch { info, .. } => {
+                if info.epoch % 1000 == 0 {
+                    println!("  epoch {:>6} | loss {:.4}", info.epoch, info.loss);
+                }
+                losses.push(info.loss);
+            }
+            ExecEvent::BlockFinished { .. } => {}
+        }
+        Control::Continue
+    })?;
 
-    // 4. Les données chargées, lues dans le magasin
+    // 4. Les données chargées
     let dataset = get(&shop, load, DATASET)?.as_dataset()?;
-    println!("{} lignes, {} colonnes", dataset.n_row(), dataset.n_cols());
+    println!("\n{} lignes, {} colonnes", dataset.n_row(), dataset.n_cols());
     println!("\n{:<15} {:>10} {:>10} {:>10} {:>10}", "colonne", "min", "max", "moyenne", "écart-type");
     for s in describe(dataset)? {
         println!("{:<15} {:>10.2} {:>10.2} {:>10.2} {:>10.2}", s.name, s.min, s.max, s.mean, s.std);
@@ -52,13 +70,21 @@ fn main() -> Result<(), ForgeError> {
     // 5. Résultats
     let report = get(&shop, eval, REPORT)?.as_report()?;
     println!("\n=== {} ===", p.node(reg)?.kind.name());
-    println!("R2  (test) : {:.4}", report.r2);
-    println!("MAE (test) : {:.4}", report.mae);
+    println!("Epochs effectuées  : {}", losses.len());
+    if let Some(last) = losses.last() {
+        println!("MSE finale (train) : {last:.4}");
+    }
+    println!("R2  (test)         : {:.4}", report.r2);
+    println!("MAE (test)         : {:.4}", report.mae);
 
-    // 6. Graphique des prédictions
+    // 6. Graphiques
+    if !losses.is_empty() {
+        plot_loss(&losses)?;
+        println!("\nCourbe de loss : result/loss_graph.png");
+    }
     let y_test = get(&shop, tts, Y_TEST)?.as_target()?;
     plot_predictions(y_test, &report.predictions)?;
-    println!("\nCourbe de prédiction : result/predictions_graph.png");
+    println!("Courbe de prédiction : result/predictions_graph.png");
 
     Ok(())
 }

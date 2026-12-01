@@ -106,7 +106,7 @@ impl Model for MultipleLinearRegression {
         self.weights = vec![0.0; n_features];
         self.bias = 0.0;
 
-        for epoch in 0..self.epoch {
+        for epoch in 1..=self.epoch {
             let predict = self.predict(x)?;
 
             let errors: Vec<f32> = predict.iter().zip(y).map(|(p, yi)| p - yi).collect();
@@ -143,6 +143,10 @@ impl Model for MultipleLinearRegression {
             }
         }
         Ok(())
+    }
+
+    fn loss_history(&self) -> &[f32] {
+        &self.loss_history
     }
 }
 

@@ -17,4 +17,7 @@ pub trait Model {
 
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError>;
     fn name(&self) -> &'static str;
+    fn loss_history(&self) -> &[f32] {
+        &[]
+    }
 }

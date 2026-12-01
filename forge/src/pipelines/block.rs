@@ -4,7 +4,11 @@ use crate::{
     error::error::ForgeError,
     input_treat::loader::load_csv,
     linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression},
-    model::{evaluate::evaluate, model::Model},
+    model::{
+        callback::{Control, EpochInfo},
+        evaluate::evaluate,
+        model::Model,
+    },
     pipelines::value::{Value, ValueType},
     preprocessing::scaler::StandardScaler,
     utils::split::train_test_split,
@@ -176,6 +180,7 @@ impl BlockKind {
     pub fn run(
         &self,
         inputs: &HashMap<&'static str, &Value>,
+        on_epoch: &mut dyn FnMut(EpochInfo) -> Control,
     ) -> Result<HashMap<&'static str, Value>, ForgeError> {
         match self {
             BlockKind::LoadCsv { path } => {
@@ -227,7 +232,7 @@ impl BlockKind {
                 let y = input(inputs, Y)?.as_target()?;
 
                 let mut model = LinearRegression::new();
-                model.fit(x, y)?;
+                model.fit_with_callback(x, y, on_epoch)?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
@@ -240,7 +245,7 @@ impl BlockKind {
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t);
                 }
-                model.fit(x, y)?;
+                model.fit_with_callback(x, y, on_epoch)?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
@@ -277,6 +282,14 @@ mod tests {
     use super::*;
     use crate::input_treat::dataset::Dataset;
     use crate::model::evaluate::EvaluationReport;
+
+    // Lance un bloc sans s'occuper des epochs
+    fn run(
+        kind: &BlockKind,
+        inputs: &HashMap<&'static str, &Value>,
+    ) -> Result<HashMap<&'static str, Value>, ForgeError> {
+        kind.run(inputs, &mut |_| Control::Continue)
+    }
 
     // ---------- données de test : y = 2x + 1 sur 10 points ----------
 
@@ -315,11 +328,20 @@ mod tests {
     // Tous les blocs qui ne lisent pas de fichier
     fn blocks_without_file() -> Vec<BlockKind> {
         vec![
-            BlockKind::SplitTarget { target: "y".to_string() },
-            BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) },
+            BlockKind::SplitTarget {
+                target: "y".to_string(),
+            },
+            BlockKind::TrainTestSplit {
+                test_size: 0.2,
+                seed: Some(42),
+            },
             BlockKind::StandardScale,
             BlockKind::SimpleLinearRegression,
-            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 1_000, tol: None },
+            BlockKind::MultipleLinearRegression {
+                lr: 0.01,
+                epochs: 1_000,
+                tol: None,
+            },
             BlockKind::Evaluate,
         ]
     }
@@ -338,7 +360,7 @@ mod tests {
             let inputs: HashMap<&'static str, &Value> =
                 values.iter().map(|(name, v)| (*name, v)).collect();
 
-            let outputs = match kind.run(&inputs) {
+            let outputs = match run(&kind, &inputs) {
                 Ok(o) => o,
                 Err(e) => panic!("{} : run a échoué : {}", kind.name(), e),
             };
@@ -349,7 +371,13 @@ mod tests {
                 let value = outputs
                     .get(port.name)
                     .unwrap_or_else(|| panic!("{} : sortie '{}' absente", kind.name(), port.name));
-                assert_eq!(value.value_type(), port.value_type, "{} : {}", kind.name(), port.name);
+                assert_eq!(
+                    value.value_type(),
+                    port.value_type,
+                    "{} : {}",
+                    kind.name(),
+                    port.name
+                );
             }
         }
     }
@@ -361,10 +389,20 @@ mod tests {
             let outputs: Vec<&str> = kind.outputs().iter().map(|p| p.name).collect();
 
             for (i, name) in inputs.iter().enumerate() {
-                assert!(!inputs[..i].contains(name), "{} : entrée '{}' en double", kind.name(), name);
+                assert!(
+                    !inputs[..i].contains(name),
+                    "{} : entrée '{}' en double",
+                    kind.name(),
+                    name
+                );
             }
             for (i, name) in outputs.iter().enumerate() {
-                assert!(!outputs[..i].contains(name), "{} : sortie '{}' en double", kind.name(), name);
+                assert!(
+                    !outputs[..i].contains(name),
+                    "{} : sortie '{}' en double",
+                    kind.name(),
+                    name
+                );
             }
         }
     }
@@ -375,9 +413,11 @@ mod tests {
     fn load_csv_reads_a_file() {
         let path = std::env::temp_dir().join("forge_block_load_csv_test.csv");
         std::fs::write(&path, "x,y\n1,3\n2,5\n").unwrap();
-        let kind = BlockKind::LoadCsv { path: path.to_string_lossy().to_string() };
+        let kind = BlockKind::LoadCsv {
+            path: path.to_string_lossy().to_string(),
+        };
 
-        let outputs = kind.run(&HashMap::new()).unwrap();
+        let outputs = run(&kind, &HashMap::new()).unwrap();
         let ds = outputs.get(DATASET).unwrap().as_dataset().unwrap();
 
         assert_eq!(ds.headers(), &["x", "y"]);
@@ -388,12 +428,20 @@ mod tests {
     fn split_target_separates_x_and_y() {
         let dataset = sample(ValueType::Dataset);
         let inputs = HashMap::from([(DATASET, &dataset)]);
-        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+        let kind = BlockKind::SplitTarget {
+            target: "y".to_string(),
+        };
 
-        let outputs = kind.run(&inputs).unwrap();
+        let outputs = run(&kind, &inputs).unwrap();
 
-        assert_eq!(outputs.get(X).unwrap().as_features().unwrap(), xs().as_slice());
-        assert_eq!(outputs.get(Y).unwrap().as_target().unwrap(), ys().as_slice());
+        assert_eq!(
+            outputs.get(X).unwrap().as_features().unwrap(),
+            xs().as_slice()
+        );
+        assert_eq!(
+            outputs.get(Y).unwrap().as_target().unwrap(),
+            ys().as_slice()
+        );
     }
 
     #[test]
@@ -401,11 +449,17 @@ mod tests {
         let x = sample(ValueType::Features);
         let y = sample(ValueType::Target);
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
-        let kind = BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) };
+        let kind = BlockKind::TrainTestSplit {
+            test_size: 0.2,
+            seed: Some(42),
+        };
 
-        let outputs = kind.run(&inputs).unwrap();
+        let outputs = run(&kind, &inputs).unwrap();
 
-        assert_eq!(outputs.get(X_TRAIN).unwrap().as_features().unwrap().len(), 8);
+        assert_eq!(
+            outputs.get(X_TRAIN).unwrap().as_features().unwrap().len(),
+            8
+        );
         assert_eq!(outputs.get(X_TEST).unwrap().as_features().unwrap().len(), 2);
         assert_eq!(outputs.get(Y_TRAIN).unwrap().as_target().unwrap().len(), 8);
         assert_eq!(outputs.get(Y_TEST).unwrap().as_target().unwrap().len(), 2);
@@ -418,14 +472,18 @@ mod tests {
         let x_test = Value::Features(vec![vec![100.0]]);
         let inputs = HashMap::from([(X_TRAIN, &x_train), (X_TEST, &x_test)]);
 
-        let outputs = BlockKind::StandardScale.run(&inputs).unwrap();
+        let outputs = run(&BlockKind::StandardScale, &inputs).unwrap();
 
         let train = outputs.get(X_TRAIN).unwrap().as_features().unwrap();
         let test = outputs.get(X_TEST).unwrap().as_features().unwrap();
         assert!((train[0][0] - -1.0).abs() < 1e-4);
         assert!((train[1][0] - 1.0).abs() < 1e-4);
         // si le scaler avait appris sur le test, la valeur serait très différente
-        assert!((test[0][0] - 99.0).abs() < 1e-3, "test normalisé = {}", test[0][0]);
+        assert!(
+            (test[0][0] - 99.0).abs() < 1e-3,
+            "test normalisé = {}",
+            test[0][0]
+        );
     }
 
     #[test]
@@ -436,26 +494,101 @@ mod tests {
 
         for kind in [
             BlockKind::SimpleLinearRegression,
-            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 10_000, tol: None },
+            BlockKind::MultipleLinearRegression {
+                lr: 0.01,
+                epochs: 10_000,
+                tol: None,
+            },
         ] {
-            let model_out = kind.run(&inputs).unwrap();
+            let model_out = run(&kind, &inputs).unwrap();
             let model = model_out.get(MODEL).unwrap();
 
             let eval_inputs = HashMap::from([(MODEL, model), (X, &x), (Y, &y)]);
-            let eval_out = BlockKind::Evaluate.run(&eval_inputs).unwrap();
+            let eval_out = run(&BlockKind::Evaluate, &eval_inputs).unwrap();
             let report = eval_out.get(REPORT).unwrap().as_report().unwrap();
 
             assert!(report.r2 > 0.999, "{} : R2 = {}", kind.name(), report.r2);
         }
     }
 
+    // ---------- callback d'epoch ----------
+
+    #[test]
+    fn multiple_regression_reports_every_epoch() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::MultipleLinearRegression {
+            lr: 0.01,
+            epochs: 50,
+            tol: None,
+        };
+
+        let mut count = 0;
+        kind.run(&inputs, &mut |_| {
+            count += 1;
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn stop_from_callback_ends_training_early() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::MultipleLinearRegression {
+            lr: 0.01,
+            epochs: 1_000,
+            tol: None,
+        };
+
+        let mut count = 0;
+        let outputs = kind
+            .run(&inputs, &mut |info| {
+                count += 1;
+                if info.epoch >= 10 {
+                    Control::Stop
+                } else {
+                    Control::Continue
+                }
+            })
+            .unwrap();
+
+        // arrêt à l'epoch 10, et le modèle est quand même produit
+        assert_eq!(count, 10);
+        assert!(outputs.contains_key(MODEL));
+    }
+
+    #[test]
+    fn non_training_blocks_never_call_the_callback() {
+        let dataset = sample(ValueType::Dataset);
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+        let kind = BlockKind::SplitTarget {
+            target: "y".to_string(),
+        };
+
+        let mut count = 0;
+        kind.run(&inputs, &mut |_| {
+            count += 1;
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(count, 0);
+    }
+
     // ---------- erreurs ----------
 
     #[test]
     fn missing_input_returns_error() {
-        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+        let kind = BlockKind::SplitTarget {
+            target: "y".to_string(),
+        };
 
-        let result = kind.run(&HashMap::new());
+        let result = run(&kind, &HashMap::new());
 
         assert!(matches!(
             result,
@@ -468,9 +601,11 @@ mod tests {
         // des features branchées là où il faut un dataset
         let x = sample(ValueType::Features);
         let inputs = HashMap::from([(DATASET, &x)]);
-        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+        let kind = BlockKind::SplitTarget {
+            target: "y".to_string(),
+        };
 
-        let result = kind.run(&inputs);
+        let result = run(&kind, &inputs);
 
         assert!(matches!(result, Err(ForgeError::TypeMissMatch { .. })));
     }
@@ -479,9 +614,11 @@ mod tests {
     fn unknown_target_column_returns_error() {
         let dataset = sample(ValueType::Dataset);
         let inputs = HashMap::from([(DATASET, &dataset)]);
-        let kind = BlockKind::SplitTarget { target: "prix".to_string() };
+        let kind = BlockKind::SplitTarget {
+            target: "prix".to_string(),
+        };
 
-        let result = kind.run(&inputs);
+        let result = run(&kind, &inputs);
 
         assert!(matches!(result, Err(ForgeError::UnknowColumn { .. })));
     }
