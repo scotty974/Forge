@@ -6,4 +6,4 @@ pub mod plot;
 pub mod bench;
 pub mod error;
 pub mod model;
-pub mod data;
+pub mod input_treat;
