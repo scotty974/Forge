@@ -19,7 +19,10 @@ pub enum ForgeError {
     UnknowColumn {context:&'static str, name:String},
     DuplicateColumn {context:&'static str, name:String},
     TypeMissMatch {context:&'static str, expected:String, found: &'static str},
-    MissingInput {context:&'static str, port:String}
+    MissingInput {context:&'static str, port:String},
+    UnknowNode { context: &'static str, id: usize },
+    UnknowPort { context: &'static str, node : usize, port: String },
+    InputAlreadyConnected { context: &'static str, node : usize, port: String }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -44,7 +47,10 @@ impl fmt::Display for ForgeError{
             ForgeError::UnknowColumn { context, name } => write!(f, "{context} : {name}"),
             ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}"),
             ForgeError::TypeMissMatch { context, expected, found } => writeln!(f, "{context} : expected :{expected}, found: {found}"),
-            ForgeError::MissingInput { context, port } => write!(f, "{context}")
+            ForgeError::MissingInput { context, port } => write!(f, "{context}"),
+            ForgeError::UnknowNode { context, id } => write!(f, "{context} : {id}"),
+            ForgeError::UnknowPort { context, node, port } => write!(f, "{context} : {node}-{port}"),
+            ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}")
         }
     }
 }
