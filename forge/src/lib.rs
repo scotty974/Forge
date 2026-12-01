@@ -7,3 +7,4 @@ pub mod bench;
 pub mod error;
 pub mod model;
 pub mod input_treat;
+pub mod pipelines;

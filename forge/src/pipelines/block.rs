@@ -1,0 +1,488 @@
+use std::collections::HashMap;
+
+use crate::{
+    error::error::ForgeError,
+    input_treat::loader::load_csv,
+    linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression},
+    model::{evaluate::evaluate, model::Model},
+    pipelines::value::{Value, ValueType},
+    preprocessing::scaler::StandardScaler,
+    utils::split::train_test_split,
+};
+
+pub const DATASET: &str = "dataset";
+pub const X: &str = "x";
+pub const Y: &str = "y";
+pub const X_TRAIN: &str = "x_train";
+pub const X_TEST: &str = "x_test";
+pub const Y_TRAIN: &str = "y_train";
+pub const Y_TEST: &str = "y_test";
+pub const MODEL: &str = "model";
+pub const REPORT: &str = "report";
+
+pub enum BlockKind {
+    LoadCsv {
+        path: String,
+    },
+    SplitTarget {
+        target: String,
+    },
+    TrainTestSplit {
+        test_size: f32,
+        seed: Option<u64>,
+    },
+    StandardScale,
+    SimpleLinearRegression,
+    MultipleLinearRegression {
+        lr: f32,
+        epochs: usize,
+        tol: Option<f32>,
+    },
+    Evaluate,
+}
+
+pub struct Port {
+    pub name: &'static str,
+    pub value_type: ValueType,
+}
+
+impl BlockKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BlockKind::LoadCsv { .. } => "LoadCsv",
+            BlockKind::SplitTarget { .. } => "SplitTarget",
+            BlockKind::TrainTestSplit { .. } => "TrainTestSplit",
+            BlockKind::StandardScale => "Scaler",
+            BlockKind::SimpleLinearRegression => "LinearRegression",
+            BlockKind::MultipleLinearRegression { .. } => "MultipleLinearRegression",
+            BlockKind::Evaluate => "Evaluate",
+        }
+    }
+
+    pub fn inputs(&self) -> Vec<Port> {
+        match self {
+            BlockKind::LoadCsv { .. } => vec![],
+            BlockKind::SplitTarget { .. } => vec![Port {
+                name: DATASET,
+                value_type: ValueType::Dataset,
+            }],
+
+            BlockKind::TrainTestSplit { .. } => vec![
+                Port {
+                    name: X,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: Y,
+                    value_type: ValueType::Target,
+                },
+            ],
+
+            BlockKind::StandardScale => vec![
+                Port {
+                    name: X_TRAIN,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: X_TEST,
+                    value_type: ValueType::Features,
+                },
+            ],
+
+            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression { .. } => vec![
+                Port {
+                    name: X,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: Y,
+                    value_type: ValueType::Target,
+                },
+            ],
+            BlockKind::Evaluate => vec![
+                Port {
+                    name: MODEL,
+                    value_type: ValueType::Model,
+                },
+                Port {
+                    name: X,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: Y,
+                    value_type: ValueType::Target,
+                },
+            ],
+        }
+    }
+
+    pub fn outputs(&self) -> Vec<Port> {
+        match self {
+            BlockKind::LoadCsv { .. } => vec![Port {
+                name: DATASET,
+                value_type: ValueType::Dataset,
+            }],
+            BlockKind::SplitTarget { .. } => vec![
+                Port {
+                    name: X,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: Y,
+                    value_type: ValueType::Target,
+                },
+            ],
+            BlockKind::TrainTestSplit { .. } => vec![
+                Port {
+                    name: X_TRAIN,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: X_TEST,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: Y_TRAIN,
+                    value_type: ValueType::Target,
+                },
+                Port {
+                    name: Y_TEST,
+                    value_type: ValueType::Target,
+                },
+            ],
+            BlockKind::StandardScale => vec![
+                Port {
+                    name: X_TRAIN,
+                    value_type: ValueType::Features,
+                },
+                Port {
+                    name: X_TEST,
+                    value_type: ValueType::Features,
+                },
+            ],
+            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression { .. } => {
+                vec![Port {
+                    name: MODEL,
+                    value_type: ValueType::Model,
+                }]
+            }
+            BlockKind::Evaluate => vec![Port {
+                name: REPORT,
+                value_type: ValueType::Report,
+            }],
+        }
+    }
+
+    pub fn run(
+        &self,
+        inputs: &HashMap<&'static str, &Value>,
+    ) -> Result<HashMap<&'static str, Value>, ForgeError> {
+        match self {
+            BlockKind::LoadCsv { path } => {
+                let dataset = load_csv(path)?;
+                Ok(HashMap::from([(DATASET, Value::Dataset(dataset))]))
+            }
+
+            BlockKind::SplitTarget { target } => {
+                let dataset = input(inputs, DATASET)?.as_dataset()?;
+                let (x, y) = dataset.split_target(target)?;
+                Ok(HashMap::from([
+                    (X, Value::Features(x)),
+                    (Y, Value::Target(y)),
+                ]))
+            }
+
+            BlockKind::TrainTestSplit { test_size, seed } => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let (x_train, x_test, y_train, y_test) =
+                    train_test_split(x, y, *test_size, *seed)?;
+                Ok(HashMap::from([
+                    (X_TRAIN, Value::Features(x_train)),
+                    (X_TEST, Value::Features(x_test)),
+                    (Y_TRAIN, Value::Target(y_train)),
+                    (Y_TEST, Value::Target(y_test)),
+                ]))
+            }
+
+            BlockKind::StandardScale => {
+                let x_train = input(inputs, X_TRAIN)?.as_features()?;
+                let x_test = input(inputs, X_TEST)?.as_features()?;
+
+                // apprendre sur le train uniquement, transformer les deux
+                let mut scaler = StandardScaler::new();
+                scaler.fit(x_train)?;
+                let x_train_scaled = scaler.transform(x_train)?;
+                let x_test_scaled = scaler.transform(x_test)?;
+
+                Ok(HashMap::from([
+                    (X_TRAIN, Value::Features(x_train_scaled)),
+                    (X_TEST, Value::Features(x_test_scaled)),
+                ]))
+            }
+
+            BlockKind::SimpleLinearRegression => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let mut model = LinearRegression::new();
+                model.fit(x, y)?;
+
+                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+            }
+
+            BlockKind::MultipleLinearRegression { lr, epochs, tol } => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let mut model = MultipleLinearRegression::new(*lr, *epochs);
+                if let Some(t) = tol {
+                    model = model.with_tolerance(*t);
+                }
+                model.fit(x, y)?;
+
+                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+            }
+
+            BlockKind::Evaluate => {
+                let model = input(inputs, MODEL)?.as_model()?;
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let report = evaluate(model, x, y)?;
+
+                Ok(HashMap::from([(REPORT, Value::Report(report))]))
+            }
+        }
+    }
+}
+
+// Récupère le colis branché sur une entrée, ou MissingInput s'il n'y en a pas
+fn input<'a>(
+    inputs: &HashMap<&'static str, &'a Value>,
+    name: &'static str,
+) -> Result<&'a Value, ForgeError> {
+    inputs
+        .get(name)
+        .copied()
+        .ok_or_else(|| ForgeError::MissingInput {
+            context: "BlockKind::run",
+            port: name.to_string(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_treat::dataset::Dataset;
+    use crate::model::evaluate::EvaluationReport;
+
+    // ---------- données de test : y = 2x + 1 sur 10 points ----------
+
+    fn xs() -> Vec<Vec<f32>> {
+        (0..10).map(|i| vec![i as f32]).collect()
+    }
+
+    fn ys() -> Vec<f32> {
+        (0..10).map(|i| 2.0 * i as f32 + 1.0).collect()
+    }
+
+    fn trained_model() -> Box<dyn Model> {
+        let mut model = LinearRegression::new();
+        model.fit(&xs(), &ys()).unwrap();
+        Box::new(model)
+    }
+
+    // Un colis valide pour chaque type de port
+    fn sample(value_type: ValueType) -> Value {
+        match value_type {
+            ValueType::Dataset => {
+                let rows = xs().iter().zip(ys()).map(|(x, y)| vec![x[0], y]).collect();
+                Value::Dataset(Dataset::new(vec!["x".to_string(), "y".to_string()], rows).unwrap())
+            }
+            ValueType::Features => Value::Features(xs()),
+            ValueType::Target => Value::Target(ys()),
+            ValueType::Model => Value::Model(trained_model()),
+            ValueType::Report => Value::Report(EvaluationReport {
+                r2: 1.0,
+                mae: 0.0,
+                predictions: vec![],
+            }),
+        }
+    }
+
+    // Tous les blocs qui ne lisent pas de fichier
+    fn blocks_without_file() -> Vec<BlockKind> {
+        vec![
+            BlockKind::SplitTarget { target: "y".to_string() },
+            BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) },
+            BlockKind::StandardScale,
+            BlockKind::SimpleLinearRegression,
+            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 1_000, tol: None },
+            BlockKind::Evaluate,
+        ]
+    }
+
+    // ---------- cohérence entre ports et run ----------
+
+    #[test]
+    fn run_accepts_declared_inputs_and_produces_declared_outputs() {
+        for kind in blocks_without_file() {
+            // un colis du bon type sur chaque entrée déclarée
+            let values: Vec<(&'static str, Value)> = kind
+                .inputs()
+                .iter()
+                .map(|p| (p.name, sample(p.value_type)))
+                .collect();
+            let inputs: HashMap<&'static str, &Value> =
+                values.iter().map(|(name, v)| (*name, v)).collect();
+
+            let outputs = match kind.run(&inputs) {
+                Ok(o) => o,
+                Err(e) => panic!("{} : run a échoué : {}", kind.name(), e),
+            };
+
+            // exactement les sorties déclarées, avec le bon type
+            assert_eq!(outputs.len(), kind.outputs().len(), "{}", kind.name());
+            for port in kind.outputs() {
+                let value = outputs
+                    .get(port.name)
+                    .unwrap_or_else(|| panic!("{} : sortie '{}' absente", kind.name(), port.name));
+                assert_eq!(value.value_type(), port.value_type, "{} : {}", kind.name(), port.name);
+            }
+        }
+    }
+
+    #[test]
+    fn port_names_are_unique_within_a_block() {
+        for kind in blocks_without_file() {
+            let inputs: Vec<&str> = kind.inputs().iter().map(|p| p.name).collect();
+            let outputs: Vec<&str> = kind.outputs().iter().map(|p| p.name).collect();
+
+            for (i, name) in inputs.iter().enumerate() {
+                assert!(!inputs[..i].contains(name), "{} : entrée '{}' en double", kind.name(), name);
+            }
+            for (i, name) in outputs.iter().enumerate() {
+                assert!(!outputs[..i].contains(name), "{} : sortie '{}' en double", kind.name(), name);
+            }
+        }
+    }
+
+    // ---------- comportement de chaque bloc ----------
+
+    #[test]
+    fn load_csv_reads_a_file() {
+        let path = std::env::temp_dir().join("forge_block_load_csv_test.csv");
+        std::fs::write(&path, "x,y\n1,3\n2,5\n").unwrap();
+        let kind = BlockKind::LoadCsv { path: path.to_string_lossy().to_string() };
+
+        let outputs = kind.run(&HashMap::new()).unwrap();
+        let ds = outputs.get(DATASET).unwrap().as_dataset().unwrap();
+
+        assert_eq!(ds.headers(), &["x", "y"]);
+        assert_eq!(ds.rows().len(), 2);
+    }
+
+    #[test]
+    fn split_target_separates_x_and_y() {
+        let dataset = sample(ValueType::Dataset);
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+
+        let outputs = kind.run(&inputs).unwrap();
+
+        assert_eq!(outputs.get(X).unwrap().as_features().unwrap(), xs().as_slice());
+        assert_eq!(outputs.get(Y).unwrap().as_target().unwrap(), ys().as_slice());
+    }
+
+    #[test]
+    fn train_test_split_produces_right_sizes() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) };
+
+        let outputs = kind.run(&inputs).unwrap();
+
+        assert_eq!(outputs.get(X_TRAIN).unwrap().as_features().unwrap().len(), 8);
+        assert_eq!(outputs.get(X_TEST).unwrap().as_features().unwrap().len(), 2);
+        assert_eq!(outputs.get(Y_TRAIN).unwrap().as_target().unwrap().len(), 8);
+        assert_eq!(outputs.get(Y_TEST).unwrap().as_target().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn standard_scale_learns_on_train_only() {
+        // train : [0, 2] -> moyenne 1, écart-type 1
+        let x_train = Value::Features(vec![vec![0.0], vec![2.0]]);
+        let x_test = Value::Features(vec![vec![100.0]]);
+        let inputs = HashMap::from([(X_TRAIN, &x_train), (X_TEST, &x_test)]);
+
+        let outputs = BlockKind::StandardScale.run(&inputs).unwrap();
+
+        let train = outputs.get(X_TRAIN).unwrap().as_features().unwrap();
+        let test = outputs.get(X_TEST).unwrap().as_features().unwrap();
+        assert!((train[0][0] - -1.0).abs() < 1e-4);
+        assert!((train[1][0] - 1.0).abs() < 1e-4);
+        // si le scaler avait appris sur le test, la valeur serait très différente
+        assert!((test[0][0] - 99.0).abs() < 1e-3, "test normalisé = {}", test[0][0]);
+    }
+
+    #[test]
+    fn regression_then_evaluate_finds_the_line() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+
+        for kind in [
+            BlockKind::SimpleLinearRegression,
+            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 10_000, tol: None },
+        ] {
+            let model_out = kind.run(&inputs).unwrap();
+            let model = model_out.get(MODEL).unwrap();
+
+            let eval_inputs = HashMap::from([(MODEL, model), (X, &x), (Y, &y)]);
+            let eval_out = BlockKind::Evaluate.run(&eval_inputs).unwrap();
+            let report = eval_out.get(REPORT).unwrap().as_report().unwrap();
+
+            assert!(report.r2 > 0.999, "{} : R2 = {}", kind.name(), report.r2);
+        }
+    }
+
+    // ---------- erreurs ----------
+
+    #[test]
+    fn missing_input_returns_error() {
+        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+
+        let result = kind.run(&HashMap::new());
+
+        assert!(matches!(
+            result,
+            Err(ForgeError::MissingInput { ref port, .. }) if port == DATASET
+        ));
+    }
+
+    #[test]
+    fn wrong_value_type_returns_error() {
+        // des features branchées là où il faut un dataset
+        let x = sample(ValueType::Features);
+        let inputs = HashMap::from([(DATASET, &x)]);
+        let kind = BlockKind::SplitTarget { target: "y".to_string() };
+
+        let result = kind.run(&inputs);
+
+        assert!(matches!(result, Err(ForgeError::TypeMissMatch { .. })));
+    }
+
+    #[test]
+    fn unknown_target_column_returns_error() {
+        let dataset = sample(ValueType::Dataset);
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+        let kind = BlockKind::SplitTarget { target: "prix".to_string() };
+
+        let result = kind.run(&inputs);
+
+        assert!(matches!(result, Err(ForgeError::UnknowColumn { .. })));
+    }
+}

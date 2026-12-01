@@ -17,7 +17,9 @@ pub enum ForgeError {
     Csv(csv::Error),
     Plot(String),
     UnknowColumn {context:&'static str, name:String},
-    DuplicateColumn {context:&'static str, name:String}
+    DuplicateColumn {context:&'static str, name:String},
+    TypeMissMatch {context:&'static str, expected:String, found: &'static str},
+    MissingInput {context:&'static str, port:String}
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -40,7 +42,9 @@ impl fmt::Display for ForgeError{
             ForgeError::Plot(e) => write!(f, "plot error : {e}"),
             ForgeError::InvalidParameter { context, name, value, expected } => write!(f, "{context} : invalid {name} ({value}), expected {expected}"),
             ForgeError::UnknowColumn { context, name } => write!(f, "{context} : {name}"),
-            ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}")
+            ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}"),
+            ForgeError::TypeMissMatch { context, expected, found } => writeln!(f, "{context} : expected :{expected}, found: {found}"),
+            ForgeError::MissingInput { context, port } => write!(f, "{context}")
         }
     }
 }
