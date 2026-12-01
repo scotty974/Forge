@@ -1,52 +1,103 @@
+use std::collections::HashMap;
+
 use ml::{
-    error::error::ForgeError, input_treat::{loader::load_csv, stats::describe}, linear::multiple_linear::MultipleLinearRegression, model::{callback::Control, evaluate::evaluate, model::Model}, plot::plotter::{plot_loss, plot_predictions}, preprocessing::scaler::StandardScaler, utils::split::train_test_split,
+    error::error::ForgeError,
+    input_treat::stats::describe,
+    model::callback::Control,
+    pipelines::{
+        block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN},
+        executor::{execute_with_events, ExecEvent},
+        graph::{NodeId, Pipeline},
+        value::Value,
+    },
+    plot::plotter::{plot_loss, plot_predictions},
 };
 
 fn main() -> Result<(), ForgeError> {
-    // 1. Chargement des données
-    let dataset = load_csv("../data/immobilier.csv")?;
-    println!("{} lignes, {} variables", dataset.n_row(), dataset.n_cols());
-    println!("{:?}", describe(&dataset));
+    // 1. Les blocs
+    let mut p = Pipeline::new();
+    let load = p.add_blocks(BlockKind::LoadCsv { path: "../data/immobilier.csv".to_string() });
+    let split = p.add_blocks(BlockKind::SplitTarget { target: "prix_k_euros".to_string() });
+    let tts = p.add_blocks(BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) });
+    let scaler = p.add_blocks(BlockKind::StandardScale);
+    let reg = p.add_blocks(BlockKind::MultipleLinearRegression {
+        lr: 0.005,
+        epochs: 100_000,
+        tol: Some(1e-6),
+    });
+    let eval = p.add_blocks(BlockKind::Evaluate);
 
-    let (x,y)= dataset.split_target("prix_k_euros")?;
+    // 2. Les fils
+    p.connect(load, DATASET, split, DATASET)?;
+    p.connect(split, X, tts, X)?;
+    p.connect(split, Y, tts, Y)?;
+    p.connect(tts, X_TRAIN, scaler, X_TRAIN)?;
+    p.connect(tts, X_TEST, scaler, X_TEST)?;
+    p.connect(scaler, X_TRAIN, reg, X)?;
+    p.connect(tts, Y_TRAIN, reg, Y)?;
+    p.connect(reg, MODEL, eval, MODEL)?;
+    p.connect(scaler, X_TEST, eval, X)?;
+    p.connect(tts, Y_TEST, eval, Y)?;
 
-    // 2. Découpage train / test (80 / 20)
-    let (x_train, x_test, y_train, y_test) = train_test_split(&x, &y, 0.2, Some(42))?;
-
-    // 3. Mise à l'échelle (apprise sur le train uniquement)
-    let mut scaler = StandardScaler::new();
-    scaler.fit(&x_train)?;
-    let x_train_scaled = scaler.transform(&x_train)?;
-    let x_test_scaled = scaler.transform(&x_test)?;
-
-    // 4. Entraînement et évaluation
-    let mut model = MultipleLinearRegression::new(0.005, 100_000).with_tolerance(1e-6);
-    model.fit_with_callback(&x_train_scaled, &y_train, &mut |info|{
-        if info.epoch % 1000 == 0 {
-            println!("epoch {:>6} | loss {:.4}", info.epoch, info.loss);
+    // 3. Exécution, en suivant la progression
+    let mut losses: Vec<f32> = Vec::new();
+    let shop = execute_with_events(&p, &mut |event| {
+        match event {
+            ExecEvent::BlockStarted { node } => {
+                if let Ok(n) = p.node(node) {
+                    println!("> {}", n.kind.name());
+                }
+            }
+            ExecEvent::Epoch { info, .. } => {
+                if info.epoch % 1000 == 0 {
+                    println!("  epoch {:>6} | loss {:.4}", info.epoch, info.loss);
+                }
+                losses.push(info.loss);
+            }
+            ExecEvent::BlockFinished { .. } => {}
         }
         Control::Continue
     })?;
-    let result = evaluate(&model, &x_test_scaled, &y_test)?;
 
+    // 4. Les données chargées
+    let dataset = get(&shop, load, DATASET)?.as_dataset()?;
+    println!("\n{} lignes, {} colonnes", dataset.n_row(), dataset.n_cols());
+    println!("\n{:<15} {:>10} {:>10} {:>10} {:>10}", "colonne", "min", "max", "moyenne", "écart-type");
+    for s in describe(dataset)? {
+        println!("{:<15} {:>10.2} {:>10.2} {:>10.2} {:>10.2}", s.name, s.min, s.max, s.mean, s.std);
+    }
 
-        // 5. Résultats
-    let loss = model.loss_history();
-
-    println!("\n=== {} ===", model.name());
-    println!("Epochs effectuées  : {}", loss.len());
-    if let Some(last) = loss.last() {
+    // 5. Résultats
+    let report = get(&shop, eval, REPORT)?.as_report()?;
+    println!("\n=== {} ===", p.node(reg)?.kind.name());
+    println!("Epochs effectuées  : {}", losses.len());
+    if let Some(last) = losses.last() {
         println!("MSE finale (train) : {last:.4}");
     }
-    println!("R2  (test)         : {:.4}", result.r2);
-    println!("MAE (test)         : {:.4}", result.mae);
+    println!("R2  (test)         : {:.4}", report.r2);
+    println!("MAE (test)         : {:.4}", report.mae);
 
-
-    // 76 Graphiques
-    plot_loss(model.loss_history())?;
-    println!("\nCourbe de loss : result/loss_graph.png");
-    plot_predictions(&y_test, &result.predictions)?;
+    // 6. Graphiques
+    if !losses.is_empty() {
+        plot_loss(&losses)?;
+        println!("\nCourbe de loss : result/loss_graph.png");
+    }
+    let y_test = get(&shop, tts, Y_TEST)?.as_target()?;
+    plot_predictions(y_test, &report.predictions)?;
     println!("Courbe de prédiction : result/predictions_graph.png");
 
     Ok(())
+}
+
+// Lit un colis dans le magasin, ou renvoie une erreur s'il n'y est pas
+fn get<'a>(
+    shop: &'a HashMap<(NodeId, String), Value>,
+    node: NodeId,
+    port: &str,
+) -> Result<&'a Value, ForgeError> {
+    shop.get(&(node, port.to_string()))
+        .ok_or(ForgeError::MissingInput {
+            context: "main",
+            port: port.to_string(),
+        })
 }

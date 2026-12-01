@@ -17,7 +17,14 @@ pub enum ForgeError {
     Csv(csv::Error),
     Plot(String),
     UnknowColumn {context:&'static str, name:String},
-    DuplicateColumn {context:&'static str, name:String}
+    DuplicateColumn {context:&'static str, name:String},
+    TypeMissMatch {context:&'static str, expected:String, found: &'static str},
+    MissingInput {context:&'static str, port:String},
+    UnknowNode { context: &'static str, id: usize },
+    UnknowPort { context: &'static str, node : usize, port: String },
+    InputAlreadyConnected { context: &'static str, node : usize, port: String },
+    Cycle { context: &'static str },
+    Cancelled { context: &'static str }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -40,7 +47,14 @@ impl fmt::Display for ForgeError{
             ForgeError::Plot(e) => write!(f, "plot error : {e}"),
             ForgeError::InvalidParameter { context, name, value, expected } => write!(f, "{context} : invalid {name} ({value}), expected {expected}"),
             ForgeError::UnknowColumn { context, name } => write!(f, "{context} : {name}"),
-            ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}")
+            ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}"),
+            ForgeError::TypeMissMatch { context, expected, found } => writeln!(f, "{context} : expected :{expected}, found: {found}"),
+            ForgeError::MissingInput { context, port } => write!(f, "{context}"),
+            ForgeError::UnknowNode { context, id } => write!(f, "{context} : {id}"),
+            ForgeError::UnknowPort { context, node, port } => write!(f, "{context} : {node}-{port}"),
+            ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}"),
+            ForgeError::Cycle { context } => write!(f, "{context}"),
+            ForgeError::Cancelled { context } => write!(f, "{context}")
         }
     }
 }
