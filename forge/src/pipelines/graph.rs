@@ -21,6 +21,10 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    #[cfg(test)]
+    pub(crate) fn push_link_unchecked(&mut self, link: Link) {
+        self.links.push(link);
+    }
     pub fn new() -> Self {
         Pipeline {
             nodes: Vec::new(),
@@ -92,7 +96,6 @@ impl Pipeline {
         to: NodeId,
         to_port: &str,
     ) -> Result<(), ForgeError> {
-
         self.check_link(from, from_port, to, to_port)?;
         if self
             .links
