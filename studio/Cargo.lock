@@ -1042,6 +1042,7 @@ dependencies = [
  "iced",
  "ml",
  "rfd",
+ "serde",
  "serde_json",
  "winresource",
 ]

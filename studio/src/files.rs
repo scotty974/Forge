@@ -1,39 +1,59 @@
 //! Accès rapide aux fichiers, pour éviter d'ouvrir le sélecteur de Windows,
 //! lent à s'afficher (shell, OneDrive, page « Accueil ») :
-//! fichiers récents mémorisés et CSV du même dossier.
+//! fichiers récents mémorisés (CSV et projets) et CSV du même dossier.
 
 use std::path::{Path, PathBuf};
 
 const MAX_RECENT: usize = 8;
+const RECENT_CSV: &str = "recent.txt";
+const RECENT_PROJECTS: &str = "recent_projects.txt";
 
-fn recent_file() -> Option<PathBuf> {
+fn recent_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("ForgeStudio").join("recent.txt"))
+    Some(base.join("ForgeStudio").join(name))
 }
 
 pub fn is_csv(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
 }
 
-/// Les fichiers récents qui existent encore.
-pub fn load_recent() -> Vec<String> {
-    let Some(content) = recent_file().and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+fn load_list(name: &str) -> Vec<String> {
+    let Some(content) = recent_file(name).and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
     content.lines().filter(|l| Path::new(l).is_file()).take(MAX_RECENT).map(str::to_owned).collect()
 }
 
-/// Ajoute un fichier en tête des récents et enregistre la liste.
-pub fn remember(recent: &mut Vec<String>, path: &str) {
+fn remember_in(name: &str, recent: &mut Vec<String>, path: &str) {
     recent.retain(|p| p != path);
     recent.insert(0, path.to_string());
     recent.truncate(MAX_RECENT);
-    if let Some(file) = recent_file() {
+    if let Some(file) = recent_file(name) {
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(file, recent.join("\n"));
     }
+}
+
+/// Les CSV récents qui existent encore.
+pub fn load_recent() -> Vec<String> {
+    load_list(RECENT_CSV)
+}
+
+/// Ajoute un CSV en tête des récents et enregistre la liste.
+pub fn remember(recent: &mut Vec<String>, path: &str) {
+    remember_in(RECENT_CSV, recent, path);
+}
+
+/// Les projets `.forge` récents qui existent encore.
+pub fn load_recent_projects() -> Vec<String> {
+    load_list(RECENT_PROJECTS)
+}
+
+/// Ajoute un projet en tête des récents et enregistre la liste.
+pub fn remember_project(recent: &mut Vec<String>, path: &str) {
+    remember_in(RECENT_PROJECTS, recent, path);
 }
 
 /// Les CSV d'un dossier, triés par nom.

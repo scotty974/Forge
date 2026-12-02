@@ -5,6 +5,7 @@
 
 use iced::{Color, Point, Rectangle, Size};
 use ml::pipelines::{block::BlockKind, value::ValueType};
+use serde::{Deserialize, Serialize};
 
 use crate::style;
 
@@ -84,6 +85,23 @@ impl BlockType {
         BlockType::Evaluate,
     ];
 
+    /// Identifiant stable, écrit dans les fichiers projet (ne pas traduire ni renommer).
+    pub fn key(self) -> &'static str {
+        match self {
+            BlockType::LoadCsv => "load_csv",
+            BlockType::SelectTarget => "select_target",
+            BlockType::TrainTestSplit => "train_test_split",
+            BlockType::Normalisation => "standard_scale",
+            BlockType::SimpleRegression => "simple_linear_regression",
+            BlockType::MultipleRegression => "multiple_linear_regression",
+            BlockType::Evaluate => "evaluate",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<BlockType> {
+        BlockType::ALL.into_iter().find(|k| k.key() == key)
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             BlockType::LoadCsv => "Charger CSV",
@@ -140,7 +158,10 @@ impl BlockType {
 }
 
 /// Réglages d'un bloc. Chaque type n'utilise que les champs qui le concernent.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Sérialisés tels quels dans les fichiers projet : un champ absent prend sa valeur par défaut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Params {
     // Charger CSV
     pub path: String,

@@ -221,6 +221,8 @@ fn header(app: &App) -> El<'_> {
         text("Projets").size(15).color(style::MUTED),
         text("/").size(15).color(style::WIRE_IDLE),
         text(app.project_name()).size(15).font(BOLD),
+        text(if app.unsaved { "•" } else { "" }).size(15).color(style::AMBRE),
+        project_actions(app),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -272,6 +274,53 @@ fn header(app: &App) -> El<'_> {
     .padding([9, 16])
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Ouvrir, Enregistrer, Enregistrer sous : le pipeline en fichier `.forge`.
+fn project_actions(app: &App) -> El<'_> {
+    let action = |label: &'static str, hint: &'static str, msg: Option<Message>| {
+        button(
+            row![text(label).size(13), text(hint).size(11).font(MONO).color(style::MUTED)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(style::btn_ghost)
+        .on_press_maybe(msg)
+    };
+    row![
+        action("Ouvrir", "Ctrl O", (!app.is_running()).then_some(Message::OpenProject(None))),
+        action("Enregistrer", "Ctrl S", Some(Message::SaveProject)),
+        action("Enregistrer sous", "", Some(Message::SaveProjectAs)),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// Projets récents : réouverture en un clic.
+fn recent_projects(app: &App) -> Option<El<'_>> {
+    if app.recent_projects.is_empty() {
+        return None;
+    }
+    let mut col = column![field("Projets récents")].spacing(2);
+    for path in app.recent_projects.iter().take(5) {
+        col = col.push(
+            button(
+                row![
+                    mono(crate::files::file_name(path)).width(Fill),
+                    text(crate::files::folder_name(path)).size(12).color(style::MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([6, 8])
+            .style(style::btn_ghost)
+            .on_press_maybe((!app.is_running()).then(|| Message::OpenProject(Some(path.clone())))),
+        );
+    }
+    Some(col.into())
 }
 
 fn status_bar(app: &App) -> El<'_> {
@@ -881,6 +930,10 @@ fn overview_inspector(app: &App) -> El<'_> {
         {
             body = body.push(row![mono(format!("{}", i + 1)).color(style::BRAISE), text(step).size(14)].spacing(10).padding([6, 0]));
         }
+        if let Some(recent) = recent_projects(app) {
+            body = body.push(gap(12.0)).push(recent);
+        }
+        body = body.push(gap(6.0)).push(muted("Ctrl O ouvre un projet .forge ; vous pouvez aussi le déposer sur la fenêtre."));
     } else {
         body = body.push(field("Vérifications"));
         let missing = app.graph.unconnected_inputs();
