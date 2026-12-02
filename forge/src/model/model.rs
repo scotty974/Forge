@@ -1,11 +1,11 @@
-use crate::{error::error::ForgeError, model::callback::{Control, EpochInfo}};
+use crate::{
+    error::error::ForgeError,
+    model::callback::{Control, EpochInfo},
+};
 
 pub trait Model {
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError>;
 
-    /// Default implementation ignores the callback entirely and just calls `fit`.
-    /// Override this when the model trains iteratively and should support progress
-    /// reporting / early stopping via `Control::Stop`.
     fn fit_with_callback(
         &mut self,
         x: &[Vec<f32>],
@@ -20,4 +20,5 @@ pub trait Model {
     fn loss_history(&self) -> &[f32] {
         &[]
     }
+
 }

@@ -75,4 +75,5 @@ impl Model for LinearRegression {
 
         Ok(prediction)
     }
+   
 }
