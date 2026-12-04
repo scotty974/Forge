@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::UnboundedSender;
+use ml::model::evaluate::EvaluationReport;
 use ml::{
     input_treat::loader::load_csv,
     metrics::error::r2::r2,
@@ -176,8 +177,8 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                 if params.path.is_empty() {
                     return Err("Le bloc « Charger CSV » n'a pas de fichier.".into());
                 }
-                let dataset =
-                    load_csv(&params.path).map_err(|e| format!("Lecture de {} impossible : {e}", params.path))?;
+                let dataset = load_csv(&params.path)
+                    .map_err(|e| format!("Lecture de {} impossible : {e}", params.path))?;
                 let all = dataset.headers().to_vec();
                 // les cibles en aval ne sont jamais retirées
                 let targets: Vec<String> = graph
@@ -188,12 +189,19 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                     .filter(|n| n.kind == BlockType::SelectTarget)
                     .map(|n| n.params.target.clone())
                     .collect();
-                let excluded: Vec<&String> =
-                    params.excluded.iter().filter(|c| all.contains(c) && !targets.contains(c)).collect();
+                let excluded: Vec<&String> = params
+                    .excluded
+                    .iter()
+                    .filter(|c| all.contains(c) && !targets.contains(c))
+                    .collect();
                 if !excluded.is_empty() {
                     params.path = write_filtered_csv(node.id, &all, dataset.rows(), &excluded)?;
                 }
-                let kept: Vec<String> = all.iter().filter(|h| !excluded.contains(h)).cloned().collect();
+                let kept: Vec<String> = all
+                    .iter()
+                    .filter(|h| !excluded.contains(h))
+                    .cloned()
+                    .collect();
                 headers.insert(node.id, kept);
                 rows.insert(node.id, dataset.n_row());
             }
@@ -210,24 +218,54 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     }
 
     for e in &graph.edges {
-        p.connect(gui_to_lib[&e.from], e.from_port, gui_to_lib[&e.to], e.to_port).map_err(|err| err.to_string())?;
+        p.connect(
+            gui_to_lib[&e.from],
+            e.from_port,
+            gui_to_lib[&e.to],
+            e.to_port,
+        )
+        .map_err(|err| err.to_string())?;
     }
 
     // la cible doit exister dans le fichier
-    for node in graph.nodes.iter().filter(|n| n.kind == BlockType::SelectTarget) {
+    for node in graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == BlockType::SelectTarget)
+    {
         if let Some(load) = graph.upstream(node.id, |k| k == BlockType::LoadCsv) {
             if !headers[&load].contains(&node.params.target) {
-                return Err(format!("Colonne cible « {} » introuvable.", node.params.target));
+                return Err(format!(
+                    "Colonne cible « {} » introuvable.",
+                    node.params.target
+                ));
             }
         }
     }
 
-    Ok(Compiled { pipeline: p, gui_to_lib, lib_to_gui, headers, rows })
+    Ok(Compiled {
+        pipeline: p,
+        gui_to_lib,
+        lib_to_gui,
+        headers,
+        rows,
+    })
 }
 
-fn write_filtered_csv(id: usize, headers: &[String], rows: &[Vec<f32>], excluded: &[&String]) -> Result<String, String> {
-    let keep: Vec<usize> = (0..headers.len()).filter(|&i| !excluded.contains(&&headers[i])).collect();
-    let mut out = keep.iter().map(|&i| headers[i].as_str()).collect::<Vec<_>>().join(",");
+fn write_filtered_csv(
+    id: usize,
+    headers: &[String],
+    rows: &[Vec<f32>],
+    excluded: &[&String],
+) -> Result<String, String> {
+    let keep: Vec<usize> = (0..headers.len())
+        .filter(|&i| !excluded.contains(&&headers[i]))
+        .collect();
+    let mut out = keep
+        .iter()
+        .map(|&i| headers[i].as_str())
+        .collect::<Vec<_>>()
+        .join(",");
     out.push('\n');
     for row in rows {
         let line: Vec<String> = keep.iter().map(|&i| row[i].to_string()).collect();
@@ -251,7 +289,11 @@ pub fn run(graph: Graph, controls: Arc<Controls>, tx: UnboundedSender<RunEvent>)
     let _ = tx.unbounded_send(last);
 }
 
-fn run_inner(graph: &Graph, controls: &Controls, tx: &UnboundedSender<RunEvent>) -> Result<RunResult, String> {
+fn run_inner(
+    graph: &Graph,
+    controls: &Controls,
+    tx: &UnboundedSender<RunEvent>,
+) -> Result<RunResult, String> {
     let c = compile(graph)?;
     let send = |ev: RunEvent| {
         let _ = tx.unbounded_send(ev);
@@ -280,7 +322,10 @@ fn run_inner(graph: &Graph, controls: &Controls, tx: &UnboundedSender<RunEvent>)
             pending.push(info.loss);
             if last_flush.elapsed() > Duration::from_millis(50) {
                 if let Some(&g) = c.lib_to_gui.get(&node) {
-                    send(RunEvent::Losses { node: g, chunk: std::mem::take(&mut pending) });
+                    send(RunEvent::Losses {
+                        node: g,
+                        chunk: std::mem::take(&mut pending),
+                    });
                 }
                 last_flush = Instant::now();
             }
@@ -310,7 +355,10 @@ fn run_inner(graph: &Graph, controls: &Controls, tx: &UnboundedSender<RunEvent>)
             }
             if let Some(&g) = c.lib_to_gui.get(&node) {
                 if !pending.is_empty() {
-                    send(RunEvent::Losses { node: g, chunk: std::mem::take(&mut pending) });
+                    send(RunEvent::Losses {
+                        node: g,
+                        chunk: std::mem::take(&mut pending),
+                    });
                 }
                 send(RunEvent::Finished(g));
             }
@@ -319,13 +367,22 @@ fn run_inner(graph: &Graph, controls: &Controls, tx: &UnboundedSender<RunEvent>)
     })
     .map_err(|e| e.to_string())?;
 
-    let ctx = Extract { graph, c: &c, shop: &shop };
+    let ctx = Extract {
+        graph,
+        c: &c,
+        shop: &shop,
+    };
     let mut result = RunResult::default();
     for node in &graph.nodes {
         let lib = c.gui_to_lib[&node.id];
         let out = match node.kind {
-            BlockType::LoadCsv => NodeOutput::Load { rows: c.rows[&node.id], cols: c.headers[&node.id].len() },
-            BlockType::SelectTarget => NodeOutput::Target { features: ctx.features(node.id).len() },
+            BlockType::LoadCsv => NodeOutput::Load {
+                rows: c.rows[&node.id],
+                cols: c.headers[&node.id].len(),
+            },
+            BlockType::SelectTarget => NodeOutput::Target {
+                features: ctx.features(node.id).len(),
+            },
             BlockType::TrainTestSplit => NodeOutput::Split {
                 train: ctx.value(lib, Y_TRAIN)?.as_target().map_err(err)?.len(),
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
@@ -346,13 +403,24 @@ fn run_inner(graph: &Graph, controls: &Controls, tx: &UnboundedSender<RunEvent>)
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
+                let EvaluationReport::Regression {
+                    r2,
+                    mae,
+                    predictions,
+                } = report
+                else {
+                    return Err(
+                        "L'affichage des modèles de classification n'est pas encore disponible."
+                            .into(),
+                    );
+                };
                 let model = graph.input_link(node.id, MODEL).ok_or("model absent")?;
                 NodeOutput::Eval(EvalOut {
                     model: model.from,
-                    r2: report.r2,
-                    mae: report.mae,
+                    r2: *r2,
+                    mae: *mae,
                     y_true: ctx.input(node.id, Y)?.as_target().map_err(err)?.to_vec(),
-                    y_pred: report.predictions.clone(),
+                    y_pred: predictions.clone(),
                 })
             }
         };
@@ -374,18 +442,27 @@ struct Extract<'a> {
 
 impl Extract<'_> {
     fn value(&self, lib: LibId, port: &str) -> Result<&Value, String> {
-        self.shop.get(&(lib, port.to_string())).ok_or_else(|| format!("Sortie « {port} » absente"))
+        self.shop
+            .get(&(lib, port.to_string()))
+            .ok_or_else(|| format!("Sortie « {port} » absente"))
     }
 
     /// La valeur qui arrive sur une entrée d'un bloc visuel.
     fn input(&self, gui: usize, port: &str) -> Result<&Value, String> {
-        let e = self.graph.input_link(gui, port).ok_or_else(|| format!("Entrée « {port} » non branchée"))?;
+        let e = self
+            .graph
+            .input_link(gui, port)
+            .ok_or_else(|| format!("Entrée « {port} » non branchée"))?;
         self.value(self.c.gui_to_lib[&e.from], e.from_port)
     }
 
     /// Noms des variables d'un bloc « Choisir la cible ».
     fn features(&self, select: usize) -> Vec<String> {
-        let target = self.graph.node(select).map(|n| n.params.target.clone()).unwrap_or_default();
+        let target = self
+            .graph
+            .node(select)
+            .map(|n| n.params.target.clone())
+            .unwrap_or_default();
         self.graph
             .upstream(select, |k| k == BlockType::LoadCsv)
             .and_then(|l| self.c.headers.get(&l))
@@ -393,7 +470,13 @@ impl Extract<'_> {
             .unwrap_or_default()
     }
 
-    fn model(&self, gui: usize, stop: StopReason, losses: Vec<f32>, duration: Option<&Duration>) -> Result<ModelOut, String> {
+    fn model(
+        &self,
+        gui: usize,
+        stop: StopReason,
+        losses: Vec<f32>,
+        duration: Option<&Duration>,
+    ) -> Result<ModelOut, String> {
         let node = self.graph.node(gui).ok_or("bloc absent")?;
         let lib = self.c.gui_to_lib[&gui];
         let model = self.value(lib, MODEL)?.as_model().map_err(err)?;
@@ -415,7 +498,10 @@ impl Extract<'_> {
         // x vient-il d'une normalisation ? alors on garde moyenne et écart-type
         let x_link = self.graph.input_link(gui, X).ok_or("x absent")?;
         let scaling = if self.graph.kind(x_link.from) == Some(BlockType::Normalisation) {
-            let raw = self.input(x_link.from, X_TRAIN)?.as_features().map_err(err)?;
+            let raw = self
+                .input(x_link.from, X_TRAIN)?
+                .as_features()
+                .map_err(err)?;
             Some(mean_std(raw))
         } else {
             None
@@ -431,7 +517,11 @@ impl Extract<'_> {
 
         Ok(ModelOut {
             kind: node.kind,
-            epochs: if node.kind == BlockType::MultipleRegression { losses.len() } else { 1 },
+            epochs: if node.kind == BlockType::MultipleRegression {
+                losses.len()
+            } else {
+                1
+            },
             max_epochs: node.params.epochs,
             stop,
             duration: duration.copied().unwrap_or_default(),

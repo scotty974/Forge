@@ -317,7 +317,7 @@ mod tests {
             ValueType::Features => Value::Features(xs()),
             ValueType::Target => Value::Target(ys()),
             ValueType::Model => Value::Model(trained_model()),
-            ValueType::Report => Value::Report(EvaluationReport {
+            ValueType::Report => Value::Report(EvaluationReport::Regression {
                 r2: 1.0,
                 mae: 0.0,
                 predictions: vec![],
@@ -507,7 +507,11 @@ mod tests {
             let eval_out = run(&BlockKind::Evaluate, &eval_inputs).unwrap();
             let report = eval_out.get(REPORT).unwrap().as_report().unwrap();
 
-            assert!(report.r2 > 0.999, "{} : R2 = {}", kind.name(), report.r2);
+            let EvaluationReport::Regression { r2, mae, predictions } = report else {
+                panic!("rapport de régression attendu");
+            };
+
+            assert!(*r2 > 0.999, "{} : R2 = {}", kind.name(), *r2);
         }
     }
 

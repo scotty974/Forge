@@ -3,6 +3,11 @@ use crate::{
     model::callback::{Control, EpochInfo},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    Regression,
+    Classification,
+}
 pub trait Model {
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError>;
 
@@ -21,4 +26,7 @@ pub trait Model {
         &[]
     }
 
+    fn task(&self) -> Task {
+        Task::Regression
+    }
 }

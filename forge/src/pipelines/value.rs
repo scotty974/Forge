@@ -94,10 +94,7 @@ impl Value {
             }),
         }
     }
-
-   
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -123,7 +120,7 @@ mod tests {
     }
 
     fn report_value() -> Value {
-        Value::Report(EvaluationReport {
+        Value::Report(EvaluationReport::Regression{
             r2: 0.9,
             mae: 1.5,
             predictions: vec![1.0, 2.0],
@@ -193,9 +190,17 @@ mod tests {
         let v = report_value();
 
         let r = v.as_report().unwrap();
+        let EvaluationReport::Regression {
+            r2,
+            mae,
+            predictions,
+        } = r
+        else {
+            panic!("rapport de régression attendu");
+        };
 
-        assert_eq!(r.r2, 0.9);
-        assert_eq!(r.predictions.len(), 2);
+        assert_eq!(*r2, 0.9);
+        assert_eq!(predictions.len(), 2);
     }
 
     #[test]
@@ -216,7 +221,9 @@ mod tests {
         let v = features_value();
 
         match v.as_dataset() {
-            Err(ForgeError::TypeMissMatch { expected, found, .. }) => {
+            Err(ForgeError::TypeMissMatch {
+                expected, found, ..
+            }) => {
                 assert_eq!(expected, "Dataset");
                 assert_eq!(found, "Features");
             }
@@ -229,7 +236,9 @@ mod tests {
         let v = target_value();
 
         match v.as_report() {
-            Err(ForgeError::TypeMissMatch { expected, found, .. }) => {
+            Err(ForgeError::TypeMissMatch {
+                expected, found, ..
+            }) => {
                 assert_eq!(expected, "Report");
                 assert_eq!(found, "Target");
             }
