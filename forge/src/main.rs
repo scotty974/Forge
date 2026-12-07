@@ -85,6 +85,7 @@ fn main() -> Result<(), ForgeError> {
     let y_test = get(&shop, tts, Y_TEST)?.as_target()?;
     plot_predictions(y_test, &report.predictions)?;
     println!("Courbe de prédiction : result/predictions_graph.png");
+    
 
     Ok(())
 }
