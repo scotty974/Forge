@@ -87,14 +87,9 @@ pub fn execute_with_events(
 mod tests {
     use super::*;
     use crate::{
-        input_treat::loader::load_csv,
-        linear::multiple_linear::MultipleLinearRegression,
-        model::{evaluate::evaluate, model::Model},
-        pipelines::block::{
+        input_treat::loader::load_csv, linear::multiple_linear::MultipleLinearRegression, model::{evaluate::{EvaluationReport, evaluate}, model::Model}, pipelines::block::{
             BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN,
-        },
-        preprocessing::scaler::StandardScaler,
-        utils::split::train_test_split,
+        }, preprocessing::scaler::StandardScaler, utils::split::train_test_split,
     };
 
     // Écrit un CSV y = 3x + 2 sur 20 points dans le dossier temporaire.
@@ -149,11 +144,17 @@ mod tests {
     }
 
     fn r2_of(shop: &HashMap<(NodeId, String), Value>, eval: NodeId) -> f32 {
-        shop.get(&(eval, REPORT.to_string()))
+        let report = shop.get(&(eval, REPORT.to_string()))
             .expect("rapport absent du magasin")
             .as_report()
-            .unwrap()
-            .r2
+            .unwrap();
+
+        let EvaluationReport::Regression { r2, mae, predictions } = report else {
+            panic!("rapport de regression attendu")
+        };
+
+        *r2
+            
     }
 
     // ---------- exécution complète ----------
@@ -194,16 +195,18 @@ mod tests {
         let x_test = scaler.transform(&x_test).unwrap();
         let mut model = MultipleLinearRegression::new(0.05, 5_000);
         model.fit(&x_train, &y_train).unwrap();
-        let by_hand = evaluate(&model, &x_test, &y_test).unwrap().r2;
-
+        let by_hand = evaluate(&model, &x_test, &y_test).unwrap();
+        let EvaluationReport::Regression { r2, mae, predictions } = by_hand else {
+            panic!("rapport de régression attendu")
+        };
         // avec le pipeline
         let (p, _, eval) = build(path, multiple_regression());
         let shop = execute(&p).unwrap();
         let by_pipeline = r2_of(&shop, eval);
 
         assert!(
-            (by_hand - by_pipeline).abs() < 1e-6,
-            "à la main : {by_hand}, pipeline : {by_pipeline}"
+            (r2 - by_pipeline).abs() < 1e-6,
+            "à la main : {r2}, pipeline : {by_pipeline}"
         );
     }
 

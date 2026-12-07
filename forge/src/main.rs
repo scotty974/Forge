@@ -1,16 +1,9 @@
 use std::collections::HashMap;
 
 use ml::{
-    error::error::ForgeError,
-    input_treat::stats::describe,
-    model::callback::Control,
-    pipelines::{
-        block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN},
-        executor::{execute_with_events, ExecEvent},
-        graph::{NodeId, Pipeline},
-        value::Value,
-    },
-    plot::plotter::{plot_loss, plot_predictions},
+    error::error::ForgeError, input_treat::stats::describe, model::{callback::Control, evaluate::EvaluationReport}, pipelines::{
+        block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN}, executor::{ExecEvent, execute_with_events}, graph::{NodeId, Pipeline}, value::Value,
+    }, plot::plotter::{plot_loss, plot_predictions},
 };
 
 fn main() -> Result<(), ForgeError> {
@@ -69,13 +62,18 @@ fn main() -> Result<(), ForgeError> {
 
     // 5. Résultats
     let report = get(&shop, eval, REPORT)?.as_report()?;
-    println!("\n=== {} ===", p.node(reg)?.kind.name());
-    println!("Epochs effectuées  : {}", losses.len());
-    if let Some(last) = losses.last() {
-        println!("MSE finale (train) : {last:.4}");
+    match report {
+    EvaluationReport::Regression { r2, mae, .. } => {
+        println!("R2  (test)         : {r2:.4}");
+        println!("MAE (test)         : {mae:.4}");
     }
-    println!("R2  (test)         : {:.4}", report.r2);
-    println!("MAE (test)         : {:.4}", report.mae);
+    EvaluationReport::Classification { accuracy, precision, recall, f1, .. } => {
+        println!("Accuracy (test)    : {accuracy:.4}");
+        println!("Precision          : {precision:.4}");
+        println!("Recall             : {recall:.4}");
+        println!("F1                 : {f1:.4}");
+    }
+}
 
     // 6. Graphiques
     if !losses.is_empty() {
@@ -83,7 +81,7 @@ fn main() -> Result<(), ForgeError> {
         println!("\nCourbe de loss : result/loss_graph.png");
     }
     let y_test = get(&shop, tts, Y_TEST)?.as_target()?;
-    plot_predictions(y_test, &report.predictions)?;
+    plot_predictions(y_test, &report.predictions())?;
     println!("Courbe de prédiction : result/predictions_graph.png");
     
 

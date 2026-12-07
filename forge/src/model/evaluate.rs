@@ -1,13 +1,34 @@
 use crate::{
-    error::error::ForgeError,
-    metrics::error::{mae::mae, r2::r2},
-    model::model::Model,
+    error::error::ForgeError, metrics::{
+        classification::{
+            accuracy::accuracy, confusion_matrix::{ConfusionMatrix, confusion_matrix}, f1::f1_score, precision::precision, recall::recall,
+        }, error::{mae::mae, r2::r2},
+    }, model::model::{Model, Task},
 };
 
-pub struct EvaluationReport {
-    pub r2: f32,
-    pub mae: f32,
-    pub predictions: Vec<f32>,
+pub enum EvaluationReport {
+    Regression {
+        r2: f32,
+        mae: f32,
+        predictions: Vec<f32>,
+    },
+    Classification {
+        accuracy: f32,
+        precision: f32,
+        recall: f32,
+        f1: f32,
+        predictions: Vec<f32>,
+    },
+}
+
+impl EvaluationReport {
+    /// Les prédictions, quel que soit le type de rapport.
+    pub fn predictions(&self) -> &[f32] {
+        match self {
+            EvaluationReport::Regression { predictions, .. } => predictions,
+            EvaluationReport::Classification { predictions, .. } => predictions,
+        }
+    }
 }
 
 pub fn train_evaluate(
@@ -27,11 +48,30 @@ pub fn evaluate(
     y_test: &[f32],
 ) -> Result<EvaluationReport, ForgeError> {
     let y_pred = model.predict(x_test)?;
+    let cm = confusion_matrix(&y_pred, y_test)?;
+    Ok(match model.task() {
+        Task::Regression => {
+            let r2_value = r2(y_test, &y_pred)?;
+            let mae_value = mae(y_test, &y_pred)?;
 
-    Ok(EvaluationReport {
-        r2: r2(y_test, &y_pred)?,
-        mae: mae(y_test, &y_pred)?,
-        predictions: y_pred,
+            EvaluationReport::Regression {
+                r2: r2_value,
+                mae: mae_value,
+                predictions: y_pred,
+            }
+        }
+        Task::Classification => {
+            let precision = precision(cm);
+            let recall = recall(cm);
+
+            EvaluationReport::Classification {
+                accuracy: accuracy(cm),
+                precision: precision,
+                recall: recall,
+                f1: f1_score(precision, recall),
+                predictions: y_pred,
+            }
+        }
     })
 }
 
@@ -54,15 +94,26 @@ mod tests {
         (x_train, y_train, x_test, y_test)
     }
 
+    /// Extrait (r2, mae) d'un rapport de régression ; fait échouer le test sinon.
+    fn regression_metrics(report: &EvaluationReport) -> (f32, f32) {
+        let EvaluationReport::Regression { r2, mae, .. } = report else {
+            panic!("rapport de régression attendu");
+        };
+        (*r2, *mae)
+    }
+
+    // ---------- régression ----------
+
     #[test]
     fn simple_regression_perfect_line() {
         let (x_train, y_train, x_test, y_test) = data();
         let mut model = LinearRegression::new();
 
         let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
+        let (r2, mae) = regression_metrics(&report);
 
-        assert!(report.r2 > 0.999, "R2 = {}", report.r2);
-        assert!(report.mae < 1e-3, "MAE = {}", report.mae);
+        assert!(r2 > 0.999, "R2 = {r2}");
+        assert!(mae < 1e-3, "MAE = {mae}");
     }
 
     #[test]
@@ -71,35 +122,20 @@ mod tests {
         let mut model = MultipleLinearRegression::new(0.01, 10_000);
 
         let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
+        let (r2, mae) = regression_metrics(&report);
 
-        assert!(report.r2 > 0.999, "R2 = {}", report.r2);
-        assert!(report.mae < 1e-2, "MAE = {}", report.mae);
+        assert!(r2 > 0.999, "R2 = {r2}");
+        assert!(mae < 1e-2, "MAE = {mae}");
     }
 
     #[test]
-    fn report_contains_one_prediction_per_test_row() {
+    fn regression_model_gives_regression_report() {
         let (x_train, y_train, x_test, y_test) = data();
         let mut model = LinearRegression::new();
 
         let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
 
-        assert_eq!(report.predictions.len(), x_test.len());
-    }
-
-    #[test]
-    fn report_predictions_match_the_line() {
-        let (x_train, y_train, x_test, y_test) = data();
-        let mut model = LinearRegression::new();
-
-        let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
-
-        // y_test = [17, 19, 21]
-        for (pred, expected) in report.predictions.iter().zip(y_test.iter()) {
-            assert!(
-                (pred - expected).abs() < 1e-3,
-                "{pred} au lieu de {expected}"
-            );
-        }
+        assert!(matches!(report, EvaluationReport::Regression { .. }));
     }
 
     #[test]
@@ -113,9 +149,53 @@ mod tests {
         for model in models.iter_mut() {
             let report =
                 train_evaluate(model.as_mut(), &x_train, &y_train, &x_test, &y_test).unwrap();
-            assert!(report.r2 > 0.999, "{} : R2 = {}", model.name(), report.r2);
+            let (r2, _) = regression_metrics(&report);
+            assert!(r2 > 0.999, "{} : R2 = {r2}", model.name());
         }
     }
+
+    // ---------- prédictions ----------
+
+    #[test]
+    fn report_contains_one_prediction_per_test_row() {
+        let (x_train, y_train, x_test, y_test) = data();
+        let mut model = LinearRegression::new();
+
+        let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
+
+        assert_eq!(report.predictions().len(), x_test.len());
+    }
+
+    #[test]
+    fn report_predictions_match_the_line() {
+        let (x_train, y_train, x_test, y_test) = data();
+        let mut model = LinearRegression::new();
+
+        let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
+
+        // y_test = [17, 19, 21]
+        for (pred, expected) in report.predictions().iter().zip(y_test.iter()) {
+            assert!(
+                (pred - expected).abs() < 1e-3,
+                "{pred} au lieu de {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn predictions_accessor_works_for_classification_report() {
+        let report = EvaluationReport::Classification {
+            accuracy: 0.7,
+            precision: 0.6,
+            recall: 0.75,
+            f1: 0.67,
+            predictions: vec![1.0, 0.0, 1.0],
+        };
+
+        assert_eq!(report.predictions(), &[1.0, 0.0, 1.0]);
+    }
+
+    // ---------- erreurs propagées ----------
 
     #[test]
     fn fit_error_is_propagated() {
@@ -161,5 +241,99 @@ mod tests {
         let result = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test);
 
         assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    struct FakeClassifier {
+        predictions: Vec<f32>,
+    }
+
+    impl Model for FakeClassifier {
+        fn fit(&mut self, _x: &[Vec<f32>], _y: &[f32]) -> Result<(), ForgeError> {
+            Ok(())
+        }
+
+        fn predict(&self, _x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+            Ok(self.predictions.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "fake classifier"
+        }
+
+        fn task(&self) -> Task {
+            Task::Classification
+        }
+    }
+
+    /// y_true = [1, 0, 1, 1, 0], y_pred = [1, 1, 0, 1, 0] : 2 VP, 1 FP, 1 VN, 1 FN.
+    fn classification_data() -> (FakeClassifier, Vec<Vec<f32>>, Vec<f32>) {
+        let model = FakeClassifier {
+            predictions: vec![1.0, 1.0, 0.0, 1.0, 0.0],
+        };
+        let x_test = vec![vec![0.0]; 5];
+        let y_test = vec![1.0, 0.0, 1.0, 1.0, 0.0];
+        (model, x_test, y_test)
+    }
+
+    /// Extrait (accuracy, precision, recall, f1) ; fait échouer le test sinon.
+    fn classification_metrics(report: &EvaluationReport) -> (f32, f32, f32, f32) {
+        let EvaluationReport::Classification { accuracy, precision, recall, f1, .. } = report
+        else {
+            panic!("rapport de classification attendu");
+        };
+        (*accuracy, *precision, *recall, *f1)
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn classification_model_gives_classification_report() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        assert!(matches!(report, EvaluationReport::Classification { .. }));
+    }
+
+    #[test]
+    fn classification_metrics_match_hand_computation() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        let (accuracy, precision, recall, f1) = classification_metrics(&report);
+
+        assert!(close(accuracy, 3.0 / 5.0), "accuracy = {accuracy}");
+        assert!(close(precision, 2.0 / 3.0), "precision = {precision}");
+        assert!(close(recall, 2.0 / 3.0), "recall = {recall}");
+        assert!(close(f1, 2.0 / 3.0), "f1 = {f1}");
+    }
+
+    #[test]
+    fn perfect_classifier_scores_one_everywhere() {
+        let model = FakeClassifier { predictions: vec![1.0, 0.0, 1.0, 0.0] };
+        let x_test = vec![vec![0.0]; 4];
+        let y_test = vec![1.0, 0.0, 1.0, 0.0];
+
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        let (accuracy, precision, recall, f1) = classification_metrics(&report);
+
+        assert!(close(accuracy, 1.0));
+        assert!(close(precision, 1.0));
+        assert!(close(recall, 1.0));
+        assert!(close(f1, 1.0));
+    }
+
+    #[test]
+    fn classification_report_keeps_predictions() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        assert_eq!(report.predictions(), &[1.0, 1.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn classification_length_mismatch_is_propagated() {
+        let (model, x_test, _) = classification_data();
+        let y_test = vec![1.0, 0.0]; // 2 valeurs pour 5 prédictions
+        let result = evaluate(&model, &x_test, &y_test);
+        assert!(matches!(result, Err(ForgeError::LengthMismatch { .. })));
     }
 }

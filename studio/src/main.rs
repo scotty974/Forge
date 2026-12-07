@@ -7,6 +7,7 @@ mod files;
 mod fmt;
 mod graph;
 mod icon;
+mod project;
 mod runner;
 #[cfg(debug_assertions)]
 mod shots;
@@ -217,6 +218,14 @@ pub enum Message {
     Predict,
     ExportModel,
     ExportReport,
+    // projet
+    SaveProject,
+    SaveProjectAs,
+    ProjectSaveTo(Option<PathBuf>),
+    /// Ouvrir un projet : `None` passe par le sélecteur de fichiers.
+    OpenProject(Option<String>),
+    OpenProjectConfirmed(Option<String>),
+    ProjectChosen(Option<PathBuf>),
     CopyReport,
     Exported(Result<String, String>),
     DismissToast,
@@ -256,6 +265,11 @@ pub struct App {
     pending_record: Option<RunRecord>,
     pub predict_inputs: Vec<String>,
     pub prediction: Option<f32>,
+    /// Le fichier `.forge` du pipeline affiché, s'il a été enregistré ou ouvert.
+    pub project_path: Option<PathBuf>,
+    pub recent_projects: Vec<String>,
+    /// La construction a changé depuis le dernier enregistrement.
+    pub unsaved: bool,
 }
 
 impl App {
@@ -269,6 +283,7 @@ impl App {
         }
         let mut app = Self::init();
         app.recent = files::load_recent();
+        app.recent_projects = files::load_recent_projects();
         app.refresh_nearby();
         (app, Task::none())
     }
@@ -322,11 +337,15 @@ impl App {
             pending_record: None,
             predict_inputs: Vec::new(),
             prediction: None,
+            project_path: None,
+            recent_projects: Vec::new(),
+            unsaved: false,
         }
     }
 
     fn title(&self) -> String {
-        format!("Forge Studio · {}", self.project_name())
+        let mark = if self.unsaved { "• " } else { "" };
+        format!("Forge Studio · {mark}{}", self.project_name())
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -344,6 +363,10 @@ impl App {
                 keyboard::Key::Named(key::Named::Enter) => Some(Message::Enter),
                 keyboard::Key::Named(key::Named::Delete) => Some(Message::DeleteKey),
                 keyboard::Key::Character("/") => Some(Message::FocusSearch),
+                keyboard::Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("s") => {
+                    Some(if modifiers.shift() { Message::SaveProjectAs } else { Message::SaveProject })
+                }
+                keyboard::Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("o") => Some(Message::OpenProject(None)),
                 _ => None,
             }
         });
@@ -353,6 +376,9 @@ impl App {
     // ---------- lecture de l'état ----------
 
     pub fn project_name(&self) -> String {
+        if let Some(stem) = self.project_path.as_deref().and_then(Path::file_stem) {
+            return stem.to_string_lossy().to_string();
+        }
         self.load_node()
             .and_then(|n| Path::new(&n.params.path).file_stem().map(|s| s.to_string_lossy().to_string()))
             .map(|s| views::pretty(&s))
@@ -490,6 +516,7 @@ impl App {
 
     fn touch(&mut self) {
         self.dirty = true;
+        self.unsaved = true;
     }
 
     fn open_draft(&mut self, id: usize) {
@@ -758,6 +785,7 @@ impl App {
             Message::NodeMoved(id, pos) => {
                 if let Some(n) = self.graph.node_mut(id) {
                     n.pos = pos;
+                    self.unsaved = true;
                 }
             }
             Message::Pan(delta) => self.offset = self.offset + delta,
@@ -914,8 +942,11 @@ impl App {
             Message::FileHovered(on) => self.drop_hover = on,
             Message::FileDropped(path) => {
                 self.drop_hover = false;
+                if project::is_project(&path) {
+                    return self.update(Message::OpenProject(Some(path.to_string_lossy().to_string())));
+                }
                 if !files::is_csv(&path) {
-                    self.notice = Some("Seuls les fichiers .csv ou .txt peuvent être chargés.".into());
+                    self.notice = Some("Seuls les fichiers .csv, .txt ou .forge (projet) peuvent être chargés.".into());
                 } else if !self.is_running() {
                     let id = self.drop_target();
                     self.load_file(id, path.to_string_lossy().to_string());
@@ -1003,6 +1034,62 @@ impl App {
                 self.notice = Some("Rapport copié dans le presse-papiers.".into());
                 return iced::clipboard::write(report);
             }
+            // ---------- projet ----------
+            Message::SaveProject => match self.project_path.clone() {
+                Some(path) => self.save_project(path),
+                None => return self.update(Message::SaveProjectAs),
+            },
+            Message::SaveProjectAs => {
+                let dir = self.project_dir();
+                let name = format!("{}.{}", self.project_name(), project::EXTENSION);
+                return file_dialog(move |dialog| {
+                    let dialog = dialog
+                        .add_filter("Projet Forge Studio", &[project::EXTENSION])
+                        .set_title("Enregistrer le pipeline")
+                        .set_file_name(name);
+                    match dir {
+                        Some(d) => dialog.set_directory(d),
+                        None => dialog,
+                    }
+                    .save_file()
+                })
+                .map(|f| Message::ProjectSaveTo(f.map(|h| h.path().to_path_buf())));
+            }
+            Message::ProjectSaveTo(Some(path)) => self.save_project(project::with_extension(path)),
+            Message::ProjectSaveTo(None) => {}
+            Message::OpenProject(path) => {
+                if self.is_running() {
+                    self.notice = Some("Arrêtez l'exécution avant d'ouvrir un autre projet.".into());
+                } else if self.unsaved && !self.graph.nodes.is_empty() {
+                    let dialog = rfd::AsyncMessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("Modifications non enregistrées")
+                        .set_description("Le pipeline actuel n'est pas enregistré. L'abandonner et ouvrir un autre projet ?")
+                        .set_buttons(rfd::MessageButtons::YesNo);
+                    return Task::future(dialog.show()).map(move |answer| match answer {
+                        rfd::MessageDialogResult::Yes => Message::OpenProjectConfirmed(path.clone()),
+                        _ => Message::ProjectChosen(None),
+                    });
+                } else {
+                    return self.update(Message::OpenProjectConfirmed(path));
+                }
+            }
+            Message::OpenProjectConfirmed(Some(path)) => return self.open_project(PathBuf::from(path)),
+            Message::OpenProjectConfirmed(None) => {
+                let dir = self.project_dir();
+                return file_dialog(move |dialog| {
+                    let dialog = dialog.add_filter("Projet Forge Studio", &[project::EXTENSION]).set_title("Ouvrir un projet");
+                    match dir {
+                        Some(d) => dialog.set_directory(d),
+                        None => dialog,
+                    }
+                    .pick_file()
+                })
+                .map(|f| Message::ProjectChosen(f.map(|h| h.path().to_path_buf())));
+            }
+            Message::ProjectChosen(Some(path)) => return self.open_project(path),
+            Message::ProjectChosen(None) => {}
+
             Message::Exported(Ok(path)) => self.notice = Some(format!("Enregistré : {path}")),
             Message::Exported(Err(e)) => {
                 if !e.is_empty() {
@@ -1017,6 +1104,100 @@ impl App {
             Message::Shot(shot) => return self.shot(shot),
         }
         Task::none()
+    }
+
+    // ---------- projet ----------
+
+    /// Dossier proposé par les sélecteurs : celui du projet, sinon du dernier projet ou CSV.
+    fn project_dir(&self) -> Option<PathBuf> {
+        self.project_path
+            .as_deref()
+            .or(self.recent_projects.first().map(Path::new))
+            .or(self.recent.first().map(Path::new))
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
+    fn save_project(&mut self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        match project::save(&self.graph, &path) {
+            Ok(()) => {
+                let shown = path.to_string_lossy().to_string();
+                files::remember_project(&mut self.recent_projects, &shown);
+                self.project_path = Some(path);
+                self.unsaved = false;
+                self.notice = Some(format!("Projet enregistré : {shown}"));
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Remplace le pipeline affiché par celui du fichier. Les résultats ne sont pas
+    /// enregistrés : le projet rouvert est à relancer.
+    fn open_project(&mut self, path: PathBuf) -> Task<Message> {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let loaded = match project::open(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                self.error = Some(format!("{} : {e}", files::file_name(&path.to_string_lossy())));
+                return Task::none();
+            }
+        };
+        let mut warnings = loaded.warnings;
+
+        // les CSV référencés, pour les colonnes et la page Données
+        let paths: Vec<String> = loaded
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == BlockType::LoadCsv && !n.params.path.is_empty())
+            .map(|n| n.params.path.clone())
+            .collect();
+        for p in paths {
+            if self.datasets.contains_key(&p) {
+                continue;
+            }
+            match DataInfo::load(&p) {
+                Ok(info) => {
+                    self.datasets.insert(p, info);
+                }
+                Err(e) => warnings.push(format!("CSV « {} » illisible : {e}.", files::file_name(&p))),
+            }
+        }
+
+        self.graph = loaded.graph;
+        self.selected = None;
+        self.placing = None;
+        self.library_pick = None;
+        self.wiring = None;
+        self.draft = Draft::default();
+        self.node_runs.clear();
+        self.live_losses.clear();
+        self.journal.clear();
+        self.journal_index.clear();
+        self.run_panel = false;
+        self.result = None;
+        self.dirty = false;
+        self.error = None;
+        self.history.clear();
+        self.pending_record = None;
+        self.predict_inputs.clear();
+        self.prediction = None;
+        self.page = Page::Editeur;
+
+        let shown = path.to_string_lossy().to_string();
+        files::remember_project(&mut self.recent_projects, &shown);
+        self.project_path = Some(path);
+        self.unsaved = false;
+        self.notice = Some(match warnings.len() {
+            0 => format!("Projet ouvert : {}", files::file_name(&shown)),
+            n => {
+                let more = if n > 3 { format!(" (+{} autres)", n - 3) } else { String::new() };
+                let s = if n > 1 { "s" } else { "" };
+                format!("Projet ouvert avec {n} avertissement{s} : {}{more}", warnings[..n.min(3)].join(" "))
+            }
+        });
+        Task::done(Message::Fit)
     }
 
     // ---------- exports ----------
