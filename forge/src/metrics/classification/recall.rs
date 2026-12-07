@@ -1,5 +1,7 @@
-pub fn recall(tp:f32, false_n:f32) -> f32 {
-    let score = (tp / (tp+false_n)) as f32;
+use crate::metrics::classification::confusion_matrix::ConfusionMatrix;
+
+pub fn recall(cm:ConfusionMatrix) -> f32 {
+    let score = (cm.tp / (cm.tp+cm.false_n)) as f32;
 
     score
 }

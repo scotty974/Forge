@@ -1,10 +1,6 @@
-pub fn accuracy(y_true: &[f32], y_pred: &[f32]) -> f32 {
-    let score = y_true
-        .iter()
-        .zip(y_pred)
-        .filter(|(y, yi)| yi.round() == y.round())
-        .count() as f32
-        / y_true.len() as f32;
+use crate::metrics::classification::confusion_matrix::ConfusionMatrix;
 
-    score
+pub fn accuracy(cm:ConfusionMatrix) -> f32 {
+    let total = (cm.tp + cm.tn) as f32 / (cm.tp + cm.tn + cm.fp + cm.false_n) as f32;
+    total
 }
