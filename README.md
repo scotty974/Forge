@@ -4,22 +4,26 @@
 
 ### Machine learning from scratch, written in Rust
 
-*Common ML algorithms built by hand, measured against scikit-learn, and trainable without writing a line of code in Forge Studio.*
+*Common ML algorithms built by hand, measured against scikit-learn, and already trainable without writing a line of code in **Forge Studio**, its desktop app.*
 
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-benchmark-3776AB?logo=python&logoColor=white)
 ![GUI](https://img.shields.io/badge/GUI-Iced_0.14-blueviolet)
+![Forge Studio](https://img.shields.io/badge/Forge_Studio-available-brightgreen)
 ![Status](https://img.shields.io/badge/status-work_in_progress-yellow)
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
 
 [Why Rust?](#-why-rust) •
 [Features](#-features) •
 [Forge Studio](#-forge-studio) •
-[Quick start](#-quick-start) •
 [Usage](#-usage) •
 [Benchmark](#-rust-vs-python-benchmark) •
 [Architecture](#-architecture) •
 [Roadmap](#-roadmap)
+
+<br>
+
+![Forge Studio: a real estate price pipeline in the block editor](docs/image/Atelier%20%28clair%2C%20%C3%A9pur%C3%A9%29.png)
 
 </div>
 
@@ -78,6 +82,8 @@ engine `Pipeline` and runs it on a background thread.
 > [!NOTE]
 > The interface is in French.
 
+![Adding a block from the searchable library](docs/image/Action%20ajouter%20un%20bloc.png)
+
 ### Three pages
 
 | Page | What it does |
@@ -102,17 +108,35 @@ Ports are read straight from the engine, so the GUI and the library can't drift 
 colour-coded by type: while you drag a link, inputs of the wrong type are greyed out, and links
 that would create a cycle are refused.
 
+![Wiring two blocks: the inspector checks the link as you drag it](docs/image/Action%20relier%20deux%20blocs.png)
+
+### Validation before running
+
+Nothing runs until the whole graph passes the engine's `validate`: it must not be empty, every
+link must join compatible ports, every input must be wired and there must be no cycle. A
+pipeline that fails gets a readable message pointing at the problem instead of a half-finished
+run.
+
 ### Workflow
 
 1. **Load a CSV**: file picker, drag and drop onto the window, a recent file, or another CSV from
    the same folder (one click, no dialog).
 2. **Wire the blocks** and tune them in the inspector (test ratio, shuffle, learning rate on a
    log-scale slider, epochs, tolerance).
+
+   ![Tuning the multiple regression block in the inspector](docs/image/Action%20configurer%20un%20bloc.png)
+
 3. **Run** with `Ctrl ↵`. Each block lights up as it runs, the journal logs every step, and the
    loss curve updates live. Training can be **paused**, **stopped** (the rest of the pipeline
    still runs on the model trained so far) or the whole run **cancelled**.
+
+   ![Training in progress: live loss curve, journal, stop and cancel](docs/image/Action%20entra%C3%AEnement%20en%20cours.png)
+
 4. **Read the results**: R², MAE, *true vs predicted* scatter plot, and a form to predict a value
    from your own inputs.
+
+   ![Reading the results: R², MAE, true vs predicted and feature weights](docs/image/Action%20lire%20les%20r%C3%A9sultats.png)
+
 5. **Export** the trained model (`modele.json`: weights, bias, scaler parameters, evaluation) or a
    Markdown report (`rapport.md`), or copy the report to the clipboard.
 
@@ -140,52 +164,10 @@ flowchart LR
 
 ## 🚀 Quick start
 
-### Prerequisites
-
-- [Rust](https://www.rust-lang.org/tools/install) with 2024 edition support (1.85+)
-- Python 3.9+ (only for the comparison benchmark)
-
-```bash
-git clone https://github.com/scotty974/Forge.git
-cd Forge
-```
-
-### Launch Forge Studio
-
-```bash
-cd studio
-cargo run --release
-```
-
-The app opens on an empty canvas. Drop a CSV on it, or add a **Charger CSV** block to get started.
-
-> [!TIP]
-> In debug builds the dependencies (the `ml` engine, Iced, wgpu) are still compiled with
-> optimisations, so `cargo run` stays responsive while only Studio itself recompiles quickly.
-> On Windows the build embeds the app icon in the executable.
-
-### Run the library demo
-
-```bash
-cd forge
-cargo run --release
-```
-
-The demo builds a block pipeline in code and trains a multiple linear regression on
-`data/immobilier.csv` (a real estate dataset: surface, bedrooms, distance to the center, year of
-construction and floor → price in k€). It prints the column statistics and metrics, and writes
-its plots to `result/`.
-
 > [!NOTE]
-> `data/` and `result/` are git-ignored. Put your CSV in `data/` before running. The loader only
-> reads numeric columns.
-
-### Run the tests
-
-```bash
-cd forge && cargo test
-cd ../studio && cargo test
-```
+> The datasets and the Studio executables are not published: the code is shared for
+> demonstration purposes, to be read rather than run. The [Usage](#-usage) section shows what the
+> API looks like, and the [Benchmark](#-rust-vs-python-benchmark) section the measured results.
 
 ## 🛠️ Usage
 
@@ -415,6 +397,27 @@ flowchart LR
     F -->|report| G[📏 R² / MAE]
 ```
 
+### Pipeline engine
+
+How the `pipelines` module turns a graph of blocks into a run, and how Forge Studio follows it:
+
+```mermaid
+flowchart TB
+    subgraph G["🔗 Pipeline (graph.rs)"]
+        direction LR
+        N1[Block] -- "typed port<br/>(ValueType)" --> N2[Block]
+        N2 -- "typed port" --> N3[Block]
+    end
+    G -->|connect: check_link| G
+    G --> V{"✅ validate<br/>not empty · links typed ·<br/>every input wired · no cycle"}
+    V -->|ForgeError| X[❌ readable error]
+    V --> T["🔢 topological_order<br/>(Kahn)"]
+    T --> E["▶️ execute_with_events<br/>runs each block in order,<br/>passes Values port to port"]
+    E -->|"ExecEvent::BlockStarted<br/>ExecEvent::Epoch<br/>ExecEvent::BlockFinished"| UI[🖱️ Forge Studio]
+    UI -->|"Control::Stop on Epoch → stop training<br/>Control::Stop on BlockStarted → cancel"| E
+    E -->|"outputs: (NodeId, port) → Value"| UI
+```
+
 <details>
 <summary><b>Scripted screenshots of Studio</b></summary>
 
@@ -452,16 +455,16 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [ ] Decision trees
 - [ ] Parallel training with `rayon`
 
-## 🤝 Contributing
+What comes next is detailed in the [issues](https://github.com/scotty974/Forge/issues) (#7 to #14).
 
-This is a learning project, but ideas, issues and pull requests are welcome. Before opening a PR,
-run these in both `forge/` and `studio/`:
+## 💬 Feedback
 
-```bash
-cargo fmt
-cargo clippy
-cargo test
-```
+This is a personal learning project and is not open to contributions. Feedback and ideas are
+welcome in the [issues](https://github.com/scotty974/Forge/issues).
+
+## ©️ License
+
+© 2026 Fabien Etheve. All rights reserved. Code published for demonstration purposes only.
 
 ---
 
