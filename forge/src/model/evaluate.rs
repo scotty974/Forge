@@ -1,7 +1,9 @@
 use crate::{
-    error::error::ForgeError,
-    metrics::error::{mae::mae, r2::r2},
-    model::model::Model,
+    error::error::ForgeError, metrics::{
+        classification::{
+            accuracy::accuracy, confusion_matrix::{ConfusionMatrix, confusion_matrix}, f1::f1_score, precision::precision, recall::recall,
+        }, error::{mae::mae, r2::r2},
+    }, model::model::{Model, Task},
 };
 
 pub enum EvaluationReport {
@@ -46,10 +48,30 @@ pub fn evaluate(
     y_test: &[f32],
 ) -> Result<EvaluationReport, ForgeError> {
     let y_pred = model.predict(x_test)?;
-    Ok(EvaluationReport::Regression {
-        r2: r2(y_test, &y_pred)?,
-        mae: mae(y_test, &y_pred)?,
-        predictions: y_pred,
+    let cm = confusion_matrix(&y_pred, y_test)?;
+    Ok(match model.task() {
+        Task::Regression => {
+            let r2_value = r2(y_test, &y_pred)?;
+            let mae_value = mae(y_test, &y_pred)?;
+
+            EvaluationReport::Regression {
+                r2: r2_value,
+                mae: mae_value,
+                predictions: y_pred,
+            }
+        }
+        Task::Classification => {
+            let precision = precision(cm);
+            let recall = recall(cm);
+
+            EvaluationReport::Classification {
+                accuracy: accuracy(cm),
+                precision: precision,
+                recall: recall,
+                f1: f1_score(precision, recall),
+                predictions: y_pred,
+            }
+        }
     })
 }
 
@@ -219,5 +241,99 @@ mod tests {
         let result = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test);
 
         assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    struct FakeClassifier {
+        predictions: Vec<f32>,
+    }
+
+    impl Model for FakeClassifier {
+        fn fit(&mut self, _x: &[Vec<f32>], _y: &[f32]) -> Result<(), ForgeError> {
+            Ok(())
+        }
+
+        fn predict(&self, _x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+            Ok(self.predictions.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "fake classifier"
+        }
+
+        fn task(&self) -> Task {
+            Task::Classification
+        }
+    }
+
+    /// y_true = [1, 0, 1, 1, 0], y_pred = [1, 1, 0, 1, 0] : 2 VP, 1 FP, 1 VN, 1 FN.
+    fn classification_data() -> (FakeClassifier, Vec<Vec<f32>>, Vec<f32>) {
+        let model = FakeClassifier {
+            predictions: vec![1.0, 1.0, 0.0, 1.0, 0.0],
+        };
+        let x_test = vec![vec![0.0]; 5];
+        let y_test = vec![1.0, 0.0, 1.0, 1.0, 0.0];
+        (model, x_test, y_test)
+    }
+
+    /// Extrait (accuracy, precision, recall, f1) ; fait échouer le test sinon.
+    fn classification_metrics(report: &EvaluationReport) -> (f32, f32, f32, f32) {
+        let EvaluationReport::Classification { accuracy, precision, recall, f1, .. } = report
+        else {
+            panic!("rapport de classification attendu");
+        };
+        (*accuracy, *precision, *recall, *f1)
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn classification_model_gives_classification_report() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        assert!(matches!(report, EvaluationReport::Classification { .. }));
+    }
+
+    #[test]
+    fn classification_metrics_match_hand_computation() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        let (accuracy, precision, recall, f1) = classification_metrics(&report);
+
+        assert!(close(accuracy, 3.0 / 5.0), "accuracy = {accuracy}");
+        assert!(close(precision, 2.0 / 3.0), "precision = {precision}");
+        assert!(close(recall, 2.0 / 3.0), "recall = {recall}");
+        assert!(close(f1, 2.0 / 3.0), "f1 = {f1}");
+    }
+
+    #[test]
+    fn perfect_classifier_scores_one_everywhere() {
+        let model = FakeClassifier { predictions: vec![1.0, 0.0, 1.0, 0.0] };
+        let x_test = vec![vec![0.0]; 4];
+        let y_test = vec![1.0, 0.0, 1.0, 0.0];
+
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        let (accuracy, precision, recall, f1) = classification_metrics(&report);
+
+        assert!(close(accuracy, 1.0));
+        assert!(close(precision, 1.0));
+        assert!(close(recall, 1.0));
+        assert!(close(f1, 1.0));
+    }
+
+    #[test]
+    fn classification_report_keeps_predictions() {
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        assert_eq!(report.predictions(), &[1.0, 1.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn classification_length_mismatch_is_propagated() {
+        let (model, x_test, _) = classification_data();
+        let y_test = vec![1.0, 0.0]; // 2 valeurs pour 5 prédictions
+        let result = evaluate(&model, &x_test, &y_test);
+        assert!(matches!(result, Err(ForgeError::LengthMismatch { .. })));
     }
 }
