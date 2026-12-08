@@ -1,10 +1,8 @@
 use std::{fs::File, io::BufWriter};
 
 use crate::{
-    error::error::ForgeError,
-    model::{
-        callback::{Control, EpochInfo},
-        model::Model,
+    error::error::ForgeError, model::{
+        callback::{Control, EpochInfo}, model::{Model, Task},
     },
 };
 
@@ -162,6 +160,10 @@ impl Model for MultipleLinearRegression {
 
     fn loss_history(&self) -> &[f32] {
         &self.loss_history
+    }
+
+    fn task(&self) -> Task {
+        Task::Regression
     }
 
 }
