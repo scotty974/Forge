@@ -1,7 +1,7 @@
 use crate::{
     error::error::ForgeError, metrics::{
         classification::{
-            accuracy::accuracy, confusion_matrix::{ConfusionMatrix, confusion_matrix}, f1::f1_score, precision::precision, recall::recall,
+            accuracy::accuracy, confusion_matrix::{confusion_matrix}, f1::f1_score, precision::precision, recall::recall,
         }, error::{mae::mae, r2::r2},
     }, model::model::{Model, Task},
 };

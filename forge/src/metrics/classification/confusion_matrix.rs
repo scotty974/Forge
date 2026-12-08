@@ -1,4 +1,4 @@
-use crate::{error::error::ForgeError, metrics::classification::confusion_matrix};
+use crate::{error::error::ForgeError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfusionMatrix {
