@@ -1,4 +1,11 @@
-use crate::{error::error::ForgeError, model::{callback::{Control, EpochInfo}, model::{Model, Task}}};
+use crate::{
+    error::error::ForgeError,
+    model::{
+        callback::{Control, EpochInfo},
+        model::{Model, Task},
+    },
+    utils::sigmoid::sigmoid,
+};
 
 pub struct LogisticRegression {
     weights: Vec<f32>,
@@ -41,7 +48,6 @@ impl LogisticRegression {
     }
 }
 
-
 impl Model for LogisticRegression {
     fn name(&self) -> &'static str {
         "Logistic Regression"
@@ -62,12 +68,20 @@ impl Model for LogisticRegression {
                     right: self.weights.len(),
                 });
             }
-            let y = item
+            let mut y = item
                 .iter()
                 .zip(&self.weights)
                 .map(|(i, w)| i * w)
                 .sum::<f32>()
                 + self.bias;
+
+            y = sigmoid(y);
+
+            if y > 0.5 {
+                y = 1.0
+            } else {
+                y = 0.0
+            }
             pred.push(y);
         }
         Ok(pred)
@@ -78,8 +92,7 @@ impl Model for LogisticRegression {
         x: &[Vec<f32>],
         y: &[f32],
         callback: &mut dyn FnMut(EpochInfo) -> Control,
-    ) -> Result<(), ForgeError>
-    {
+    ) -> Result<(), ForgeError> {
         if x.is_empty() {
             return Err(ForgeError::EmptyData {
                 context: "LogisticRegression::fit",
@@ -100,7 +113,7 @@ impl Model for LogisticRegression {
         // Toutes les lignes ont la même largeur : vérifié une fois, pas à chaque epoch
         if let Some(row) = x.iter().find(|row| row.len() != n_features) {
             return Err(ForgeError::LengthMismatch {
-                context: "MultipleLinearRegression::fit",
+                context: "LogisticRegression::fit",
                 left: row.len(),
                 right: n_features,
             });
@@ -116,28 +129,37 @@ impl Model for LogisticRegression {
             // Même ordre de sommation qu'avant, donc mêmes résultats, sans allocation.
             grad.fill(0.0);
             let mut sum_error = 0.0f32;
-            let mut sum_sq = 0.0f32;
+            let mut sum_loss = 0.0f32;
             for (row, &yi) in x.iter().zip(y) {
-                let p = row.iter().zip(&self.weights).map(|(v, w)| v * w).sum::<f32>() + self.bias;
+                let mut p = row
+                    .iter()
+                    .zip(&self.weights)
+                    .map(|(v, w)| v * w)
+                    .sum::<f32>()
+                    + self.bias;
+                p = sigmoid(p);
+                p = p.clamp(1e-7, 1.0 - 1e-7);
+
                 let e = p - yi;
                 for (g, v) in grad.iter_mut().zip(row) {
                     *g += v * e;
                 }
                 sum_error += e;
-                sum_sq += e * e;
+                let loss_row = -(yi * p.ln() + (1.0 - yi) * (1.0 - p).ln());
+                sum_loss += loss_row;
             }
 
             for (w, g) in self.weights.iter_mut().zip(&grad) {
-                *w -= self.lr * (2.0 * g / n);
+                *w -= self.lr * (g / n);
             }
-            self.bias -= self.lr * (2.0 * (sum_error / n));
+            self.bias -= self.lr * (sum_error / n);
 
-            let mse = sum_sq / n;
-            if !mse.is_finite() {
+            let loss = sum_loss / n;
+            if !loss.is_finite() {
                 return Err(ForgeError::Diverged { epoch });
             }
-            self.loss_history.push(mse);
-            if matches!(callback(EpochInfo { epoch, loss: mse }), Control::Stop) {
+            self.loss_history.push(loss);
+            if matches!(callback(EpochInfo { epoch, loss: loss }), Control::Stop) {
                 break;
             }
             if let Some(tol) = self.tol {
