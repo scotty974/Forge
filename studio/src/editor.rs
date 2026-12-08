@@ -1,5 +1,6 @@
-//! La toile de l'atelier : grille de points, blocs à ports typés, fils à angles
-//! droits, glisser-déposer, zoom.
+//! Le plan de travail : grille de points, blocs à ports typés, fils à angles
+//! droits, glisser-déposer, zoom. Tout est gris ; seuls le bloc sélectionné et
+//! ses fils passent en cuivre.
 
 use std::cell::Cell;
 
@@ -9,7 +10,7 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector, alignment, bo
 
 use crate::charts;
 use crate::fmt;
-use crate::graph::{BlockType, HEADER_H, NODE_W, Node, footer_rows, type_color};
+use crate::graph::{BlockType, HEADER_H, NODE_W, Node, footer_rows};
 use crate::style;
 use crate::{App, Message, NodeRun};
 
@@ -200,24 +201,31 @@ impl canvas::Program<Message> for Editor<'_> {
         frame.translate(offset);
         frame.scale(zoom);
 
-        // fils
-        for edge in &app.graph.edges {
+        // fils : gris, cuivre s'ils touchent le bloc sélectionné (dessinés en dernier)
+        let mut edges: Vec<_> = app.graph.edges.iter().collect();
+        edges.sort_by_key(|e| touches_selected(app, e.from, e.to));
+        for edge in edges {
             let (Some(a), Some(b)) = (app.graph.node(edge.from), app.graph.node(edge.to)) else { continue };
             let (Some(from), Some(to)) = (a.output_anchor(edge.from_port), b.input_anchor(edge.to_port)) else { continue };
-            let ty = a.kind.outputs().into_iter().find(|p| p.name == edge.from_port).map(|p| p.ty);
-            let color = ty.map_or(style::WIRE_IDLE, type_color);
+            let active = touches_selected(app, edge.from, edge.to);
             let out_i = a.kind.outputs().iter().position(|p| p.name == edge.from_port).unwrap_or(0) as f32;
             let in_i = b.kind.inputs().iter().position(|p| p.name == edge.to_port).unwrap_or(0) as f32;
             let points = route(from, to, a.rect(), b.rect(), out_i, in_i);
             let pending = app.is_running() && app.node_run(edge.from) != NodeRun::Done;
-            let s = if pending { stroke(style::WIRE_IDLE, 1.6, true) } else { stroke(color, 1.8, false) };
+            let s = if pending {
+                stroke(style::FAINT, 1.4, true)
+            } else if active {
+                stroke(style::COPPER, 2.0, false)
+            } else {
+                stroke(style::FAINT, 1.4, false)
+            };
             frame.stroke(&rounded(&points, 9.0), s);
         }
 
         // fil en cours de tracé
         if let (Some(w), Drag::Wire, Some(c)) = (app.wiring, &state.drag, state.cursor) {
             if let Some(from) = app.graph.node(w.from).and_then(|n| n.output_anchor(w.from_port)) {
-                frame.stroke(&Path::line(from, c), stroke(type_color(w.ty), 1.8, true));
+                frame.stroke(&Path::line(from, c), stroke(style::COPPER, 1.8, true));
             }
         }
 
@@ -237,11 +245,8 @@ impl canvas::Program<Message> for Editor<'_> {
                         let width = label.chars().count() as f32 * 7.4 + 22.0;
                         let tl = Point::new(anchor.x - width / 2.0, node.pos.y - 8.0);
                         let bg = Path::rounded_rectangle(tl, Size::new(width, 26.0), border::Radius::from(6.0));
-                        frame.fill(&bg, if ok { style::INK } else { style::BRAISE });
-                        frame.fill_text(Text {
-                            font: style::MONO,
-                            ..label_text(&label, tl + Vector::new(11.0, 13.0), 12.0, style::WHITE)
-                        });
+                        frame.fill(&bg, if ok { style::INK } else { style::COPPER });
+                        frame.fill_text(label_text(&label, tl + Vector::new(11.0, 13.0), 12.0, style::WHITE));
                     }
                 }
             }
@@ -251,15 +256,15 @@ impl canvas::Program<Message> for Editor<'_> {
         if let (Some(kind), Some(c)) = (app.placing, state.cursor) {
             let tl = c - Vector::new(NODE_W / 2.0, 20.0);
             let zone = Path::rounded_rectangle(tl - Vector::new(14.0, 14.0), Size::new(NODE_W + 28.0, 180.0), border::Radius::from(14.0));
-            frame.fill(&zone, Color { a: 0.05, ..style::BRAISE });
-            let body = Path::rounded_rectangle(tl, Size::new(NODE_W, 78.0), border::Radius::from(10.0));
+            frame.fill(&zone, Color { a: 0.5, ..style::COPPER_SOFT });
+            let body = Path::rounded_rectangle(tl, Size::new(NODE_W, 78.0), border::Radius::from(12.0));
             frame.fill(&body, Color { a: 0.96, ..style::WHITE });
-            frame.stroke(&body, stroke(style::BRAISE, 1.2, true));
-            charts::draw_icon(&mut frame, kind, tl + Vector::new(22.0, 20.0), 20.0);
-            frame.fill_text(Text { font: style::BOLD, ..label_text(kind.title(), tl + Vector::new(40.0, 20.0), 14.0, style::INK) });
+            frame.stroke(&body, stroke(style::COPPER, 1.2, true));
+            charts::draw_icon(&mut frame, kind, tl + Vector::new(24.0, 20.0), 22.0, true);
+            frame.fill_text(Text { font: style::BOLD, ..label_text(kind.title(), tl + Vector::new(44.0, 20.0), 14.0, style::INK) });
             frame.stroke(
                 &Path::line(tl + Vector::new(0.0, HEADER_H), tl + Vector::new(NODE_W, HEADER_H)),
-                stroke(Color { a: 0.5, ..style::BRAISE }, 1.0, true),
+                stroke(style::LINE, 1.0, false),
             );
             frame.fill_text(label_text("Relâchez pour ajouter", tl + Vector::new(14.0, 59.0), 12.5, style::MUTED));
         }
@@ -340,7 +345,7 @@ pub fn label_text(content: &str, position: Point, size: f32, color: Color) -> Te
         position,
         color,
         size: size.into(),
-        font: iced::Font::DEFAULT,
+        font: style::REGULAR,
         align_y: alignment::Vertical::Center,
         ..Text::default()
     }
@@ -352,6 +357,11 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>().trim_end())
     }
+}
+
+/// Le fil relie-t-il le bloc sélectionné ?
+fn touches_selected(app: &App, from: usize, to: usize) -> bool {
+    app.selected.is_some_and(|s| s == from || s == to)
 }
 
 fn fade(c: Color, faded: bool) -> Color {
@@ -374,23 +384,32 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             vec![("cible".into(), if p.target.is_empty() { "—".into() } else { truncate(&p.target, 16) })]
         }
         BlockType::TrainTestSplit => vec![
-            ("test".into(), format!("{} %", (p.test_size * 100.0).round())),
-            ("graine".into(), if p.shuffle { "42".into() } else { "aucune".into() }),
+            ("part test".into(), format!("{} %", (p.test_size * 100.0).round())),
+            ("mélange".into(), if p.shuffle { "oui".into() } else { "non".into() }),
         ],
         BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
         BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
-        BlockType::MultipleRegression | BlockType::LogisticRegression => vec![
-            ("lr".into(), fmt::short(p.lr)),
-            ("epochs".into(), fmt::int(p.epochs)),
-            ("tol".into(), if p.early_stop { fmt::short(p.tol) } else { "désactivé".into() }),
-        ],
+        BlockType::MultipleRegression | BlockType::LogisticRegression => {
+            let done = app.fresh_result().and_then(|r| r.model(node.id)).map(|m| m.epochs);
+            vec![
+                ("vitesse".into(), fmt::short(p.lr)),
+                (
+                    "passes".into(),
+                    match done {
+                        Some(d) => format!("{} / {}", fmt::int(d), fmt::int(p.epochs)),
+                        None => fmt::int(p.epochs),
+                    },
+                ),
+                ("arrêt auto".into(), if p.early_stop { "oui".into() } else { "non".into() }),
+            ]
+        }
         BlockType::Evaluate => {
             let classifier = app
                 .graph
                 .input_link(node.id, ml::pipelines::block::MODEL)
                 .and_then(|e| app.graph.kind(e.from))
                 .is_some_and(BlockType::is_classifier);
-            vec![("métriques".into(), if classifier { "accuracy, F1".into() } else { "R², MAE".into() })]
+            vec![("mesures".into(), if classifier { "bonnes réponses".into() } else { "R², écart moyen".into() })]
         }
     }
 }
@@ -403,15 +422,11 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     let selected = app.selected == Some(node.id);
     let highlighted = selected || run == NodeRun::Running;
 
-    // ombre douce et corps
-    for (dy, alpha) in [(4.0, 0.03), (1.0, 0.04)] {
-        let shadow = Path::rounded_rectangle(p + Vector::new(0.0, dy), size, border::Radius::from(11.0));
-        frame.fill(&shadow, Color { a: alpha, ..style::INK });
-    }
-    let body = Path::rounded_rectangle(p, size, border::Radius::from(10.0));
+    // corps : carte blanche à 12 px, filet fin ; cuivre quand le bloc est actif
+    let body = Path::rounded_rectangle(p, size, border::Radius::from(12.0));
     frame.fill(&body, style::WHITE);
     let border_stroke = if highlighted {
-        Stroke::default().with_color(style::BRAISE).with_width(2.2)
+        Stroke::default().with_color(style::COPPER).with_width(1.6)
     } else {
         Stroke::default().with_color(style::LINE).with_width(1.0)
     };
@@ -419,26 +434,26 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
 
     // en-tête : icône, titre, état
     if faded {
-        frame.fill(&Path::rounded_rectangle(p + Vector::new(10.0, 9.0), Size::new(22.0, 22.0), border::Radius::from(6.0)), style::SURFACE);
+        frame.fill(&Path::rounded_rectangle(p + Vector::new(12.0, 9.0), Size::new(22.0, 22.0), border::Radius::from(6.0)), style::SURFACE);
     } else {
-        charts::draw_icon(frame, node.kind, p + Vector::new(21.0, 20.0), 22.0);
+        charts::draw_icon(frame, node.kind, p + Vector::new(23.0, 20.0), 22.0, highlighted);
     }
     let max_chars = if run == NodeRun::Pending { 9 } else { 16 };
     frame.fill_text(Text {
         font: style::BOLD,
-        ..label_text(&truncate(node.kind.title(), max_chars), p + Vector::new(40.0, 20.0), 14.0, fade(style::INK, faded))
+        ..label_text(&truncate(node.kind.title(), max_chars), p + Vector::new(42.0, 20.0), 14.0, fade(style::INK, faded))
     });
     let right = p + Vector::new(NODE_W - 18.0, 20.0);
     match run {
         NodeRun::Done => {
             let check = Path::new(|b| {
-                b.move_to(right + Vector::new(-5.0, 0.0));
-                b.line_to(right + Vector::new(-1.5, 3.5));
-                b.line_to(right + Vector::new(5.0, -4.0));
+                b.move_to(right + Vector::new(-4.5, 0.0));
+                b.line_to(right + Vector::new(-1.5, 3.0));
+                b.line_to(right + Vector::new(4.5, -3.5));
             });
-            frame.stroke(&check, Stroke::default().with_color(style::PATINE).with_width(1.8));
+            frame.stroke(&check, Stroke::default().with_color(style::MUTED).with_width(1.4));
         }
-        NodeRun::Running => charts::draw_spinner(frame, right, 5.5, style::BRAISE),
+        NodeRun::Running => charts::draw_spinner(frame, right, 5.5, style::COPPER),
         NodeRun::Pending => frame.fill_text(Text {
             align_x: alignment::Horizontal::Right.into(),
             ..label_text("en attente", right + Vector::new(6.0, 0.0), 11.5, style::MUTED)
@@ -448,42 +463,40 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     let line = Stroke::default().with_color(style::LINE).with_width(1.0);
     frame.stroke(&Path::line(Point::new(p.x, p.y + HEADER_H), Point::new(p.x + NODE_W, p.y + HEADER_H)), line);
 
-    // ports : entrées à gauche, sorties à droite
+    // ports : entrées à gauche, sorties à droite. Libre : rond creux gris ;
+    // relié : rond plein gris ; relié au bloc sélectionné : rond plein cuivre.
     let wiring = app.wiring;
-    for (port, a) in node.inputs_with_anchor() {
-        let color = type_color(port.ty);
-        let incompatible = wiring.is_some_and(|w| w.ty != port.ty || w.from == node.id);
-        let hovered = wiring.and_then(|w| w.hover) == Some((node.id, port.name)) && !incompatible;
-        let connected = app.graph.input_link(node.id, port.name).is_some();
+    let port = |frame: &mut Frame, a: Point, filled: bool, color: Color| {
+        if filled {
+            frame.fill(&Path::circle(a, 4.5), color);
+        } else {
+            frame.fill(&Path::circle(a, 4.5), style::WHITE);
+            frame.stroke(&Path::circle(a, 4.5), Stroke::default().with_color(color).with_width(1.4));
+        }
+    };
+    for (input, a) in node.inputs_with_anchor() {
+        let link = app.graph.input_link(node.id, input.name);
+        let incompatible = wiring.is_some_and(|w| w.ty != input.ty || w.from == node.id);
+        let candidate = wiring.is_some() && !incompatible;
+        let hovered = wiring.and_then(|w| w.hover) == Some((node.id, input.name)) && !incompatible;
+        let active = link.is_some_and(|e| touches_selected(app, e.from, e.to));
         let dim = faded || incompatible;
         if hovered {
-            frame.fill(&Path::circle(a, 9.0), Color { a: 0.2, ..color });
+            frame.fill(&Path::circle(a, 10.0), style::COPPER_SOFT);
         }
-        if connected {
-            frame.fill(&Path::circle(a, 4.5), fade(color, dim));
-        } else {
-            frame.fill(&Path::circle(a, 4.5), style::WHITE);
-            frame.stroke(&Path::circle(a, 4.5), Stroke::default().with_color(fade(color, dim)).with_width(1.6));
-        }
-        frame.fill_text(Text {
-            font: style::MONO,
-            ..label_text(port.name, a + Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, dim))
-        });
+        let color = if active || candidate { style::COPPER } else { style::FAINT };
+        port(frame, a, (link.is_some() && !candidate) || hovered, fade(color, dim));
+        frame.fill_text(label_text(input.name, a + Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, dim)));
     }
-    for (port, a) in node.outputs_with_anchor() {
-        let color = type_color(port.ty);
-        let connected = !app.graph.output_links(node.id, port.name).is_empty();
-        let active = wiring.is_some_and(|w| w.from == node.id && w.from_port == port.name);
-        if connected || active {
-            frame.fill(&Path::circle(a, 4.5), fade(color, faded));
-        } else {
-            frame.fill(&Path::circle(a, 4.5), style::WHITE);
-            frame.stroke(&Path::circle(a, 4.5), Stroke::default().with_color(fade(color, faded)).with_width(1.6));
-        }
+    for (output, a) in node.outputs_with_anchor() {
+        let links = app.graph.output_links(node.id, output.name);
+        let wiring_here = wiring.is_some_and(|w| w.from == node.id && w.from_port == output.name);
+        let active = wiring_here || links.iter().any(|e| touches_selected(app, e.from, e.to));
+        let color = if active { style::COPPER } else { style::FAINT };
+        port(frame, a, !links.is_empty() || wiring_here, fade(color, faded));
         frame.fill_text(Text {
-            font: style::MONO,
             align_x: alignment::Horizontal::Right.into(),
-            ..label_text(port.name, a - Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, faded))
+            ..label_text(output.name, a - Vector::new(13.0, 0.0), 11.5, fade(style::MUTED, faded))
         });
     }
 
@@ -494,7 +507,6 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     for (label, value) in footer(app, node) {
         frame.fill_text(label_text(&label, Point::new(p.x + 14.0, y), 12.0, fade(style::MUTED, faded)));
         frame.fill_text(Text {
-            font: style::MONO,
             align_x: alignment::Horizontal::Right.into(),
             ..label_text(&value, Point::new(p.x + NODE_W - 14.0, y), 12.0, fade(style::INK, faded))
         });
@@ -502,18 +514,14 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     }
     debug_assert!(footer_rows(node.kind) == footer(app, node).len());
 
-    // pendant l'entraînement : epoch et loss en direct
+    // pendant l'entraînement : passe et erreur en direct
     if node.kind.is_iterative() && run == NodeRun::Running {
         if let Some(losses) = app.live_losses.get(&node.id).filter(|l| !l.is_empty()) {
             y += 4.0;
+            frame.fill_text(label_text(&format!("passe {}", fmt::int(losses.len())), Point::new(p.x + 14.0, y), 12.0, style::COPPER));
             frame.fill_text(Text {
-                font: style::MONO,
-                ..label_text(&format!("epoch {}", fmt::int(losses.len())), Point::new(p.x + 14.0, y), 12.0, style::BRAISE)
-            });
-            frame.fill_text(Text {
-                font: style::MONO,
                 align_x: alignment::Horizontal::Right.into(),
-                ..label_text(&fmt::num(*losses.last().unwrap(), 1), Point::new(p.x + NODE_W - 14.0, y), 12.0, style::BRAISE)
+                ..label_text(&fmt::num(*losses.last().unwrap(), 1), Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
             });
         }
     }

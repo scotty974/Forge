@@ -15,8 +15,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico.to_str().unwrap())
-            .set("ProductName", "Forge Studio")
-            .set("FileDescription", "Forge Studio : atelier visuel de machine learning");
+            .set("ProductName", "Forge Lab")
+            .set("FileDescription", "Forge Lab : vos données, vos décisions, votre ordinateur");
         if let Err(e) = res.compile() {
             // pas de compilateur de ressources : l'app fonctionne, sans icône dans l'Explorateur
             println!("cargo:warning=icône non intégrée à l'exécutable : {e}");

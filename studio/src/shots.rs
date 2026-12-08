@@ -76,7 +76,7 @@ impl App {
                 Some("7_lien"),
                 500,
             ),
-            8 => (vec![Message::Escape, Message::Nav(Page::Executions), Message::Predict], Some("8_executions"), 700),
+            8 => (vec![Message::Escape, Message::Nav(Page::Resultats), Message::Predict], Some("8_executions"), 700),
             9 => (vec![Message::Nav(Page::Donnees)], Some("9_donnees"), 700),
             10 => (
                 vec![Message::Nav(Page::Editeur), Message::Select(None), Message::FileDropped(std::path::PathBuf::from(&csv)), Message::Select(load)],
