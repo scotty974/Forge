@@ -65,6 +65,7 @@ pub enum BlockType {
     Normalisation,
     SimpleRegression,
     MultipleRegression,
+    LogisticRegression,
     Evaluate,
 }
 
@@ -75,13 +76,14 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 7] = [
+    pub const ALL: [BlockType; 8] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
         BlockType::TrainTestSplit,
         BlockType::Normalisation,
         BlockType::SimpleRegression,
         BlockType::MultipleRegression,
+        BlockType::LogisticRegression,
         BlockType::Evaluate,
     ];
 
@@ -94,6 +96,7 @@ impl BlockType {
             BlockType::Normalisation => "standard_scale",
             BlockType::SimpleRegression => "simple_linear_regression",
             BlockType::MultipleRegression => "multiple_linear_regression",
+            BlockType::LogisticRegression => "logistic_regression",
             BlockType::Evaluate => "evaluate",
         }
     }
@@ -110,6 +113,7 @@ impl BlockType {
             BlockType::Normalisation => "Normalisation",
             BlockType::SimpleRegression => "Régression simple",
             BlockType::MultipleRegression => "Régression multiple",
+            BlockType::LogisticRegression => "Régression logistique",
             BlockType::Evaluate => "Évaluer",
         }
     }
@@ -122,7 +126,8 @@ impl BlockType {
             BlockType::Normalisation => "Centre et réduit chaque variable (moyenne 0, écart-type 1). Appris sur le train uniquement, appliqué au test.",
             BlockType::SimpleRegression => "Moindres carrés sur une seule variable explicative. Calcul direct, sans epochs.",
             BlockType::MultipleRegression => "Ajuste un poids par variable par descente de gradient. Branchez-la après une normalisation pour un entraînement stable.",
-            BlockType::Evaluate => "Mesure le modèle sur les données de test : R² et erreur absolue moyenne (MAE).",
+            BlockType::LogisticRegression => "Classification binaire (cible 0 ou 1) par descente de gradient sur la log loss. Branchez-la après une normalisation pour un entraînement stable.",
+            BlockType::Evaluate => "Mesure le modèle sur les données de test : R² et MAE pour une régression, accuracy, précision, rappel et F1 pour une classification.",
         }
     }
 
@@ -130,7 +135,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
             BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
-            BlockType::SimpleRegression | BlockType::MultipleRegression => Category::Model,
+            BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => Category::Model,
             BlockType::Evaluate => Category::Eval,
         }
     }
@@ -141,6 +146,16 @@ impl BlockType {
 
     pub fn is_model(self) -> bool {
         self.category() == Category::Model
+    }
+
+    /// Modèle entraîné par descente de gradient (learning rate, epochs, tolérance).
+    pub fn is_iterative(self) -> bool {
+        matches!(self, BlockType::MultipleRegression | BlockType::LogisticRegression)
+    }
+
+    /// Modèle de classification : prédit une classe 0 ou 1.
+    pub fn is_classifier(self) -> bool {
+        self == BlockType::LogisticRegression
     }
 
     /// Le bloc moteur correspondant, avec des réglages quelconques (pour lire ses ports).
@@ -171,7 +186,7 @@ pub struct Params {
     // Train / test split
     pub test_size: f32,
     pub shuffle: bool,
-    // Régression multiple
+    // Régression multiple et logistique
     pub lr: f32,
     pub epochs: usize,
     pub early_stop: bool,
@@ -195,6 +210,15 @@ impl Default for Params {
 }
 
 impl Params {
+    /// Réglages de départ d'un nouveau bloc.
+    pub fn for_kind(kind: BlockType) -> Params {
+        match kind {
+            // la log loss a des gradients plus petits que la MSE : un pas plus grand converge mieux
+            BlockType::LogisticRegression => Params { lr: 0.1, ..Params::default() },
+            _ => Params::default(),
+        }
+    }
+
     pub fn tol(&self) -> Option<f32> {
         self.early_stop.then_some(self.tol)
     }
@@ -211,6 +235,11 @@ impl Params {
             BlockType::Normalisation => BlockKind::StandardScale,
             BlockType::SimpleRegression => BlockKind::SimpleLinearRegression,
             BlockType::MultipleRegression => BlockKind::MultipleLinearRegression {
+                lr: self.lr,
+                epochs: self.epochs,
+                tol: self.tol(),
+            },
+            BlockType::LogisticRegression => BlockKind::LogisticRegression {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
@@ -232,7 +261,7 @@ pub struct Node {
 pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
         BlockType::LoadCsv | BlockType::TrainTestSplit => 2,
-        BlockType::MultipleRegression => 3,
+        BlockType::MultipleRegression | BlockType::LogisticRegression => 3,
         _ => 1,
     }
 }
@@ -249,7 +278,7 @@ impl Node {
     pub fn size(&self) -> Size {
         let footer = FOOTER_PAD * 2.0 + footer_rows(self.kind) as f32 * FOOTER_ROW;
         // place pour la ligne « epoch … » pendant l'entraînement
-        let extra = if self.kind == BlockType::MultipleRegression { FOOTER_ROW + 4.0 } else { 0.0 };
+        let extra = if self.kind.is_iterative() { FOOTER_ROW + 4.0 } else { 0.0 };
         Size::new(NODE_W, self.ports_bottom() - self.pos.y + footer + extra)
     }
 
@@ -302,7 +331,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn add(&mut self, kind: BlockType, pos: Point) -> usize {
-        self.add_with(kind, pos, Params::default())
+        self.add_with(kind, pos, Params::for_kind(kind))
     }
 
     pub fn add_with(&mut self, kind: BlockType, pos: Point, params: Params) -> usize {

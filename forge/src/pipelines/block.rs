@@ -4,6 +4,7 @@ use crate::{
     error::error::ForgeError,
     input_treat::loader::load_csv,
     linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression},
+    classification::regression_logistic::LogisticRegression,
     model::{
         callback::{Control, EpochInfo},
         evaluate::evaluate,
@@ -37,6 +38,7 @@ pub enum BlockKind {
     },
     StandardScale,
     SimpleLinearRegression,
+    LogisticRegression {lr:f32, epochs:usize, tol:Option<f32>},
     MultipleLinearRegression {
         lr: f32,
         epochs: usize,
@@ -59,6 +61,7 @@ impl BlockKind {
             BlockKind::StandardScale => "Scaler",
             BlockKind::SimpleLinearRegression => "LinearRegression",
             BlockKind::MultipleLinearRegression { .. } => "MultipleLinearRegression",
+            BlockKind::LogisticRegression { .. } => "LogisticRegression",
             BlockKind::Evaluate => "Evaluate",
         }
     }
@@ -93,7 +96,7 @@ impl BlockKind {
                 },
             ],
 
-            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression { .. } => vec![
+            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression {..}| BlockKind::LogisticRegression { .. } => vec![
                 Port {
                     name: X,
                     value_type: ValueType::Features,
@@ -164,7 +167,7 @@ impl BlockKind {
                     value_type: ValueType::Features,
                 },
             ],
-            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression { .. } => {
+            BlockKind::SimpleLinearRegression | BlockKind::MultipleLinearRegression { .. } | BlockKind::LogisticRegression { .. } => {
                 vec![Port {
                     name: MODEL,
                     value_type: ValueType::Model,
@@ -244,6 +247,19 @@ impl BlockKind {
                 let mut model = MultipleLinearRegression::new(*lr, *epochs);
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t);
+                }
+                model.fit_with_callback(x, y, on_epoch)?;
+
+                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+            }
+
+            BlockKind::LogisticRegression { lr, epochs, tol } => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let mut model = LogisticRegression::new(*lr, *epochs);
+                if let Some(t)= tol{
+                    model = model.with_tolerance(*t)
                 }
                 model.fit_with_callback(x, y, on_epoch)?;
 
@@ -339,6 +355,11 @@ mod tests {
             BlockKind::SimpleLinearRegression,
             BlockKind::MultipleLinearRegression {
                 lr: 0.01,
+                epochs: 1_000,
+                tol: None,
+            },
+                        BlockKind::LogisticRegression {
+                lr: 0.1,
                 epochs: 1_000,
                 tol: None,
             },
@@ -625,5 +646,66 @@ mod tests {
         let result = run(&kind, &inputs);
 
         assert!(matches!(result, Err(ForgeError::UnknowColumn { .. })));
+    }
+
+        // ---------- régression logistique ----------
+
+    // Cible binaire sur les mêmes x (0 à 9) : 1 si x >= 5, sinon 0
+    fn binary_ys() -> Vec<f32> {
+        (0..10).map(|i| if i >= 5 { 1.0 } else { 0.0 }).collect()
+    }
+
+    #[test]
+    fn logistic_then_evaluate_gives_classification_report() {
+        let x = sample(ValueType::Features);
+        let y = Value::Target(binary_ys());
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::LogisticRegression { lr: 0.1, epochs: 5_000, tol: None };
+
+        let model_out = run(&kind, &inputs).unwrap();
+        let model = model_out.get(MODEL).unwrap();
+
+        let eval_inputs = HashMap::from([(MODEL, model), (X, &x), (Y, &y)]);
+        let eval_out = run(&BlockKind::Evaluate, &eval_inputs).unwrap();
+        let report = eval_out.get(REPORT).unwrap().as_report().unwrap();
+
+        let EvaluationReport::Classification { accuracy, predictions, .. } = report else {
+            panic!("rapport de classification attendu");
+        };
+        assert_eq!(*accuracy, 1.0, "prédictions : {predictions:?}");
+    }
+
+    #[test]
+    fn logistic_reports_every_epoch() {
+        let x = sample(ValueType::Features);
+        let y = Value::Target(binary_ys());
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::LogisticRegression { lr: 0.1, epochs: 50, tol: None };
+
+        let mut count = 0;
+        kind.run(&inputs, &mut |_| {
+            count += 1;
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn logistic_tolerance_stops_early() {
+        let x = sample(ValueType::Features);
+        let y = Value::Target(binary_ys());
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::LogisticRegression { lr: 0.1, epochs: 5_000, tol: Some(1e-4) };
+
+        let mut count = 0;
+        kind.run(&inputs, &mut |_| {
+            count += 1;
+            Control::Continue
+        })
+        .unwrap();
+
+        assert!(count < 5_000, "{count} epochs");
     }
 }

@@ -158,8 +158,7 @@ pub struct RunRecord {
     pub lr: Option<f32>,
     pub normalized: bool,
     pub epochs: usize,
-    pub r2: Option<f32>,
-    pub mae: Option<f32>,
+    pub metrics: Option<runner::Metrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -623,14 +622,13 @@ impl App {
 
         let model = self.model_id().and_then(|m| self.graph.node(m));
         self.pending_record = model.map(|n| RunRecord {
-            lr: (n.kind == BlockType::MultipleRegression).then_some(n.params.lr),
+            lr: n.kind.is_iterative().then_some(n.params.lr),
             normalized: self
                 .graph
                 .input_link(n.id, ml::pipelines::block::X)
                 .is_some_and(|e| self.graph.kind(e.from) == Some(BlockType::Normalisation)),
             epochs: 0,
-            r2: None,
-            mae: None,
+            metrics: None,
         });
 
         let controls = Arc::new(Controls::default());
@@ -697,10 +695,7 @@ impl App {
                     if let Some(m) = self.model_out() {
                         rec.epochs = m.epochs;
                     }
-                    if let Some(e) = self.eval_out() {
-                        rec.r2 = Some(e.r2);
-                        rec.mae = Some(e.mae);
-                    }
+                    rec.metrics = self.eval_out().map(|e| e.metrics);
                     self.history.push(rec);
                 }
                 self.journal.push(JournalLine {
@@ -877,7 +872,7 @@ impl App {
                 let Some(node) = self.graph.node_mut(id) else { return Task::none() };
                 let before = node.params.clone();
                 match node.kind {
-                    BlockType::MultipleRegression => {
+                    BlockType::MultipleRegression | BlockType::LogisticRegression => {
                         let lr = fmt::parse(&d.lr).filter(|v| *v > 0.0);
                         let epochs = d.epochs.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok().filter(|e| *e > 0);
                         let tol = fmt::parse(&d.tol).filter(|v| *v >= 0.0);
@@ -1209,7 +1204,7 @@ impl App {
     fn model_json(&self) -> Option<String> {
         let m = self.model_out()?;
         let value = serde_json::json!({
-            "model": match m.kind { BlockType::SimpleRegression => "simple_linear_regression", _ => "multiple_linear_regression" },
+            "model": m.kind.key(),
             "target": self.target_name(),
             "features": m.features,
             "weights": m.weights,
@@ -1219,10 +1214,19 @@ impl App {
                 "epochs": m.epochs,
                 "max_epochs": m.max_epochs,
                 "stop": m.stop.label(),
-                "r2_train": m.r2_train,
+                "score_train": { "name": m.score_name(), "value": m.train_score },
                 "n_train": m.n_train,
             },
-            "evaluation": self.eval_out().map(|e| serde_json::json!({ "r2": e.r2, "mae": e.mae, "n_test": e.y_true.len() })),
+            "evaluation": self.eval_out().map(|e| {
+                let mut v = match e.metrics {
+                    runner::Metrics::Regression { r2, mae } => serde_json::json!({ "r2": r2, "mae": mae }),
+                    runner::Metrics::Classification { accuracy, precision, recall, f1 } => serde_json::json!({
+                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1,
+                    }),
+                };
+                v["n_test"] = e.y_true.len().into();
+                v
+            }),
         });
         serde_json::to_string_pretty(&value).ok()
     }
@@ -1239,17 +1243,24 @@ impl App {
         s += &format!("- Variables : {}\n", m.features.join(", "));
         s += &format!("- Epochs : {} (max {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
         s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
-        s += &format!("- R² train : {}\n", fmt::num(m.r2_train, 4));
+        s += &format!("- Modèle : {}\n", m.kind.title());
+        s += &format!("- {} train : {}\n", m.score_name(), fmt::num(m.train_score, 4));
         if let Some(e) = self.eval_out() {
-            s += &format!("- R² test : {}\n- MAE test : {}\n", fmt::num(e.r2, 4), fmt::num(e.mae, 3));
+            for (name, value) in e.metrics.all() {
+                s += &format!("- {name} test : {value}\n");
+            }
         }
-        s += "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n";
+        s += if m.is_classifier() {
+            "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
+        } else {
+            "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
+        };
         for (f, w) in m.features.iter().zip(&m.weights) {
             s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
         }
         s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         if !self.history.is_empty() {
-            s += "\n## Historique des exécutions\n\n| Run | Learning rate | Normalisation | Epochs | R² test | MAE test |\n|---|---|---|---|---|---|\n";
+            s += "\n## Historique des exécutions\n\n| Run | Learning rate | Normalisation | Epochs | Score test | Métrique 2 |\n|---|---|---|---|---|---|\n";
             for (i, r) in self.history.iter().enumerate() {
                 s += &format!(
                     "| {} | {} | {} | {} | {} | {} |\n",
@@ -1257,8 +1268,11 @@ impl App {
                     r.lr.map_or("—".into(), fmt::short),
                     if r.normalized { "Oui" } else { "Non" },
                     r.epochs,
-                    r.r2.map_or("—".into(), |v| fmt::num(v, 3)),
-                    r.mae.map_or("—".into(), |v| fmt::num(v, 2)),
+                    r.metrics.map_or("—".into(), |m| format!("{} {}", m.score_name(), fmt::num(m.score(), 3))),
+                    r.metrics.map_or("—".into(), |m| {
+                        let (n, v) = m.second();
+                        format!("{n} {v}")
+                    }),
                 );
             }
         }

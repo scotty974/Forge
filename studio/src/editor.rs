@@ -379,12 +379,19 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
         ],
         BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
         BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
-        BlockType::MultipleRegression => vec![
+        BlockType::MultipleRegression | BlockType::LogisticRegression => vec![
             ("lr".into(), fmt::short(p.lr)),
             ("epochs".into(), fmt::int(p.epochs)),
             ("tol".into(), if p.early_stop { fmt::short(p.tol) } else { "désactivé".into() }),
         ],
-        BlockType::Evaluate => vec![("métriques".into(), "R², MAE".into())],
+        BlockType::Evaluate => {
+            let classifier = app
+                .graph
+                .input_link(node.id, ml::pipelines::block::MODEL)
+                .and_then(|e| app.graph.kind(e.from))
+                .is_some_and(BlockType::is_classifier);
+            vec![("métriques".into(), if classifier { "accuracy, F1".into() } else { "R², MAE".into() })]
+        }
     }
 }
 
@@ -496,7 +503,7 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     debug_assert!(footer_rows(node.kind) == footer(app, node).len());
 
     // pendant l'entraînement : epoch et loss en direct
-    if node.kind == BlockType::MultipleRegression && run == NodeRun::Running {
+    if node.kind.is_iterative() && run == NodeRun::Running {
         if let Some(losses) = app.live_losses.get(&node.id).filter(|l| !l.is_empty()) {
             y += 4.0;
             frame.fill_text(Text {
