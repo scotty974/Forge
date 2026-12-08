@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
 use ml::{
+    classification::regression_logistic::LogisticRegression,
     input_treat::loader::load_csv,
     metrics::error::r2::r2,
-    model::callback::Control,
+    model::{callback::Control, model::Model},
     pipelines::{
         block::{MODEL, REPORT, X, X_TRAIN, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with_events},
@@ -108,11 +109,13 @@ pub struct ModelOut {
     pub losses: Vec<f32>,
     pub features: Vec<String>,
     /// Poids dans l'espace d'entrée du modèle (normalisé si une normalisation précède).
+    /// Pour un classifieur : poids du logit (avant la sigmoïde).
     pub weights: Vec<f32>,
     pub bias: f32,
     /// Moyenne et écart-type de chaque variable, si les données ont été normalisées.
     pub scaling: Option<(Vec<f32>, Vec<f32>)>,
-    pub r2_train: f32,
+    /// Score sur le train : R² pour une régression, accuracy pour une classification.
+    pub train_score: f32,
     pub n_train: usize,
 }
 
@@ -121,7 +124,22 @@ impl ModelOut {
         self.stop == StopReason::Tolerance
     }
 
+    pub fn is_classifier(&self) -> bool {
+        self.kind.is_classifier()
+    }
+
+    /// Nom du score affiché pour ce modèle.
+    pub fn score_name(&self) -> &'static str {
+        if self.is_classifier() { "Accuracy" } else { "R²" }
+    }
+
+    /// Nom de la loss suivie pendant l'entraînement.
+    pub fn loss_name(&self) -> &'static str {
+        loss_name(self.kind)
+    }
+
     /// Prédiction à partir de valeurs brutes (non normalisées).
+    /// Pour un classifieur : probabilité de la classe 1.
     pub fn predict(&self, raw: &[f32]) -> f32 {
         let mut y = self.bias;
         for (i, (&w, &v)) in self.weights.iter().zip(raw).enumerate() {
@@ -131,17 +149,78 @@ impl ModelOut {
             };
             y += w * x;
         }
-        y
+        if self.is_classifier() { ml::utils::sigmoid::sigmoid(y) } else { y }
+    }
+}
+
+/// Nom de la loss d'un bloc modèle.
+pub fn loss_name(kind: BlockType) -> &'static str {
+    if kind.is_classifier() { "log loss" } else { "MSE" }
+}
+
+/// Métriques d'un bloc « Évaluer », selon le type de modèle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Metrics {
+    Regression { r2: f32, mae: f32 },
+    Classification { accuracy: f32, precision: f32, recall: f32, f1: f32 },
+}
+
+impl Metrics {
+    /// Le score principal : R² ou accuracy.
+    pub fn score(&self) -> f32 {
+        match *self {
+            Metrics::Regression { r2, .. } => r2,
+            Metrics::Classification { accuracy, .. } => accuracy,
+        }
+    }
+
+    pub fn score_name(&self) -> &'static str {
+        match self {
+            Metrics::Regression { .. } => "R²",
+            Metrics::Classification { .. } => "Accuracy",
+        }
+    }
+
+    /// Toutes les métriques, en (nom, valeur formatée).
+    pub fn all(&self) -> Vec<(&'static str, String)> {
+        use crate::fmt::num;
+        match *self {
+            Metrics::Regression { r2, mae } => vec![("R²", num(r2, 3)), ("MAE", num(mae, 2))],
+            Metrics::Classification { accuracy, precision, recall, f1 } => vec![
+                ("Accuracy", num(accuracy, 3)),
+                ("Précision", num(precision, 3)),
+                ("Rappel", num(recall, 3)),
+                ("F1", num(f1, 3)),
+            ],
+        }
+    }
+
+    /// La métrique secondaire : MAE ou F1.
+    pub fn second(&self) -> (&'static str, String) {
+        match *self {
+            Metrics::Regression { mae, .. } => ("MAE", crate::fmt::num(mae, 2)),
+            Metrics::Classification { f1, .. } => ("F1", crate::fmt::num(f1, 3)),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct EvalOut {
     pub model: usize,
-    pub r2: f32,
-    pub mae: f32,
+    pub metrics: Metrics,
     pub y_true: Vec<f32>,
     pub y_pred: Vec<f32>,
+}
+
+impl EvalOut {
+    /// Matrice de confusion binaire : [[VN, FP], [FN, VP]] (ligne = réel, colonne = prédit).
+    pub fn confusion(&self) -> [[usize; 2]; 2] {
+        let mut m = [[0; 2]; 2];
+        for (t, p) in self.y_true.iter().zip(&self.y_pred) {
+            m[(*t >= 0.5) as usize][(*p >= 0.5) as usize] += 1;
+        }
+        m
+    }
 }
 
 // ---------- compilation ----------
@@ -388,7 +467,7 @@ fn run_inner(
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
-            BlockType::SimpleRegression | BlockType::MultipleRegression => {
+            BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => {
                 let stop = if node.kind == BlockType::SimpleRegression {
                     StopReason::Direct
                 } else if manual_stop.contains(&lib) {
@@ -403,24 +482,18 @@ fn run_inner(
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
-                let EvaluationReport::Regression {
-                    r2,
-                    mae,
-                    predictions,
-                } = report
-                else {
-                    return Err(
-                        "L'affichage des modèles de classification n'est pas encore disponible."
-                            .into(),
-                    );
+                let metrics = match *report {
+                    EvaluationReport::Regression { r2, mae, .. } => Metrics::Regression { r2, mae },
+                    EvaluationReport::Classification { accuracy, precision, recall, f1, .. } => {
+                        Metrics::Classification { accuracy, precision, recall, f1 }
+                    }
                 };
                 let model = graph.input_link(node.id, MODEL).ok_or("model absent")?;
                 NodeOutput::Eval(EvalOut {
                     model: model.from,
-                    r2: *r2,
-                    mae: *mae,
+                    metrics,
                     y_true: ctx.input(node.id, Y)?.as_target().map_err(err)?.to_vec(),
-                    y_pred: predictions.clone(),
+                    y_pred: report.predictions().to_vec(),
                 })
             }
         };
@@ -484,16 +557,30 @@ impl Extract<'_> {
         let y_train = self.input(gui, Y)?.as_target().map_err(err)?;
         let n_features = x_train.first().map_or(0, Vec::len);
 
-        // modèle linéaire : on retrouve biais et poids en le sondant
-        let mut probes = vec![vec![0.0; n_features]];
-        for i in 0..n_features {
-            let mut e = vec![0.0; n_features];
-            e[i] = 1.0;
-            probes.push(e);
-        }
-        let out = model.predict(&probes).map_err(err)?;
-        let bias = out[0];
-        let weights: Vec<f32> = out[1..].iter().map(|v| v - bias).collect();
+        let (weights, bias) = if node.kind.is_classifier() {
+            // la sortie est seuillée (0 ou 1) : les sondes ne donnent pas les poids.
+            // L'entraînement est déterministe (poids nuls au départ, gradient sur tout le
+            // lot) : le rejouer sur le même nombre d'epochs redonne exactement le modèle,
+            // y compris après un arrêt anticipé ou manuel.
+            if losses.is_empty() {
+                (vec![0.0; n_features], 0.0)
+            } else {
+                let mut replay = LogisticRegression::new(node.params.lr, losses.len());
+                replay.fit(x_train, y_train).map_err(err)?;
+                (replay.weights().to_vec(), replay.bias())
+            }
+        } else {
+            // modèle linéaire : on retrouve biais et poids en le sondant
+            let mut probes = vec![vec![0.0; n_features]];
+            for i in 0..n_features {
+                let mut e = vec![0.0; n_features];
+                e[i] = 1.0;
+                probes.push(e);
+            }
+            let out = model.predict(&probes).map_err(err)?;
+            let bias = out[0];
+            (out[1..].iter().map(|v| v - bias).collect(), bias)
+        };
 
         // x vient-il d'une normalisation ? alors on garde moyenne et écart-type
         let x_link = self.graph.input_link(gui, X).ok_or("x absent")?;
@@ -517,7 +604,7 @@ impl Extract<'_> {
 
         Ok(ModelOut {
             kind: node.kind,
-            epochs: if node.kind == BlockType::MultipleRegression {
+            epochs: if node.kind.is_iterative() {
                 losses.len()
             } else {
                 1
@@ -530,7 +617,12 @@ impl Extract<'_> {
             weights,
             bias,
             scaling,
-            r2_train: r2(y_train, &pred).map_err(err)?,
+            train_score: if node.kind.is_classifier() {
+                let hits = pred.iter().zip(y_train).filter(|(p, y)| (**p >= 0.5) == (**y >= 0.5)).count();
+                hits as f32 / y_train.len().max(1) as f32
+            } else {
+                r2(y_train, &pred).map_err(err)?
+            },
             n_train: y_train.len(),
         })
     }
@@ -589,11 +681,84 @@ mod tests {
 
         let r = run_sync(g).unwrap();
         let m = r.model(reg).unwrap();
-        assert!(r.eval(eval).unwrap().r2 > 0.99);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99);
         assert_eq!(m.features, vec!["a".to_string(), "b".to_string()]);
         // la prédiction depuis les valeurs brutes retrouve y = 3a - 2b + 5
         let y = m.predict(&[10.0, 3.0]);
         assert!((y - 29.0).abs() < 0.5, "prédit {y}");
+    }
+
+    /// y = 1 si a + b > 20, sinon 0.
+    fn binary_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..60 {
+            let a = (i % 40) as f32;
+            let b = (i % 7) as f32;
+            s.push_str(&format!("{a},{b},{}\n", u8::from(a + b > 20.0)));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn logistic_demo(name: &str, early_stop: bool) -> Graph {
+        let mut g = Graph::demo(binary_csv(name), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(reg).unwrap();
+        n.kind = BlockType::LogisticRegression;
+        n.params.lr = 0.5;
+        n.params.epochs = 3_000;
+        n.params.early_stop = early_stop;
+        n.params.tol = 1e-5;
+        g
+    }
+
+    #[test]
+    fn logistic_pipeline_gives_classification_metrics_and_weights() {
+        let g = logistic_demo("forge_studio_logistic.csv", false);
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        let e = r.eval(eval).unwrap();
+        let Metrics::Classification { accuracy, .. } = e.metrics else {
+            panic!("métriques de classification attendues : {:?}", e.metrics);
+        };
+        assert!(accuracy > 0.9, "accuracy = {accuracy}");
+        let total: usize = e.confusion().iter().flatten().sum();
+        assert_eq!(total, e.y_true.len());
+
+        let m = r.model(reg).unwrap();
+        assert!(m.is_classifier());
+        assert_eq!(m.epochs, 3_000);
+        assert!(m.train_score > 0.9, "accuracy train = {}", m.train_score);
+        // poids rejoués : a et b poussent tous deux vers la classe 1
+        assert!(m.weights.iter().all(|w| *w > 0.0), "{:?}", m.weights);
+        assert!(m.predict(&[35.0, 5.0]) > 0.9);
+        assert!(m.predict(&[2.0, 1.0]) < 0.1);
+    }
+
+    #[test]
+    fn logistic_replay_matches_engine_after_early_stop() {
+        let g = logistic_demo("forge_studio_logistic_tol.csv", true);
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        let m = r.model(reg).unwrap();
+        assert_eq!(m.stop, StopReason::Tolerance);
+        assert!(m.epochs < 3_000);
+
+        // les poids rejoués (sur le nombre d'epochs effectuées) classent comme le moteur
+        let e = r.eval(eval).unwrap();
+        let mut agree = 0;
+        let rows: Vec<(f32, f32)> = (0..60).map(|i| ((i % 40) as f32, (i % 7) as f32)).collect();
+        for (a, b) in &rows {
+            let p = m.predict(&[*a, *b]);
+            agree += usize::from((p > 0.5) == (a + b > 20.0));
+        }
+        assert!(agree as f32 / rows.len() as f32 > 0.9);
+        assert!(e.metrics.score() > 0.9);
     }
 
     #[test]

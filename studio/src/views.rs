@@ -8,10 +8,10 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Padding, mouse};
 
-use crate::charts::{Icon, Logo, LossChart, Minimap, Play, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, Logo, LossChart, Minimap, Play, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, type_color};
-use crate::runner::{ModelOut, NodeOutput};
+use crate::runner::{EvalOut, ModelOut, NodeOutput};
 use crate::style::{self, BOLD, MONO};
 use crate::{App, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
 use ml::pipelines::value::ValueType;
@@ -97,18 +97,18 @@ fn nice_ceil(v: f32) -> usize {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= v).unwrap_or(10.0 * mag) as usize
 }
 
-fn mini_card<'a>(label: &'a str, value: String, color: Color) -> El<'a> {
-    container(column![text(label).size(13).color(style::MUTED), text(value).size(21).font(BOLD).color(color)].spacing(2))
+fn mini_card<'a>(label: impl ToString, value: String, color: Color) -> El<'a> {
+    container(column![text(label.to_string()).size(13).color(style::MUTED), text(value).size(21).font(BOLD).color(color)].spacing(2))
         .padding([10, 12])
         .width(Fill)
         .style(style::card)
         .into()
 }
 
-fn stat_card<'a>(label: &'a str, value: String, color: Color, sub: String) -> El<'a> {
+fn stat_card<'a>(label: impl ToString, value: String, color: Color, sub: String) -> El<'a> {
     container(
         column![
-            text(label).size(14).color(style::MUTED),
+            text(label.to_string()).size(14).color(style::MUTED),
             text(value).size(32).font(BOLD).color(color),
             text(sub).size(13).color(style::MUTED),
         ]
@@ -473,8 +473,9 @@ fn run_panel(app: &App) -> El<'_> {
     let n = losses.len();
     let x_max = if app.is_running() { nice_ceil(n as f32 * 1.4) } else { n.max(1) };
     let early = app.model_out().is_some_and(ModelOut::early_stopped);
+    let digits = loss_digits(model.and_then(|m| app.graph.kind(m)));
     let summary = match losses.last() {
-        Some(l) => format!("epoch {} · loss {}", fmt::int(n), fmt::num(*l, 1)),
+        Some(l) => format!("epoch {} · loss {}", fmt::int(n), fmt::num(*l, digits)),
         None => String::new(),
     };
 
@@ -609,16 +610,18 @@ fn run_inspector(app: &App) -> El<'_> {
     let losses = model.and_then(|m| app.live_losses.get(&m.id)).map_or(&[][..], Vec::as_slice);
     let current_title = current.and_then(|c| app.graph.kind(c)).map_or("—", BlockType::title);
     let planned = match model {
-        Some(m) if m.kind == BlockType::MultipleRegression && m.params.early_stop => {
+        Some(m) if m.kind.is_iterative() && m.params.early_stop => {
             format!("tol {} ou {}", fmt::short(m.params.tol), fmt::int(m.params.epochs))
         }
-        Some(m) if m.kind == BlockType::MultipleRegression => format!("{} epochs", fmt::int(m.params.epochs)),
+        Some(m) if m.kind.is_iterative() => format!("{} epochs", fmt::int(m.params.epochs)),
         _ => "calcul direct".into(),
     };
+    let loss_title = format!("Loss ({})", model.map_or("MSE", |m| crate::runner::loss_name(m.kind)));
+    let digits = loss_digits(model.map(|m| m.kind));
     let body = column![
         row![
             mini_card("Epoch", fmt::int(losses.len()), style::INK),
-            mini_card("Loss (MSE)", losses.last().map_or("—".into(), |l| fmt::num(*l, 1)), style::INK),
+            mini_card(loss_title, losses.last().map_or("—".into(), |l| fmt::num(*l, digits)), style::INK),
         ]
         .spacing(10),
         gap(10.0),
@@ -681,20 +684,25 @@ fn kv_row<'a>(ty: ValueType, name: &'static str, right: El<'a>) -> El<'a> {
 }
 
 fn defaults_of<'a>(kind: BlockType) -> Vec<(&'static str, String)> {
-    let d = Params::default();
+    let d = Params::for_kind(kind);
     match kind {
         BlockType::LoadCsv => vec![("Fichier", "à choisir".into())],
         BlockType::SelectTarget => vec![("Colonne cible", "dernière colonne".into())],
         BlockType::TrainTestSplit => vec![("Part de test", format!("{} %", d.test_size * 100.0)), ("Graine", "42".into())],
         BlockType::Normalisation => vec![("Méthode", "standard".into())],
         BlockType::SimpleRegression => vec![("Méthode", "moindres carrés".into())],
-        BlockType::MultipleRegression => vec![
+        BlockType::MultipleRegression | BlockType::LogisticRegression => vec![
             ("Learning rate", fmt::short(d.lr)),
             ("Epochs maximum", fmt::int(d.epochs)),
             ("Arrêt anticipé", "désactivé".into()),
         ],
-        BlockType::Evaluate => vec![("Métriques", "R², MAE".into())],
+        BlockType::Evaluate => vec![("Métriques", "R², MAE ou accuracy, précision, rappel, F1".into())],
     }
+}
+
+/// Décimales pour afficher une loss : la log loss reste petite (< 1).
+fn loss_digits(kind: Option<BlockType>) -> usize {
+    if kind.is_some_and(BlockType::is_classifier) { 3 } else { 1 }
 }
 
 fn preview_inspector<'a>(kind: BlockType) -> El<'a> {
@@ -715,7 +723,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
     let d = &app.draft;
     let has_draft = matches!(
         node.kind,
-        BlockType::MultipleRegression | BlockType::TrainTestSplit | BlockType::SelectTarget
+        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::TrainTestSplit | BlockType::SelectTarget
     );
     let mut body = column![].spacing(8);
 
@@ -773,7 +781,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 .push(row![field("Mélanger (graine 42)"), fill_x(), toggler(d.shuffle).on_toggle(Message::DraftShuffle).size(20).style(style::switch)])
                 .push(muted("Sans mélange, les dernières lignes du fichier servent de test."));
         }
-        BlockType::MultipleRegression => {
+        BlockType::MultipleRegression | BlockType::LogisticRegression => {
             let normalized = app
                 .graph
                 .input_link(node.id, ml::pipelines::block::X)
@@ -799,10 +807,15 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                     .push(text_input("1e-6", &d.tol).on_input(Message::DraftTol).font(MONO).padding(10).size(14).style(style::input))
                     .push(text("S'arrête quand la loss gagne moins que cette valeur.").size(13).color(style::MUTED));
             }
-            let hint = if normalized {
-                "Les données arrivent normalisées : un learning rate entre 0,001 et 0,05 convient."
-            } else {
-                "Les données ne sont pas normalisées : gardez un learning rate faible (≤ 0,001) ou ajoutez une normalisation."
+            let hint = match (node.kind.is_classifier(), normalized) {
+                (false, true) => "Les données arrivent normalisées : un learning rate entre 0,001 et 0,05 convient.",
+                (false, false) => {
+                    "Les données ne sont pas normalisées : gardez un learning rate faible (≤ 0,001) ou ajoutez une normalisation."
+                }
+                (true, true) => "Les données arrivent normalisées : un learning rate entre 0,05 et 0,5 convient. La cible doit valoir 0 ou 1.",
+                (true, false) => {
+                    "Les données ne sont pas normalisées : ajoutez une normalisation pour converger plus vite. La cible doit valoir 0 ou 1."
+                }
             };
             body = body.push(gap(4.0)).push(
                 container(row![text("ⓘ").size(15).color(style::MUTED), text(hint).size(13)].spacing(10)).padding(12).width(Fill).style(style::info_box),
@@ -854,9 +867,11 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                     .push(kv("Epochs effectuées", mono(fmt::int(m.epochs))))
                     .push(kv("Arrêt", mono(m.stop.label())))
                     .push(kv("Durée", mono(fmt::duration_ms(m.duration))))
-                    .push(kv("R² train", mono(fmt::num(m.r2_train, 3))));
+                    .push(kv(format!("{} train", m.score_name()), mono(fmt::num(m.train_score, 3))));
             }
-            NodeOutput::Eval(e) => body = body.push(kv("R² test", mono(fmt::num(e.r2, 3)))),
+            NodeOutput::Eval(e) => {
+                body = body.push(kv(format!("{} test", e.metrics.score_name()), mono(fmt::num(e.metrics.score(), 3))))
+            }
             NodeOutput::Norm => {}
         }
     }
@@ -890,22 +905,22 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
 
 fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a crate::runner::EvalOut) -> El<'a> {
     let model = app.fresh_result().and_then(|r| r.model(e.model));
-    let mut body = column![
-        row![
-            mini_card("R² test", fmt::num(e.r2, 3), style::INK),
-            mini_card("MAE test", fmt::num(e.mae, 2), style::INK),
-            mini_card("Epochs", model.map_or("—".into(), |m| fmt::int(m.epochs)), style::INK),
-        ]
-        .spacing(8),
-        gap(8.0),
-        field("Prédiction contre réel"),
-        canvas(ScatterChart { y_true: &e.y_true, y_pred: &e.y_pred, unit: String::new() }).width(Fill).height(210),
-    ]
-    .spacing(8);
+    let all = e.metrics.all();
+    let mut cards = row![].spacing(8);
+    for (name, value) in all.iter().take(2) {
+        cards = cards.push(mini_card(format!("{name} test"), value.clone(), style::INK));
+    }
+    cards = cards.push(mini_card("Epochs", model.map_or("—".into(), |m| fmt::int(m.epochs)), style::INK));
+    let mut body = column![cards].spacing(8);
+    for (name, value) in all.iter().skip(2) {
+        body = body.push(kv(format!("{name} test"), mono(value.clone())));
+    }
+    body = body.push(gap(8.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 210.0));
     if let Some(m) = model {
         body = body.push(gap(8.0)).push(field("Poids des variables")).push(signed_weights(m, true));
         let note = if m.scaling.is_some() { "Poids sur données normalisées." } else { "Poids sur données brutes." };
-        body = body.push(text(format!("{note} En bleu : effet négatif sur la cible.")).size(13).color(style::MUTED));
+        let effect = if m.is_classifier() { "En bleu : pousse vers la classe 0." } else { "En bleu : effet négatif sur la cible." };
+        body = body.push(text(format!("{note} {effect}")).size(13).color(style::MUTED));
     }
     let footer = row![
         btn_rect(text("Copier le rapport").size(14).font(BOLD), false).on_press(Message::CopyReport),
@@ -955,10 +970,11 @@ fn overview_inspector(app: &App) -> El<'_> {
         if let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) {
             body = body
                 .push(gap(10.0))
-                .push(field("Dernière exécution"))
-                .push(kv("R² test", mono(fmt::num(e.r2, 3))))
-                .push(kv("MAE test", mono(fmt::num(e.mae, 2))))
-                .push(kv("Epochs", mono(fmt::int(m.epochs))));
+                .push(field("Dernière exécution"));
+            for (name, value) in e.metrics.all() {
+                body = body.push(kv(format!("{name} test"), mono(value)));
+            }
+            body = body.push(kv("Epochs", mono(fmt::int(m.epochs))));
         }
         body = body.push(gap(10.0)).push(muted("Cliquez sur un bloc pour le régler. Tirez depuis un port de sortie pour créer un lien."));
     }
@@ -1003,6 +1019,26 @@ fn signed_weights<'a>(m: &ModelOut, raw_names: bool) -> El<'a> {
     col.into()
 }
 
+/// Titre du graphique de prédictions, selon le type de modèle.
+fn prediction_title(e: &EvalOut) -> &'static str {
+    match e.metrics {
+        crate::runner::Metrics::Regression { .. } => "Prédiction contre réel",
+        crate::runner::Metrics::Classification { .. } => "Matrice de confusion",
+    }
+}
+
+/// Nuage vrai/prédit pour une régression, matrice de confusion pour une classification.
+fn prediction_chart<'a>(e: &'a EvalOut, unit: String, height: f32) -> El<'a> {
+    match e.metrics {
+        crate::runner::Metrics::Regression { .. } => {
+            canvas(ScatterChart { y_true: &e.y_true, y_pred: &e.y_pred, unit }).width(Fill).height(height).into()
+        }
+        crate::runner::Metrics::Classification { .. } => {
+            canvas(ConfusionChart { m: e.confusion() }).width(Fill).height(height).into()
+        }
+    }
+}
+
 // ---------- page Exécutions ----------
 
 fn page_frame<'a>(main: impl Into<El<'a>>, side: El<'a>) -> El<'a> {
@@ -1024,18 +1060,27 @@ fn executions_page(app: &App) -> El<'_> {
         );
     };
 
-    let gap_r2 = m.r2_train - e.r2;
-    let gap_text = if gap_r2.abs() < 0.02 {
+    let score = e.metrics.score_name();
+    let gap_score = m.train_score - e.metrics.score();
+    let gap_text = if gap_score.abs() < 0.02 {
         "écart faible : pas de surapprentissage"
-    } else if gap_r2 > 0.0 {
+    } else if gap_score > 0.0 {
         "écart notable : surapprentissage possible"
     } else {
         "meilleur en test qu'en train"
     };
     let cards = row![
-        stat_card("R² test", fmt::num(e.r2, 3), style::BRAISE, format!("sur {} lignes de test", fmt::int(e.y_true.len()))),
-        stat_card("R² train", fmt::num(m.r2_train, 3), style::INK, gap_text.into()),
-        stat_card("MAE test", fmt::num(e.mae, 2), style::INK, "erreur moyenne par ligne".into()),
+        stat_card(format!("{score} test"), fmt::num(e.metrics.score(), 3), style::BRAISE, format!("sur {} lignes de test", fmt::int(e.y_true.len()))),
+        stat_card(format!("{score} train"), fmt::num(m.train_score, 3), style::INK, gap_text.into()),
+        match e.metrics {
+            crate::runner::Metrics::Regression { mae, .. } => stat_card("MAE test", fmt::num(mae, 2), style::INK, "erreur moyenne par ligne".into()),
+            crate::runner::Metrics::Classification { precision, recall, f1, .. } => stat_card(
+                "F1 test",
+                fmt::num(f1, 3),
+                style::INK,
+                format!("précision {} · rappel {}", fmt::num(precision, 2), fmt::num(recall, 2)),
+            ),
+        },
         stat_card("Epochs", fmt::int(m.epochs), style::INK, format!("{} · {}", m.stop.label(), fmt::duration_ms(m.duration))),
     ]
     .spacing(14)
@@ -1043,7 +1088,7 @@ fn executions_page(app: &App) -> El<'_> {
 
     let loss_card = card(
         column![
-            row![section("Courbe de loss"), fill_x(), muted("MSE par epoch, échelle log")].align_y(Alignment::Center),
+            row![section("Courbe de loss"), fill_x(), muted(format!("{} par epoch, échelle log", m.loss_name()))].align_y(Alignment::Center),
             canvas(LossChart { losses: &m.losses, x_max: m.losses.len().max(1), live: false, early_stop: m.early_stopped() })
                 .width(Fill)
                 .height(260),
@@ -1051,16 +1096,21 @@ fn executions_page(app: &App) -> El<'_> {
         .spacing(12),
     );
     let unit = app.target_name().map(|t| format!(" ({t})")).unwrap_or_default();
+    let hint = if m.is_classifier() { "diagonale = bonnes réponses" } else { "diagonale = parfait" };
     let scatter = card(
         column![
-            row![section("Prédiction contre réel"), fill_x(), muted("diagonale = parfait")].align_y(Alignment::Center),
-            canvas(ScatterChart { y_true: &e.y_true, y_pred: &e.y_pred, unit }).width(Fill).height(260),
+            row![section(prediction_title(e)), fill_x(), muted(hint)].align_y(Alignment::Center),
+            prediction_chart(e, unit, 260.0),
         ]
         .spacing(12),
     );
     let weights = card(
         column![
-            row![section("Poids des variables"), fill_x(), muted(if m.scaling.is_some() { "données normalisées" } else { "données brutes" })]
+            row![
+                section(if m.is_classifier() { "Poids des variables (logit)" } else { "Poids des variables" }),
+                fill_x(),
+                muted(if m.scaling.is_some() { "données normalisées" } else { "données brutes" })
+            ]
                 .align_y(Alignment::Center),
             signed_weights(m, false),
         ]
@@ -1070,7 +1120,7 @@ fn executions_page(app: &App) -> El<'_> {
     // historique
     let head = |s: &'static str| text(s).size(14).font(BOLD).width(Fill);
     let mut history = column![
-        container(row![head("Run"), head("Learning rate"), head("Normalisation"), head("Epochs"), head("R² test"), head("MAE test")].padding([10, 24]))
+        container(row![head("Run"), head("Learning rate"), head("Normalisation"), head("Epochs"), head("Score test"), head("Métrique 2")].padding([10, 24]))
             .width(Fill)
             .style(style::fill(style::PANEL)),
     ];
@@ -1086,8 +1136,13 @@ fn executions_page(app: &App) -> El<'_> {
             text(r.lr.map_or("—".into(), fmt::short)).size(15).width(Fill),
             text(if r.normalized { "Oui" } else { "Non" }).size(15).width(Fill),
             text(fmt::int(r.epochs)).size(15).width(Fill),
-            text(r.r2.map_or("—".into(), |v| fmt::num(v, 3))).size(15).font(BOLD).width(Fill),
-            text(r.mae.map_or("—".into(), |v| fmt::num(v, 2))).size(15).width(Fill),
+            text(r.metrics.map_or("—".into(), |m| format!("{} {}", m.score_name(), fmt::num(m.score(), 3)))).size(15).font(BOLD).width(Fill),
+            text(r.metrics.map_or("—".into(), |m| {
+                let (n, v) = m.second();
+                format!("{n} {v}")
+            }))
+            .size(15)
+            .width(Fill),
         ]
         .padding([12, 24]);
         history = history.push(hline()).push(if current {
@@ -1130,8 +1185,13 @@ fn executions_page(app: &App) -> El<'_> {
     }
     side = side.push(gap(4.0)).push(btn_rect(text("Prédire").size(15).font(BOLD), false).on_press(Message::Predict));
     if let Some(p) = app.prediction {
+        let (caption, value) = if m.is_classifier() {
+            (format!("{target} : probabilité {} %", fmt::num(p * 100.0, 1)), format!("classe {}", u8::from(p > 0.5)))
+        } else {
+            (format!("{target} estimé"), format!("≈ {}", fmt::num(p, 1)))
+        };
         side = side.push(
-            container(column![muted(format!("{target} estimé")), text(format!("≈ {}", fmt::num(p, 1))).size(34).font(BOLD).color(style::BRAISE)].spacing(2))
+            container(column![muted(caption), text(value).size(34).font(BOLD).color(style::BRAISE)].spacing(2))
                 .padding([16, 20])
                 .width(Fill)
                 .style(style::rounded_fill(style::BRAISE_SOFT, 14.0)),

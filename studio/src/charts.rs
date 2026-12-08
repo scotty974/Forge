@@ -62,6 +62,17 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32) {
             });
             frame.stroke(&path, s);
         }
+        BlockType::LogisticRegression => {
+            // courbe en S entre les deux classes
+            let base = Stroke::default().with_color(Color { a: 0.45, ..color }).with_width(1.0 * k);
+            frame.stroke(&Path::line(p(-6.5, 5.0), p(6.5, 5.0)), base);
+            frame.stroke(&Path::line(p(-6.5, -5.0), p(6.5, -5.0)), base);
+            let path = Path::new(|b| {
+                b.move_to(p(-6.5, 4.5));
+                b.bezier_curve_to(p(-1.0, 4.5), p(1.0, -4.5), p(6.5, -4.5));
+            });
+            frame.stroke(&path, s);
+        }
         BlockType::Evaluate => {
             for (x, h) in [(-5.5, 4.0), (-1.25, 7.5), (3.0, 11.0)] {
                 frame.fill_rectangle(p(x, 5.5 - h), Size::new(2.6 * k, h * k), color);
@@ -298,6 +309,58 @@ impl<Message> canvas::Program<Message> for ScatterChart<'_> {
             alignment::Horizontal::Right,
         ));
         draw_scatter(&mut frame, plot, self.y_true, self.y_pred, 2.6);
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------- matrice de confusion ----------
+
+/// Matrice de confusion binaire : lignes = réel, colonnes = prédit, `[[VN, FP], [FN, VP]]`.
+pub struct ConfusionChart {
+    pub m: [[usize; 2]; 2],
+}
+
+impl<Message> canvas::Program<Message> for ConfusionChart {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let label = |s: String, p: Point, a| Text { font: iced::Font::DEFAULT, ..small(s, p, a) };
+        let left = 64.0;
+        let top = 22.0;
+        let cell = Size::new(((bounds.width - left - 8.0) / 2.0).max(10.0), ((bounds.height - top - 8.0) / 2.0).max(10.0));
+        let total = self.m.iter().flatten().sum::<usize>().max(1) as f32;
+
+        for (j, name) in ["prédit 0", "prédit 1"].into_iter().enumerate() {
+            let x = left + cell.width * (j as f32 + 0.5);
+            frame.fill_text(label(name.into(), Point::new(x, top / 2.0), alignment::Horizontal::Center));
+        }
+        for (i, name) in ["réel 0", "réel 1"].into_iter().enumerate() {
+            let y = top + cell.height * (i as f32 + 0.5);
+            frame.fill_text(label(name.into(), Point::new(left - 10.0, y), alignment::Horizontal::Right));
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                let n = self.m[i][j];
+                // diagonale = bonnes réponses (patine), hors diagonale = erreurs (braise)
+                let color = if i == j { style::PATINE } else { style::BRAISE };
+                let tl = Point::new(left + cell.width * j as f32 + 3.0, top + cell.height * i as f32 + 3.0);
+                let size = Size::new(cell.width - 6.0, cell.height - 6.0);
+                let alpha = 0.08 + 0.5 * n as f32 / total;
+                frame.fill(&Path::rounded_rectangle(tl, size, border::Radius::from(8.0)), Color { a: alpha, ..color });
+                let c = tl + Vector::new(size.width / 2.0, size.height / 2.0);
+                frame.fill_text(Text {
+                    content: fmt::int(n),
+                    position: c,
+                    color: style::INK,
+                    size: 22.0.into(),
+                    font: style::MONO,
+                    align_x: alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
         vec![frame.into_geometry()]
     }
 }
