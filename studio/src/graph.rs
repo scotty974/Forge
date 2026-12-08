@@ -3,11 +3,10 @@
 //! Les ports (noms et types) viennent directement de `ml::pipelines::block::BlockKind` :
 //! l'atelier montre exactement ce que le moteur exécute.
 
-use iced::{Color, Point, Rectangle, Size};
+use iced::{Point, Rectangle, Size};
 use ml::pipelines::{block::BlockKind, value::ValueType};
 use serde::{Deserialize, Serialize};
 
-use crate::style;
 
 pub const NODE_W: f32 = 190.0;
 pub const HEADER_H: f32 = 40.0;
@@ -32,28 +31,8 @@ impl Category {
             Category::Data => "Données",
             Category::Prep => "Préparation",
             Category::Model => "Modèle",
-            Category::Eval => "Évaluation",
+            Category::Eval => "Résultat",
         }
-    }
-
-    pub fn color(self) -> Color {
-        match self {
-            Category::Data => style::ACIER,
-            Category::Prep => style::AMBRE,
-            Category::Model => style::BRAISE,
-            Category::Eval => style::PATINE,
-        }
-    }
-}
-
-/// Couleur d'un type de valeur : la même sur les ports, les fils et la légende.
-pub fn type_color(t: ValueType) -> Color {
-    match t {
-        ValueType::Dataset => style::ACIER,
-        ValueType::Features => style::FEATURES,
-        ValueType::Target => style::AMBRE,
-        ValueType::Model => style::BRAISE,
-        ValueType::Report => style::PATINE,
     }
 }
 
@@ -109,8 +88,8 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charger CSV",
             BlockType::SelectTarget => "Choisir la cible",
-            BlockType::TrainTestSplit => "Train / test split",
-            BlockType::Normalisation => "Normalisation",
+            BlockType::TrainTestSplit => "Séparer",
+            BlockType::Normalisation => "Normaliser",
             BlockType::SimpleRegression => "Régression simple",
             BlockType::MultipleRegression => "Régression multiple",
             BlockType::LogisticRegression => "Régression logistique",
@@ -120,14 +99,14 @@ impl BlockType {
 
     pub fn description(self) -> &'static str {
         match self {
-            BlockType::LoadCsv => "Lit un fichier CSV numérique (séparateur virgule, point-virgule ou tabulation) et le transmet en dataset.",
-            BlockType::SelectTarget => "Sépare la colonne à prédire (y) des variables explicatives (x).",
-            BlockType::TrainTestSplit => "Réserve une part des lignes pour le test. Le mélange avec la graine 42 rend le découpage reproductible.",
-            BlockType::Normalisation => "Centre et réduit chaque variable (moyenne 0, écart-type 1). Appris sur le train uniquement, appliqué au test.",
-            BlockType::SimpleRegression => "Moindres carrés sur une seule variable explicative. Calcul direct, sans epochs.",
-            BlockType::MultipleRegression => "Ajuste un poids par variable par descente de gradient. Branchez-la après une normalisation pour un entraînement stable.",
-            BlockType::LogisticRegression => "Classification binaire (cible 0 ou 1) par descente de gradient sur la log loss. Branchez-la après une normalisation pour un entraînement stable.",
-            BlockType::Evaluate => "Mesure le modèle sur les données de test : R² et MAE pour une régression, accuracy, précision, rappel et F1 pour une classification.",
+            BlockType::LoadCsv => "Charge votre fichier CSV (séparateur virgule, point-virgule ou tabulation). Le fichier reste sur cet ordinateur.",
+            BlockType::SelectTarget => "Désigne la colonne à prédire. Les autres colonnes servent de base à la prédiction.",
+            BlockType::TrainTestSplit => "Réserve une partie des lignes pour tester le modèle sur des données qu'il n'a jamais vues.",
+            BlockType::Normalisation => "Ramène toutes les colonnes à la même échelle pour un apprentissage plus rapide et plus stable.",
+            BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
+            BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. À placer après « Normaliser ».",
+            BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
+            BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
         }
     }
 
@@ -138,10 +117,6 @@ impl BlockType {
             BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => Category::Model,
             BlockType::Evaluate => Category::Eval,
         }
-    }
-
-    pub fn color(self) -> Color {
-        self.category().color()
     }
 
     pub fn is_model(self) -> bool {
@@ -421,9 +396,9 @@ impl Graph {
         vec![
             ("Les deux blocs existent", a.is_some() && b.is_some() && from != to),
             ("Le port de sortie existe", out.is_some()),
-            ("Les types sont identiques", types),
+            ("Les types correspondent", types),
             ("L'entrée est libre", self.input_link(to, to_port).is_none()),
-            ("Pas de boucle", from != to && !self.reaches(to, from)),
+            ("Aucune boucle", from != to && !self.reaches(to, from)),
         ]
     }
 
@@ -433,7 +408,7 @@ impl Graph {
             return Err("Bloc inconnu".into());
         };
         if from == to {
-            return Err("Un bloc ne peut pas se relier à lui-même".into());
+            return Err("Un bloc ne peut pas être relié à lui-même".into());
         }
         let Some(out) = a.kind.outputs().into_iter().find(|p| p.name == from_port) else {
             return Err(format!("« {} » n'a pas de sortie {from_port}", a.kind.title()));

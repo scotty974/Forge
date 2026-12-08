@@ -1,14 +1,14 @@
-//! Logo de l'application, dessiné en code : deux pièces reliées sur une tuile blanche.
+//! Icône de l'application, dessinée en code : le monogramme FL de Forge Lab
+//! (F encre, L cuivre) sur une tuile blanche, pour rester lisible sur une barre
+//! des tâches sombre.
 //!
 //! Le même fichier sert à l'exécution (icône de fenêtre) et au `build.rs`
 //! (fichier .ico intégré à l'exécutable). Aucune dépendance : un petit
 //! rastériseur à base de distances signées, anti-crénelé par sur-échantillonnage.
 
-const ACIER: [f32; 3] = [0x3B as f32 / 255.0, 0x7D as f32 / 255.0, 0xD8 as f32 / 255.0];
-const BRAISE: [f32; 3] = [0xF2 as f32 / 255.0, 0x5C as f32 / 255.0, 0x1F as f32 / 255.0];
-const AMBRE: [f32; 3] = [0xE0 as f32 / 255.0, 0xA1 as f32 / 255.0, 0x00 as f32 / 255.0];
+const ENCRE: [f32; 3] = [0x1D as f32 / 255.0, 0x1D as f32 / 255.0, 0x1F as f32 / 255.0];
+const CUIVRE: [f32; 3] = [0xB4 as f32 / 255.0, 0x57 as f32 / 255.0, 0x2F as f32 / 255.0];
 const BLANC: [f32; 3] = [1.0, 1.0, 1.0];
-const FILET: [f32; 3] = [0xDE as f32 / 255.0, 0xDE as f32 / 255.0, 0xDA as f32 / 255.0];
 
 /// Distance signée à un rectangle arrondi centré en (cx, cy).
 fn rounded_rect(x: f32, y: f32, cx: f32, cy: f32, half: f32, r: f32) -> f32 {
@@ -24,52 +24,34 @@ fn segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     ((x - a.0 - t * dx).powi(2) + (y - a.1 - t * dy).powi(2)).sqrt()
 }
 
-/// Le lien entre les deux pièces : une courbe de Bézier quadratique, en segments.
-fn link_points() -> Vec<(f32, f32)> {
-    let (p0, c, p1) = ((0.50, 0.34), (0.60, 0.34), (0.60, 0.52));
-    (0..=24)
-        .map(|i| {
-            let t = i as f32 / 24.0;
-            let u = 1.0 - t;
-            (u * u * p0.0 + 2.0 * u * t * c.0 + t * t * p1.0, u * u * p0.1 + 2.0 * u * t * c.1 + t * t * p1.1)
-        })
-        .collect()
-}
+/// Traits du monogramme dans son propre carré unité (mêmes proportions que
+/// `charts::draw_monogram`) : trait d'un sixième du côté, bouts arrondis.
+const W: f32 = 1.0 / 6.0;
+const H: f32 = W / 2.0;
+const F: [((f32, f32), (f32, f32)); 3] = [((H, H), (1.0 - H, H)), ((H, H), (H, 1.0 - H)), ((H, 0.47), (0.74, 0.47))];
+const L: [((f32, f32), (f32, f32)); 2] = [((0.40, 1.0 - H), (1.0 - H, 1.0 - H)), ((1.0 - H, 1.0 - H), (1.0 - H, 0.68))];
 
 /// Couleur (rgb, couverture) d'un point du carré unité, de bas en haut des calques.
-fn sample(x: f32, y: f32, stroke: f32, link: &[(f32, f32)]) -> ([f32; 3], f32) {
-    let mut color = [0.0; 3];
-    let mut alpha = 0.0f32;
-    let mut paint = |c: [f32; 3], inside: bool| {
-        if inside {
-            color = c;
-            alpha = 1.0;
-        }
-    };
-
-    // tuile blanche bordée d'un filet
-    let tile = rounded_rect(x, y, 0.5, 0.5, 0.47, 0.22);
-    paint(FILET, tile <= 0.0);
-    paint(BLANC, tile <= -0.012);
-
-    // les deux pièces, en contour
-    paint(ACIER, rounded_rect(x, y, 0.345, 0.345, 0.155, 0.065).abs() <= stroke / 2.0);
-    paint(BRAISE, rounded_rect(x, y, 0.655, 0.655, 0.155, 0.065).abs() <= stroke / 2.0);
-
-    // le lien, puis la pastille ambre à son départ
-    let d = link.windows(2).map(|w| segment(x, y, w[0], w[1])).fold(f32::MAX, f32::min);
-    paint(BRAISE, d <= stroke / 2.0);
-    paint(AMBRE, ((x - 0.50).powi(2) + (y - 0.34).powi(2)).sqrt() <= stroke * 0.95);
-
-    (color, alpha)
+fn sample(x: f32, y: f32) -> ([f32; 3], f32) {
+    // tuile blanche ; le symbole garde une marge d'au moins un trait tout autour
+    if rounded_rect(x, y, 0.5, 0.5, 0.5, 0.22) > 0.0 {
+        return ([0.0; 3], 0.0);
+    }
+    let margin = 0.17;
+    let (u, v) = ((x - margin) / (1.0 - 2.0 * margin), (y - margin) / (1.0 - 2.0 * margin));
+    let on = |segs: &[((f32, f32), (f32, f32))]| segs.iter().any(|(a, b)| segment(u, v, *a, *b) <= H);
+    if on(&L) {
+        (CUIVRE, 1.0)
+    } else if on(&F) {
+        (ENCRE, 1.0)
+    } else {
+        (BLANC, 1.0)
+    }
 }
 
 /// Le logo en RGBA (lignes de haut en bas), côté `size` pixels.
 pub fn rgba(size: u32) -> Vec<u8> {
     const SS: u32 = 4;
-    let link = link_points();
-    // trait plus épais en petite taille pour rester lisible
-    let stroke = (0.07f32).max(1.7 / size as f32);
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for py in 0..size {
         for px in 0..size {
@@ -78,7 +60,7 @@ pub fn rgba(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    let (c, cov) = sample(x, y, stroke, &link);
+                    let (c, cov) = sample(x, y);
                     r += c[0] * cov;
                     g += c[1] * cov;
                     b += c[2] * cov;

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Forge Studio : un atelier visuel de machine learning, bloc par bloc.
+//! Forge Lab : le data scientist que vous n'avez pas. Un atelier visuel de
+//! machine learning, bloc par bloc, propulsé par le moteur Forge.
 
 mod charts;
 mod editor;
@@ -44,6 +45,9 @@ fn main() -> iced::Result {
     iced::application(App::new, App::update, views::view)
         .title(App::title)
         .theme(|_: &App| style::theme())
+        .font(style::INTER_REGULAR)
+        .font(style::INTER_SEMIBOLD)
+        .default_font(style::REGULAR)
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: Size::new(1440.0, 900.0),
@@ -58,7 +62,7 @@ fn main() -> iced::Result {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Editeur,
-    Executions,
+    Resultats,
     Donnees,
 }
 
@@ -155,6 +159,10 @@ pub struct JournalLine {
 /// Une ligne de l'historique des exécutions.
 #[derive(Debug, Clone)]
 pub struct RunRecord {
+    /// Nom du bloc modèle (« Régression multiple »).
+    pub model: &'static str,
+    /// Comment l'entraînement s'est terminé (« arrêté tout seul »).
+    pub stop: Option<&'static str>,
     pub lr: Option<f32>,
     pub normalized: bool,
     pub epochs: usize,
@@ -213,6 +221,7 @@ pub enum Message {
     Run(RunEvent),
     CloseRunPanel,
     // résultats
+    ToggleDetails,
     PredictInput(usize, String),
     Predict,
     ExportModel,
@@ -269,6 +278,10 @@ pub struct App {
     pub recent_projects: Vec<String>,
     /// La construction a changé depuis le dernier enregistrement.
     pub unsaved: bool,
+    /// Fin du dernier entraînement réussi, pour « Entraîné il y a … ».
+    pub trained_at: Option<std::time::Instant>,
+    /// Page Résultats : les détails techniques (courbes, mesures) sont dépliés.
+    pub show_details: bool,
 }
 
 impl App {
@@ -339,12 +352,14 @@ impl App {
             project_path: None,
             recent_projects: Vec::new(),
             unsaved: false,
+            trained_at: None,
+            show_details: false,
         }
     }
 
     fn title(&self) -> String {
         let mark = if self.unsaved { "• " } else { "" };
-        format!("Forge Studio · {mark}{}", self.project_name())
+        format!("Forge Lab · {mark}{}", self.project_name())
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -458,43 +473,71 @@ impl App {
         (done, self.graph.nodes.len(), current)
     }
 
+    /// L'état affiché à droite de la barre du haut, et sa couleur.
     pub fn status(&self) -> (String, Color) {
         if self.is_running() {
-            let (done, total, _) = self.run_progress();
-            let k = (done + 1).min(total);
             if self.paused {
-                (format!("En pause · bloc {k} sur {total}"), style::AMBRE)
+                ("En pause".into(), style::MUTED)
             } else {
-                (format!("Exécution · bloc {k} sur {total}"), style::BRAISE)
+                ("Entraînement en cours".into(), style::COPPER)
             }
         } else if self.error.is_some() && self.result.is_none() {
-            ("Dernière exécution en échec".into(), style::BRAISE)
+            ("Le dernier entraînement a échoué".into(), style::COPPER)
         } else if self.result.is_some() && self.dirty {
-            ("Modifié, à relancer".into(), style::AMBRE)
-        } else if self.result.is_some() {
-            ("Dernière exécution réussie".into(), style::PATINE)
+            ("Modifié : entraînement à relancer".into(), style::COPPER)
+        } else if let Some(t) = self.trained_at.filter(|_| self.result.is_some()) {
+            let min = t.elapsed().as_secs() / 60;
+            let ago = match min {
+                0 => "à l'instant".to_string(),
+                1 => "il y a 1 minute".to_string(),
+                2..60 => format!("il y a {min} minutes"),
+                _ => format!("il y a {} h", min / 60),
+            };
+            (format!("Entraîné {ago}"), style::MUTED)
         } else {
-            ("Brouillon".into(), style::MUTED)
+            let (label, color) = self.validation();
+            (if color == style::INK { "Prêt".into() } else { label }, style::MUTED)
         }
     }
 
-    /// État de validation pour la barre du bas.
+    /// Ce qui empêche d'entraîner, en phrases simples (vide : tout est prêt).
+    pub fn issues(&self) -> Vec<String> {
+        if self.graph.nodes.is_empty() {
+            return vec!["Le plan de travail est vide".into()];
+        }
+        let mut out = Vec::new();
+        for n in &self.graph.nodes {
+            let inputs = n.kind.inputs();
+            let free: Vec<&str> = inputs.iter().map(|p| p.name).filter(|p| self.graph.input_link(n.id, p).is_none()).collect();
+            let title = n.kind.title();
+            let feeds_others = self.graph.edges.iter().any(|e| e.from == n.id);
+            if !free.is_empty() && free.len() == inputs.len() && feeds_others {
+                out.push(format!("« {title} » n'a aucune entrée reliée"));
+            } else if !free.is_empty() && free.len() == inputs.len() {
+                out.push(format!("« {title} » n'est relié à aucun bloc"));
+            } else if !free.is_empty() {
+                out.push(format!("« {title} » attend {}", free.join(", ")));
+            }
+            if n.kind == BlockType::LoadCsv && n.params.path.is_empty() {
+                out.push(format!("« {title} » : aucun fichier sélectionné"));
+            }
+            if n.kind == BlockType::SelectTarget && n.params.target.is_empty() {
+                out.push(format!("« {title} » : aucune colonne à prédire"));
+            }
+        }
+        out
+    }
+
+    /// État de vérification pour la barre du bas : encre si tout va bien, cuivre sinon.
     pub fn validation(&self) -> (String, Color) {
         if self.graph.nodes.is_empty() {
-            return ("Atelier vide".into(), style::MUTED);
+            return ("Plan de travail vide".into(), style::MUTED);
         }
-        let n = self.graph.unconnected_inputs().len();
-        if n > 0 {
-            let s = if n > 1 { "s" } else { "" };
-            return (format!("{n} entrée{s} non branchée{s}"), style::AMBRE);
+        match self.issues().len() {
+            0 => ("Vérification : tous les blocs sont reliés".into(), style::INK),
+            1 => ("1 point à corriger".into(), style::COPPER),
+            n => (format!("{n} points à corriger"), style::COPPER),
         }
-        if self.graph.nodes.iter().any(|n| n.kind == BlockType::LoadCsv && n.params.path.is_empty()) {
-            return ("Fichier CSV manquant".into(), style::AMBRE);
-        }
-        if self.graph.nodes.iter().any(|n| n.kind == BlockType::SelectTarget && n.params.target.is_empty()) {
-            return ("Colonne cible manquante".into(), style::AMBRE);
-        }
-        ("Validation OK".into(), style::PATINE)
     }
 
     pub fn features(&self) -> Vec<String> {
@@ -622,6 +665,8 @@ impl App {
 
         let model = self.model_id().and_then(|m| self.graph.node(m));
         self.pending_record = model.map(|n| RunRecord {
+            model: n.kind.title(),
+            stop: None,
             lr: n.kind.is_iterative().then_some(n.params.lr),
             normalized: self
                 .graph
@@ -640,8 +685,8 @@ impl App {
     }
 
     fn ready(&self) -> Result<(), String> {
-        let (label, color) = self.validation();
-        if color == style::PATINE { Ok(()) } else { Err(format!("Impossible de lancer : {}.", label.to_lowercase())) }
+        let issues = self.issues();
+        if issues.is_empty() { Ok(()) } else { Err(format!("Avant d'entraîner : {}.", issues.join(" · "))) }
     }
 
     fn journal_step(epochs: usize) -> usize {
@@ -658,13 +703,13 @@ impl App {
                 self.node_runs.insert(id, NodeRun::Running);
                 let title = self.graph.kind(id).map_or("?", BlockType::title);
                 self.journal_index.insert(id, self.journal.len());
-                self.journal.push(JournalLine { label: title.into(), status: "démarré".into(), color: style::BRAISE, sub: false });
+                self.journal.push(JournalLine { label: title.into(), status: "en cours".into(), color: style::COPPER, sub: false });
             }
             RunEvent::Finished(id) => {
                 self.node_runs.insert(id, NodeRun::Done);
                 if let Some(line) = self.journal_index.get(&id).and_then(|&i| self.journal.get_mut(i)) {
                     line.status = "terminé".into();
-                    line.color = style::PATINE;
+                    line.color = style::MUTED;
                 }
             }
             RunEvent::Losses { node, chunk } => {
@@ -678,8 +723,8 @@ impl App {
                     if e % step == 0 {
                         let loss = self.live_losses[&node][e - 1];
                         self.journal.push(JournalLine {
-                            label: format!("epoch {}", fmt::int(e)),
-                            status: format!("loss {}", fmt::num(loss, 1)),
+                            label: format!("passe {}", fmt::int(e)),
+                            status: format!("erreur {}", fmt::num(loss, 1)),
                             color: style::MUTED,
                             sub: true,
                         });
@@ -691,30 +736,32 @@ impl App {
                 self.controls = None;
                 self.paused = false;
                 self.result = Some(result);
+                self.trained_at = Some(std::time::Instant::now());
                 if let Some(mut rec) = self.pending_record.take() {
                     if let Some(m) = self.model_out() {
                         rec.epochs = m.epochs;
+                        rec.stop = Some(m.stop.label());
                     }
                     rec.metrics = self.eval_out().map(|e| e.metrics);
                     self.history.push(rec);
                 }
                 self.journal.push(JournalLine {
-                    label: "Exécution".into(),
-                    status: "réussie".into(),
-                    color: style::PATINE,
+                    label: "Entraînement".into(),
+                    status: "terminé".into(),
+                    color: style::INK,
                     sub: false,
                 });
                 self.reset_prediction_inputs();
             }
             RunEvent::Failed(e) => {
                 self.finish_failed();
-                self.journal.push(JournalLine { label: "Exécution".into(), status: "échec".into(), color: style::BRAISE, sub: false });
+                self.journal.push(JournalLine { label: "Entraînement".into(), status: "échec".into(), color: style::COPPER, sub: false });
                 self.error = Some(e);
             }
             RunEvent::Cancelled => {
                 self.finish_failed();
-                self.journal.push(JournalLine { label: "Exécution".into(), status: "annulée".into(), color: style::MUTED, sub: false });
-                self.notice = Some("Exécution annulée.".into());
+                self.journal.push(JournalLine { label: "Entraînement".into(), status: "annulé".into(), color: style::MUTED, sub: false });
+                self.notice = Some("Entraînement annulé.".into());
             }
         }
     }
@@ -885,7 +932,7 @@ impl App {
                             }
                             _ => {
                                 self.draft.error = Some(
-                                    "Learning rate > 0, epochs entier positif, tolérance ≥ 0 (ex. 1e-6).".into(),
+                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into(),
                                 );
                                 return Task::none();
                             }
@@ -972,7 +1019,7 @@ impl App {
                     } else if n_features > 1 {
                         load.params.excluded.push(col);
                     } else {
-                        self.notice = Some("Gardez au moins une variable.".into());
+                        self.notice = Some("Conservez au moins une variable.".into());
                         return Task::none();
                     }
                     self.touch();
@@ -1001,6 +1048,7 @@ impl App {
             }
             Message::Run(event) => self.on_run_event(event),
             Message::CloseRunPanel => self.run_panel = false,
+            Message::ToggleDetails => self.show_details = !self.show_details,
 
             // ---------- résultats ----------
             Message::PredictInput(i, s) => {
@@ -1012,7 +1060,7 @@ impl App {
                 let values: Option<Vec<f32>> = self.predict_inputs.iter().map(|s| fmt::parse(s)).collect();
                 match (values, self.model_out()) {
                     (Some(v), Some(m)) => self.prediction = Some(m.predict(&v)),
-                    (None, _) => self.notice = Some("Chaque champ doit contenir un nombre.".into()),
+                    (None, _) => self.notice = Some("Chaque champ doit contenir une valeur numérique.".into()),
                     _ => {}
                 }
             }
@@ -1039,8 +1087,8 @@ impl App {
                 let name = format!("{}.{}", self.project_name(), project::EXTENSION);
                 return file_dialog(move |dialog| {
                     let dialog = dialog
-                        .add_filter("Projet Forge Studio", &[project::EXTENSION])
-                        .set_title("Enregistrer le pipeline")
+                        .add_filter("Projet Forge Lab", &[project::EXTENSION])
+                        .set_title("Enregistrer le projet")
                         .set_file_name(name);
                     match dir {
                         Some(d) => dialog.set_directory(d),
@@ -1054,12 +1102,12 @@ impl App {
             Message::ProjectSaveTo(None) => {}
             Message::OpenProject(path) => {
                 if self.is_running() {
-                    self.notice = Some("Arrêtez l'exécution avant d'ouvrir un autre projet.".into());
+                    self.notice = Some("Arrêtez l'entraînement avant d'ouvrir un autre projet.".into());
                 } else if self.unsaved && !self.graph.nodes.is_empty() {
                     let dialog = rfd::AsyncMessageDialog::new()
                         .set_level(rfd::MessageLevel::Warning)
                         .set_title("Modifications non enregistrées")
-                        .set_description("Le pipeline actuel n'est pas enregistré. L'abandonner et ouvrir un autre projet ?")
+                        .set_description("Les modifications de ce projet ne sont pas enregistrées. Voulez-vous les abandonner et ouvrir un autre projet ?")
                         .set_buttons(rfd::MessageButtons::YesNo);
                     return Task::future(dialog.show()).map(move |answer| match answer {
                         rfd::MessageDialogResult::Yes => Message::OpenProjectConfirmed(path.clone()),
@@ -1073,7 +1121,7 @@ impl App {
             Message::OpenProjectConfirmed(None) => {
                 let dir = self.project_dir();
                 return file_dialog(move |dialog| {
-                    let dialog = dialog.add_filter("Projet Forge Studio", &[project::EXTENSION]).set_title("Ouvrir un projet");
+                    let dialog = dialog.add_filter("Projet Forge Lab", &[project::EXTENSION]).set_title("Ouvrir un projet");
                     match dir {
                         Some(d) => dialog.set_directory(d),
                         None => dialog,
@@ -1175,6 +1223,7 @@ impl App {
         self.dirty = false;
         self.error = None;
         self.history.clear();
+        self.trained_at = None;
         self.pending_record = None;
         self.predict_inputs.clear();
         self.prediction = None;
@@ -1233,7 +1282,7 @@ impl App {
 
     fn report_markdown(&self) -> Option<String> {
         let m = self.model_out()?;
-        let mut s = format!("# Rapport Forge Studio · {}\n\n", self.project_name());
+        let mut s = format!("# Rapport Forge Lab · {}\n\n", self.project_name());
         if let Some(d) = self.data() {
             s += &format!("- Fichier : `{}` ({} lignes)\n", d.name, d.dataset.n_row());
         }
@@ -1241,13 +1290,13 @@ impl App {
             s += &format!("- Cible : {t}\n");
         }
         s += &format!("- Variables : {}\n", m.features.join(", "));
-        s += &format!("- Epochs : {} (max {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
+        s += &format!("- Passes : {} (maximum {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
         s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
         s += &format!("- Modèle : {}\n", m.kind.title());
-        s += &format!("- {} train : {}\n", m.score_name(), fmt::num(m.train_score, 4));
+        s += &format!("- {} (apprentissage) : {}\n", m.score_name(), fmt::num(m.train_score, 4));
         if let Some(e) = self.eval_out() {
             for (name, value) in e.metrics.all() {
-                s += &format!("- {name} test : {value}\n");
+                s += &format!("- {name} (vérification) : {value}\n");
             }
         }
         s += if m.is_classifier() {
@@ -1260,7 +1309,7 @@ impl App {
         }
         s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         if !self.history.is_empty() {
-            s += "\n## Historique des exécutions\n\n| Run | Learning rate | Normalisation | Epochs | Score test | Métrique 2 |\n|---|---|---|---|---|---|\n";
+            s += "\n## Historique des exécutions\n\n| Essai | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|\n";
             for (i, r) in self.history.iter().enumerate() {
                 s += &format!(
                     "| {} | {} | {} | {} | {} | {} |\n",

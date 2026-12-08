@@ -125,13 +125,13 @@ pub fn open(path: &Path) -> Result<Loaded, String> {
 /// ou un fil invalide est écarté et signalé dans `warnings`.
 pub fn from_json(text: &str, base: Option<&Path>) -> Result<Loaded, String> {
     let file: ProjectFile =
-        serde_json::from_str(text).map_err(|e| format!("Ce fichier n'est pas un projet Forge Studio valide ({e})."))?;
+        serde_json::from_str(text).map_err(|e| format!("Ce fichier n'est pas un projet Forge Lab valide ({e})."))?;
     if file.format != FORMAT {
-        return Err(format!("Format « {} » inconnu : ce n'est pas un projet Forge Studio.", file.format));
+        return Err(format!("Format « {} » inconnu : ce n'est pas un projet Forge Lab.", file.format));
     }
     if file.version > VERSION {
         return Err(format!(
-            "Ce projet a été enregistré par une version plus récente de Forge Studio (format {}, celle-ci lit jusqu'au {VERSION}).",
+            "Ce projet a été enregistré par une version plus récente de Forge Lab (format {}, cette version lit jusqu'au format {VERSION}). Mettez à jour Forge Lab pour l'ouvrir.",
             file.version
         ));
     }
@@ -162,7 +162,7 @@ pub fn from_json(text: &str, base: Option<&Path>) -> Result<Loaded, String> {
             continue;
         };
         if graph.input_link(to, &l.to_port).is_some() {
-            warnings.push(format!("Lien {label} : entrée déjà branchée, lien ignoré."));
+            warnings.push(format!("Lien {label} : entrée déjà reliée, lien ignoré."));
             continue;
         }
         if let Err(e) = graph.connect(from, &l.from_port, to, &l.to_port) {
@@ -173,7 +173,7 @@ pub fn from_json(text: &str, base: Option<&Path>) -> Result<Loaded, String> {
     // le moteur revalide la construction, comme avant une exécution
     if !graph.nodes.is_empty() {
         if let Err(e) = ml::pipelines::validate::validate(&engine_pipeline(&graph)) {
-            warnings.push(format!("Pipeline incomplet : {e}."));
+            warnings.push(format!("Projet incomplet : {e}."));
         }
     }
 
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(loaded.graph.edges.len(), 1);
         // bloc inconnu, type incompatible, bloc introuvable, port inconnu, puis validate
         assert_eq!(loaded.warnings.len(), 5, "{:?}", loaded.warnings);
-        assert!(loaded.warnings.last().unwrap().starts_with("Pipeline incomplet"));
+        assert!(loaded.warnings.last().unwrap().starts_with("Projet incomplet"));
         let target = loaded.graph.first(|k| k == BlockType::SelectTarget).unwrap();
         assert_eq!(loaded.graph.node(target).unwrap().params.target, "prix");
         // réglage absent : valeur par défaut

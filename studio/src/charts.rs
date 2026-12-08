@@ -1,8 +1,8 @@
-//! Petits dessins au canvas : icônes de blocs, courbe de loss, nuage vrai/prédit,
-//! mini-carte, logo.
+//! Petits dessins au canvas : icônes de blocs, courbe d'erreur, nuage réel/prédit,
+//! mini-carte, monogramme FL.
 
 use iced::mouse::Cursor;
-use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke, Text, path::Arc};
+use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke, Text, path::Arc};
 use iced::{Color, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, alignment, border};
 
 use crate::fmt;
@@ -11,15 +11,13 @@ use crate::style;
 
 // ---------- icônes de blocs ----------
 
-/// Icône d'un bloc dans un carré arrondi teinté, centrée sur `c`, côté `side`.
-pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32) {
-    let color = kind.color();
+/// Icône d'un bloc, trait encre sur un carré doux, centrée sur `c`, côté `side`.
+/// Un bloc actif (sélectionné, en cours) passe en cuivre sur cuivre doux.
+pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active: bool) {
+    let (color, tile) = if active { (style::COPPER, style::COPPER_SOFT) } else { (style::INK, style::SURFACE) };
     let k = side / 24.0;
     let tl = c - Vector::new(side / 2.0, side / 2.0);
-    frame.fill(
-        &Path::rounded_rectangle(tl, Size::new(side, side), border::Radius::from(6.0 * k)),
-        Color { a: 0.14, ..color },
-    );
+    frame.fill(&Path::rounded_rectangle(tl, Size::new(side, side), border::Radius::from(6.0 * k)), tile);
     let s = Stroke::default().with_color(color).with_width(1.5 * k);
     let p = |x: f32, y: f32| c + Vector::new(x * k, y * k);
     match kind {
@@ -82,8 +80,8 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32) {
     }
 }
 
-/// Une icône de bloc en tant que widget (bibliothèque, inspecteur).
-pub struct Icon(pub BlockType);
+/// Une icône de bloc en tant que widget (bibliothèque, inspecteur). Le booléen : actif.
+pub struct Icon(pub BlockType, pub bool);
 
 impl<Message> canvas::Program<Message> for Icon {
     type State = ();
@@ -91,7 +89,7 @@ impl<Message> canvas::Program<Message> for Icon {
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let side = bounds.width.min(bounds.height);
-        draw_icon(&mut frame, self.0, Point::new(bounds.width / 2.0, bounds.height / 2.0), side);
+        draw_icon(&mut frame, self.0, Point::new(bounds.width / 2.0, bounds.height / 2.0), side, self.1);
         vec![frame.into_geometry()]
     }
 }
@@ -173,11 +171,11 @@ pub fn draw_scatter(frame: &mut Frame, area: Rectangle, y_true: &[f32], y_pred: 
         Point::new(area.x + (t - lo) / span * area.width, area.y + (1.0 - (p - lo) / span) * area.height)
     };
 
-    let mut s = Stroke::default().with_color(style::BRAISE).with_width(1.5);
+    let mut s = Stroke::default().with_color(style::COPPER).with_width(1.5);
     s.line_dash = LineDash { segments: &[5.0, 4.0], offset: 0 };
     frame.stroke(&Path::line(to_xy(lo, lo), to_xy(hi, hi)), s);
 
-    let dot = Color { a: 0.65, ..style::ACIER };
+    let dot = Color { a: 0.55, ..style::INK };
     let step = (y_true.len() / 400).max(1);
     for (t, p) in y_true.iter().zip(y_pred).step_by(step) {
         frame.fill(&Path::circle(to_xy(*t, *p), radius), dot);
@@ -190,7 +188,7 @@ fn small(content: String, position: Point, align_x: alignment::Horizontal) -> Te
         position,
         color: style::MUTED,
         size: 12.0.into(),
-        font: style::MONO,
+        font: style::REGULAR,
         align_x: align_x.into(),
         align_y: alignment::Vertical::Center,
         ..Text::default()
@@ -216,7 +214,7 @@ fn nice_step(range: f32, ticks: f32) -> f32 {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag)
 }
 
-// ---------- grande courbe de loss, avec axes ----------
+// ---------- courbe d'erreur, avec axes ----------
 
 pub struct LossChart<'a> {
     pub losses: &'a [f32],
@@ -236,7 +234,6 @@ impl<Message> canvas::Program<Message> for LossChart<'_> {
 
         if finite.len() < 2 {
             frame.fill_text(Text {
-                font: iced::Font::DEFAULT,
                 size: 14.0.into(),
                 ..small(
                     "La courbe apparaît pendant l'entraînement.".into(),
@@ -250,7 +247,7 @@ impl<Message> canvas::Program<Message> for LossChart<'_> {
         // axe y : décades entières qui encadrent la courbe
         let lo = finite.iter().fold(f32::MAX, |a, v| a.min(*v)).log10().floor();
         let hi = finite.iter().fold(f32::MIN, |a, v| a.max(*v)).log10().ceil().max(lo + 1.0);
-        let grid = Stroke::default().with_color(style::SURFACE).with_width(1.0);
+        let grid = Stroke::default().with_color(style::LINE).with_width(1.0);
         let decades = (hi - lo) as i32;
         let every = (decades / 5).max(1);
         for d in (0..=decades).step_by(every as usize) {
@@ -270,13 +267,22 @@ impl<Message> canvas::Program<Message> for LossChart<'_> {
             e += step.max(1);
         }
 
-        draw_loss(&mut frame, plot, self.losses, self.x_max, Some((lo, hi)), style::BRAISE, 2.0, true);
+        draw_loss(&mut frame, plot, self.losses, self.x_max, Some((lo, hi)), style::INK, 2.0, false);
+        // le point du moment, en cuivre avec un halo doux
+        if let Some(last) = self.losses.iter().rposition(|l| l.is_finite() && *l > 0.0) {
+            let v = self.losses[last].log10();
+            let p = Point::new(
+                plot.x + last as f32 / self.x_max.max(1) as f32 * plot.width,
+                plot.y + (1.0 - (v - lo) / (hi - lo).max(1e-6)) * plot.height,
+            );
+            frame.fill(&Path::circle(p, 9.0), style::COPPER_SOFT);
+            frame.fill(&Path::circle(p, 5.0), style::COPPER);
+        }
         if self.early_stop && !self.live {
             frame.fill_text(Text {
                 color: style::INK,
-                font: iced::Font::DEFAULT,
                 size: 13.0.into(),
-                ..small("Arrêt anticipé".into(), Point::new(plot.x + plot.width - 4.0, plot.y + 10.0), alignment::Horizontal::Right)
+                ..small("Arrêt automatique".into(), Point::new(plot.x + plot.width - 4.0, plot.y + 10.0), alignment::Horizontal::Right)
             });
         }
         vec![frame.into_geometry()]
@@ -301,7 +307,7 @@ impl<Message> canvas::Program<Message> for ScatterChart<'_> {
         let bottom = plot.y + plot.height;
         frame.stroke(&Path::line(Point::new(plot.x, plot.y), Point::new(plot.x, bottom)), axis);
         frame.stroke(&Path::line(Point::new(plot.x, bottom), Point::new(plot.x + plot.width, bottom)), axis);
-        let label = |s: String, p: Point, a| Text { font: iced::Font::DEFAULT, ..small(s, p, a) };
+        let label = |s: String, p: Point, a| small(s, p, a);
         frame.fill_text(label("prédit".into(), Point::new(plot.x + 8.0, plot.y + 6.0), alignment::Horizontal::Left));
         frame.fill_text(label(
             format!("réel{}", self.unit),
@@ -325,36 +331,36 @@ impl<Message> canvas::Program<Message> for ConfusionChart {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let label = |s: String, p: Point, a| Text { font: iced::Font::DEFAULT, ..small(s, p, a) };
+        let label = |s: String, p: Point, a| small(s, p, a);
         let left = 64.0;
         let top = 22.0;
         let cell = Size::new(((bounds.width - left - 8.0) / 2.0).max(10.0), ((bounds.height - top - 8.0) / 2.0).max(10.0));
         let total = self.m.iter().flatten().sum::<usize>().max(1) as f32;
 
-        for (j, name) in ["prédit 0", "prédit 1"].into_iter().enumerate() {
+        for (j, name) in ["prédit non", "prédit oui"].into_iter().enumerate() {
             let x = left + cell.width * (j as f32 + 0.5);
             frame.fill_text(label(name.into(), Point::new(x, top / 2.0), alignment::Horizontal::Center));
         }
-        for (i, name) in ["réel 0", "réel 1"].into_iter().enumerate() {
+        for (i, name) in ["réel non", "réel oui"].into_iter().enumerate() {
             let y = top + cell.height * (i as f32 + 0.5);
             frame.fill_text(label(name.into(), Point::new(left - 10.0, y), alignment::Horizontal::Right));
         }
         for i in 0..2 {
             for j in 0..2 {
                 let n = self.m[i][j];
-                // diagonale = bonnes réponses (patine), hors diagonale = erreurs (braise)
-                let color = if i == j { style::PATINE } else { style::BRAISE };
+                // diagonale = bonnes réponses (cuivre doux), hors diagonale = erreurs (gris doux)
+                let color = if i == j { style::COPPER } else { style::INK };
                 let tl = Point::new(left + cell.width * j as f32 + 3.0, top + cell.height * i as f32 + 3.0);
                 let size = Size::new(cell.width - 6.0, cell.height - 6.0);
-                let alpha = 0.08 + 0.5 * n as f32 / total;
-                frame.fill(&Path::rounded_rectangle(tl, size, border::Radius::from(8.0)), Color { a: alpha, ..color });
+                let alpha = if i == j { 0.10 + 0.35 * n as f32 / total } else { 0.04 + 0.12 * n as f32 / total };
+                frame.fill(&Path::rounded_rectangle(tl, size, border::Radius::from(10.0)), Color { a: alpha, ..color });
                 let c = tl + Vector::new(size.width / 2.0, size.height / 2.0);
                 frame.fill_text(Text {
                     content: fmt::int(n),
                     position: c,
                     color: style::INK,
                     size: 22.0.into(),
-                    font: style::MONO,
+                    font: style::BOLD,
                     align_x: alignment::Horizontal::Center.into(),
                     align_y: alignment::Vertical::Center,
                     ..Text::default()
@@ -386,16 +392,39 @@ impl<Message> canvas::Program<Message> for Minimap<'_> {
             let r = n.rect();
             let p = Point::new(ox + (r.x - b.x) * k, oy + (r.y - b.y) * k);
             let size = Size::new((r.width * k - 6.0).max(4.0), (r.height * k * 0.55).max(4.0));
-            let strong = self.highlight == Some(n.id);
-            let color = if strong { n.kind.color() } else { Color { a: 0.35, ..n.kind.color() } };
+            let color = if self.highlight == Some(n.id) { style::COPPER } else { style::FAINT };
             frame.fill(&Path::rounded_rectangle(p, size, border::Radius::from(2.0)), color);
         }
         vec![frame.into_geometry()]
     }
 }
 
-// ---------- logo : deux pièces reliées ----------
+// ---------- monogramme FL ----------
 
+/// Le symbole Forge Lab : un F encre et un L cuivre qui ferment le carré ensemble,
+/// traits arrondis d'un sixième du côté. `light` : F en blanc (fond sombre).
+pub fn draw_monogram(frame: &mut Frame, tl: Point, side: f32, light: bool) {
+    let w = side / 6.0;
+    let h = w / 2.0;
+    let p = |x: f32, y: f32| tl + Vector::new(x * side, y * side);
+    let pen = |c: Color| Stroke { line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default().with_color(c).with_width(w) };
+    let f = Path::new(|b| {
+        b.move_to(p(1.0 - h / side, h / side));
+        b.line_to(p(h / side, h / side));
+        b.line_to(p(h / side, 1.0 - h / side));
+        b.move_to(p(h / side, 0.47));
+        b.line_to(p(0.74, 0.47));
+    });
+    frame.stroke(&f, pen(if light { style::WHITE } else { style::INK }));
+    let l = Path::new(|b| {
+        b.move_to(p(0.40, 1.0 - h / side));
+        b.line_to(p(1.0 - h / side, 1.0 - h / side));
+        b.line_to(p(1.0 - h / side, 0.68));
+    });
+    frame.stroke(&l, pen(style::COPPER));
+}
+
+/// Le monogramme en tant que widget, carré, centré dans ses bornes.
 pub struct Logo;
 
 impl<Message> canvas::Program<Message> for Logo {
@@ -403,22 +432,14 @@ impl<Message> canvas::Program<Message> for Logo {
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let s = |c| Stroke::default().with_color(c).with_width(2.2);
-        let a = Path::rounded_rectangle(Point::new(2.0, 2.0), Size::new(14.0, 11.0), border::Radius::from(3.5));
-        let b = Path::rounded_rectangle(Point::new(16.0, 15.0), Size::new(14.0, 11.0), border::Radius::from(3.5));
-        frame.stroke(&a, s(style::ACIER));
-        frame.stroke(&b, s(style::BRAISE));
-        let link = Path::new(|p| {
-            p.move_to(Point::new(16.0, 8.0));
-            p.bezier_curve_to(Point::new(21.0, 8.0), Point::new(11.0, 20.0), Point::new(16.0, 20.0));
-        });
-        frame.stroke(&link, s(style::BRAISE));
-        frame.fill(&Path::circle(Point::new(16.0, 8.0), 2.4), style::AMBRE);
+        let side = bounds.width.min(bounds.height);
+        let tl = Point::new((bounds.width - side) / 2.0, (bounds.height - side) / 2.0);
+        draw_monogram(&mut frame, tl, side, false);
         vec![frame.into_geometry()]
     }
 }
 
-/// Triangle « lecture » du bouton Lancer (le glyphe ▶ s'affiche en emoji sous Windows).
+/// Triangle « lecture » du bouton Entraîner (le glyphe ▶ s'affiche en emoji sous Windows).
 pub struct Play;
 
 impl<Message> canvas::Program<Message> for Play {

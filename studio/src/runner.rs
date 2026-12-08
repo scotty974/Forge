@@ -91,8 +91,8 @@ pub enum StopReason {
 impl StopReason {
     pub fn label(self) -> &'static str {
         match self {
-            StopReason::Tolerance => "tolérance atteinte",
-            StopReason::MaxEpochs => "epochs maximum",
+            StopReason::Tolerance => "arrêt automatique",
+            StopReason::MaxEpochs => "nombre maximal de passes atteint",
             StopReason::Manual => "arrêt manuel",
             StopReason::Direct => "calcul direct",
         }
@@ -236,11 +236,11 @@ struct Compiled {
 
 fn compile(graph: &Graph) -> Result<Compiled, String> {
     if graph.nodes.is_empty() {
-        return Err("L'atelier est vide : ajoutez un bloc « Charger CSV ».".into());
+        return Err("Le plan de travail est vide : ajoutez un bloc « Charger CSV ».".into());
     }
     if let Some((id, port)) = graph.unconnected_inputs().first() {
         let title = graph.kind(*id).map_or("?", BlockType::title);
-        return Err(format!("Entrée « {port} » de « {title} » non branchée."));
+        return Err(format!("Entrée « {port} » de « {title} » non reliée."));
     }
 
     let mut p = Pipeline::new();
@@ -488,7 +488,7 @@ fn run_inner(
                         Metrics::Classification { accuracy, precision, recall, f1 }
                     }
                 };
-                let model = graph.input_link(node.id, MODEL).ok_or("model absent")?;
+                let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
                 NodeOutput::Eval(EvalOut {
                     model: model.from,
                     metrics,
@@ -525,7 +525,7 @@ impl Extract<'_> {
         let e = self
             .graph
             .input_link(gui, port)
-            .ok_or_else(|| format!("Entrée « {port} » non branchée"))?;
+            .ok_or_else(|| format!("Entrée « {port} » non reliée"))?;
         self.value(self.c.gui_to_lib[&e.from], e.from_port)
     }
 
@@ -550,7 +550,7 @@ impl Extract<'_> {
         losses: Vec<f32>,
         duration: Option<&Duration>,
     ) -> Result<ModelOut, String> {
-        let node = self.graph.node(gui).ok_or("bloc absent")?;
+        let node = self.graph.node(gui).ok_or("Bloc introuvable")?;
         let lib = self.c.gui_to_lib[&gui];
         let model = self.value(lib, MODEL)?.as_model().map_err(err)?;
         let x_train = self.input(gui, X)?.as_features().map_err(err)?;
@@ -583,7 +583,7 @@ impl Extract<'_> {
         };
 
         // x vient-il d'une normalisation ? alors on garde moyenne et écart-type
-        let x_link = self.graph.input_link(gui, X).ok_or("x absent")?;
+        let x_link = self.graph.input_link(gui, X).ok_or("Entrée « x » non reliée")?;
         let scaling = if self.graph.kind(x_link.from) == Some(BlockType::Normalisation) {
             let raw = self
                 .input(x_link.from, X_TRAIN)?
@@ -778,7 +778,7 @@ mod tests {
         let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
         g.disconnect_input(eval, Y);
         let e = run_sync(g).unwrap_err();
-        assert!(e.contains("non branchée"), "{e}");
+        assert!(e.contains("non reliée"), "{e}");
     }
 
     #[test]
