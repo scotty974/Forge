@@ -89,7 +89,7 @@ mod tests {
         graph::Link,
     };
 
-    // Le pipeline immobilier complet : 6 blocs, 10 fils
+    // Le pipeline immobilier complet : 6 blocs, 9 fils
     fn immobilier() -> (Pipeline, Vec<NodeId>) {
         let mut p = Pipeline::new();
         let load = p.add_blocks(BlockKind::LoadCsv { path: "data.csv".to_string() });
@@ -100,14 +100,13 @@ mod tests {
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();
-        p.connect(split, X, tts, X).unwrap();
+        p.connect(split, X, scaler, X).unwrap();
+        p.connect(scaler, X, tts, X).unwrap();
         p.connect(split, Y, tts, Y).unwrap();
-        p.connect(tts, X_TRAIN, scaler, X_TRAIN).unwrap();
-        p.connect(tts, X_TEST, scaler, X_TEST).unwrap();
-        p.connect(scaler, X_TRAIN, reg, X).unwrap();
+        p.connect(tts, X_TRAIN, reg, X).unwrap();
         p.connect(tts, Y_TRAIN, reg, Y).unwrap();
         p.connect(reg, MODEL, eval, MODEL).unwrap();
-        p.connect(scaler, X_TEST, eval, X).unwrap();
+        p.connect(tts, X_TEST, eval, X).unwrap();
         p.connect(tts, Y_TEST, eval, Y).unwrap();
 
         (p, vec![load, split, tts, scaler, reg, eval])
@@ -118,10 +117,8 @@ mod tests {
         let mut p = Pipeline::new();
         let a = p.add_blocks(BlockKind::StandardScale);
         let b = p.add_blocks(BlockKind::StandardScale);
-        p.connect(a, X_TRAIN, b, X_TRAIN).unwrap();
-        p.connect(a, X_TEST, b, X_TEST).unwrap();
-        p.connect(b, X_TRAIN, a, X_TRAIN).unwrap();
-        p.connect(b, X_TEST, a, X_TEST).unwrap();
+        p.connect(a, X, b, X).unwrap();
+        p.connect(b, X, a, X).unwrap();
         p
     }
 

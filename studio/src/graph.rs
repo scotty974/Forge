@@ -400,6 +400,16 @@ impl Graph {
         None
     }
 
+    /// Le bloc « Normaliser » qui alimente l'entrée `port` de `id`, directement ou en amont (via « Séparer »).
+    pub fn normalizer_of(&self, id: usize, port: &str) -> Option<usize> {
+        let from = self.input_link(id, port)?.from;
+        if self.kind(from) == Some(BlockType::Normalisation) {
+            Some(from)
+        } else {
+            self.upstream(from, |k| k == BlockType::Normalisation)
+        }
+    }
+
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut stack = vec![from];
         let mut seen = Vec::new();
@@ -496,14 +506,13 @@ impl Graph {
         }
         for (a, ap, b, bp) in [
             (load, DATASET, select, DATASET),
-            (select, X, split, X),
+            (select, X, norm, X),
+            (norm, X, split, X),
             (select, Y, split, Y),
-            (split, X_TRAIN, norm, X_TRAIN),
-            (split, X_TEST, norm, X_TEST),
-            (norm, X_TRAIN, reg, X),
+            (split, X_TRAIN, reg, X),
             (split, Y_TRAIN, reg, Y),
             (reg, MODEL, eval, MODEL),
-            (norm, X_TEST, eval, X),
+            (split, X_TEST, eval, X),
             (split, Y_TEST, eval, Y),
         ] {
             g.connect(a, ap, b, bp).unwrap();
@@ -515,13 +524,13 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml::pipelines::block::{DATASET, MODEL, X, X_TRAIN, Y};
+    use ml::pipelines::block::{DATASET, MODEL, X, Y};
 
     #[test]
     fn demo_graph_matches_the_engine_pipeline() {
         let g = Graph::demo("x.csv".into(), "y".into());
         assert_eq!(g.nodes.len(), 6);
-        assert_eq!(g.edges.len(), 10);
+        assert_eq!(g.edges.len(), 9);
         assert!(g.unconnected_inputs().is_empty());
     }
 
@@ -542,8 +551,8 @@ mod tests {
 
         let a = g.add(BlockType::Normalisation, Point::ORIGIN);
         let b = g.add(BlockType::Normalisation, Point::ORIGIN);
-        g.connect(a, X_TRAIN, b, X_TRAIN).unwrap();
-        assert!(g.connect(b, X_TRAIN, a, X_TRAIN).is_err());
+        g.connect(a, X, b, X).unwrap();
+        assert!(g.connect(b, X, a, X).is_err());
     }
 
     #[test]

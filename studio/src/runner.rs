@@ -20,7 +20,7 @@ use ml::{
     metrics::error::r2::r2,
     model::{callback::Control, model::Model},
     pipelines::{
-        block::{MODEL, REPORT, X, X_TRAIN, Y, Y_TEST, Y_TRAIN},
+        block::{MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with_events},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
@@ -680,16 +680,10 @@ impl Extract<'_> {
             (out[1..].iter().map(|v| v - bias).collect(), bias)
         };
 
-        // x vient-il d'une normalisation ? alors on garde moyenne et écart-type
-        let x_link = self.graph.input_link(gui, X).ok_or("Entrée « x » non reliée")?;
-        let scaling = if self.graph.kind(x_link.from) == Some(BlockType::Normalisation) {
-            let raw = self
-                .input(x_link.from, X_TRAIN)?
-                .as_features()
-                .map_err(err)?;
-            Some(mean_std(raw))
-        } else {
-            None
+        // x vient-il d'une normalisation (en amont de la séparation) ? alors on garde moyenne et écart-type
+        let scaling = match self.graph.normalizer_of(gui, X) {
+            Some(norm) => Some(mean_std(self.input(norm, X)?.as_features().map_err(err)?)),
+            None => None,
         };
 
         let pred = model.predict(x_train).map_err(err)?;
@@ -907,15 +901,14 @@ mod tests {
         let mut g = logistic_demo("forge_studio_compare.csv", false);
         let logit = g.first(BlockType::is_model).unwrap();
         let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
-        let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
         let knn = g.add(BlockType::KNearestNeighbors, iced::Point::new(340.0, 660.0));
         g.node_mut(knn).unwrap().params.k = 3;
         let eval2 = g.add(BlockType::Evaluate, iced::Point::new(620.0, 660.0));
         for (a, ap, b, bp) in [
-            (norm, X_TRAIN, knn, X),
+            (split, X_TRAIN, knn, X),
             (split, Y_TRAIN, knn, Y),
             (knn, MODEL, eval2, MODEL),
-            (norm, X_TEST, eval2, X),
+            (split, X_TEST, eval2, X),
             (split, Y_TEST, eval2, Y),
         ] {
             g.connect(a, ap, b, bp).unwrap();

@@ -205,12 +205,12 @@ mod tests {
     #[test]
     fn connect_one_output_to_several_blocks() {
         let mut p = Pipeline::new();
-        let tts = p.add_blocks(train_test_split());
+        let split = p.add_blocks(split_target());
         let scaler = p.add_blocks(BlockKind::StandardScale);
         let reg = p.add_blocks(BlockKind::SimpleLinearRegression);
 
-        p.connect(tts, X_TRAIN, scaler, X_TRAIN).unwrap();
-        p.connect(tts, X_TRAIN, reg, X).unwrap();
+        p.connect(split, X, scaler, X).unwrap();
+        p.connect(split, X, reg, X).unwrap();
 
         assert_eq!(p.links().len(), 2);
     }
@@ -231,17 +231,16 @@ mod tests {
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();
-        p.connect(split, X, tts, X).unwrap();
+        p.connect(split, X, scaler, X).unwrap();
+        p.connect(scaler, X, tts, X).unwrap();
         p.connect(split, Y, tts, Y).unwrap();
-        p.connect(tts, X_TRAIN, scaler, X_TRAIN).unwrap();
-        p.connect(tts, X_TEST, scaler, X_TEST).unwrap();
-        p.connect(scaler, X_TRAIN, reg, X).unwrap();
+        p.connect(tts, X_TRAIN, reg, X).unwrap();
         p.connect(tts, Y_TRAIN, reg, Y).unwrap();
         p.connect(reg, MODEL, eval, MODEL).unwrap();
-        p.connect(scaler, X_TEST, eval, X).unwrap();
+        p.connect(tts, X_TEST, eval, X).unwrap();
         p.connect(tts, Y_TEST, eval, Y).unwrap();
 
-        assert_eq!(p.links().len(), 10);
+        assert_eq!(p.links().len(), 9);
         assert!(
             p.node(eval)
                 .unwrap()

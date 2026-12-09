@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::{Task, window};
-use ml::pipelines::block::{X, X_TRAIN};
+use ml::pipelines::block::X;
 
 use crate::graph::BlockType;
 use crate::{App, Message, Page};
@@ -70,7 +70,7 @@ impl App {
                 vec![
                     Message::Escape,
                     Message::LibraryQuery(String::new()),
-                    Message::WireStart(norm.unwrap_or(0), X_TRAIN),
+                    Message::WireStart(norm.unwrap_or(0), X),
                     Message::WireHover(eval.map(|e| (e, X))),
                 ],
                 Some("7_lien"),

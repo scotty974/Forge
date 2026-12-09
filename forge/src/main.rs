@@ -23,14 +23,13 @@ fn main() -> Result<(), ForgeError> {
 
     // 2. Les fils
     p.connect(load, DATASET, split, DATASET)?;
-    p.connect(split, X, tts, X)?;
+    p.connect(split, X, scaler, X)?;
+    p.connect(scaler, X, tts, X)?;
     p.connect(split, Y, tts, Y)?;
-    p.connect(tts, X_TRAIN, scaler, X_TRAIN)?;
-    p.connect(tts, X_TEST, scaler, X_TEST)?;
-    p.connect(scaler, X_TRAIN, reg, X)?;
+    p.connect(tts, X_TRAIN, reg, X)?;
     p.connect(tts, Y_TRAIN, reg, Y)?;
     p.connect(reg, MODEL, eval, MODEL)?;
-    p.connect(scaler, X_TEST, eval, X)?;
+    p.connect(tts, X_TEST, eval, X)?;
     p.connect(tts, Y_TEST, eval, Y)?;
 
     // 3. Exécution, en suivant la progression

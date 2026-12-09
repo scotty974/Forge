@@ -114,7 +114,7 @@ mod tests {
         }
     }
 
-    // Le pipeline complet : chargement, cible, split, scaler, régression, évaluation.
+    // Le pipeline complet : chargement, cible, scaler, split, régression, évaluation.
     // Renvoie le pipeline, l'identifiant de la régression et celui d'Evaluate.
     fn build(path: String, regression: BlockKind) -> (Pipeline, NodeId, NodeId) {
         let mut p = Pipeline::new();
@@ -131,14 +131,13 @@ mod tests {
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();
-        p.connect(split, X, tts, X).unwrap();
+        p.connect(split, X, scaler, X).unwrap();
+        p.connect(scaler, X, tts, X).unwrap();
         p.connect(split, Y, tts, Y).unwrap();
-        p.connect(tts, X_TRAIN, scaler, X_TRAIN).unwrap();
-        p.connect(tts, X_TEST, scaler, X_TEST).unwrap();
-        p.connect(scaler, X_TRAIN, reg, X).unwrap();
+        p.connect(tts, X_TRAIN, reg, X).unwrap();
         p.connect(tts, Y_TRAIN, reg, Y).unwrap();
         p.connect(reg, MODEL, eval, MODEL).unwrap();
-        p.connect(scaler, X_TEST, eval, X).unwrap();
+        p.connect(tts, X_TEST, eval, X).unwrap();
         p.connect(tts, Y_TEST, eval, Y).unwrap();
 
         (p, reg, eval)
@@ -189,11 +188,10 @@ mod tests {
         // à la main, comme dans le main
         let dataset = load_csv(&path).unwrap();
         let (x, y) = dataset.split_target("y").unwrap();
-        let (x_train, x_test, y_train, y_test) = train_test_split(&x, &y, 0.2, Some(42)).unwrap();
         let mut scaler = StandardScaler::new();
-        scaler.fit(&x_train).unwrap();
-        let x_train = scaler.transform(&x_train).unwrap();
-        let x_test = scaler.transform(&x_test).unwrap();
+        scaler.fit(&x).unwrap();
+        let x = scaler.transform(&x).unwrap();
+        let (x_train, x_test, y_train, y_test) = train_test_split(&x, &y, 0.2, Some(42)).unwrap();
         let mut model = MultipleLinearRegression::new(0.05, 5_000);
         model.fit(&x_train, &y_train).unwrap();
         let by_hand = evaluate(&model, &x_test, &y_test).unwrap();

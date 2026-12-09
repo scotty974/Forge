@@ -86,16 +86,10 @@ impl BlockKind {
                 },
             ],
 
-            BlockKind::StandardScale => vec![
-                Port {
-                    name: X_TRAIN,
-                    value_type: ValueType::Features,
-                },
-                Port {
-                    name: X_TEST,
-                    value_type: ValueType::Features,
-                },
-            ],
+            BlockKind::StandardScale => vec![Port {
+                name: X,
+                value_type: ValueType::Features,
+            }],
 
             BlockKind::SimpleLinearRegression
             | BlockKind::MultipleLinearRegression { .. }
@@ -161,16 +155,10 @@ impl BlockKind {
                     value_type: ValueType::Target,
                 },
             ],
-            BlockKind::StandardScale => vec![
-                Port {
-                    name: X_TRAIN,
-                    value_type: ValueType::Features,
-                },
-                Port {
-                    name: X_TEST,
-                    value_type: ValueType::Features,
-                },
-            ],
+            BlockKind::StandardScale => vec![Port {
+                name: X,
+                value_type: ValueType::Features,
+            }],
             BlockKind::SimpleLinearRegression
             | BlockKind::MultipleLinearRegression { .. }
             | BlockKind::LogisticRegression { .. }
@@ -222,19 +210,14 @@ impl BlockKind {
             }
 
             BlockKind::StandardScale => {
-                let x_train = input(inputs, X_TRAIN)?.as_features()?;
-                let x_test = input(inputs, X_TEST)?.as_features()?;
+                let x = input(inputs, X)?.as_features()?;
 
-                // apprendre sur le train uniquement, transformer les deux
+                // normalise toutes les lignes, avant la séparation train / test
                 let mut scaler = StandardScaler::new();
-                scaler.fit(x_train)?;
-                let x_train_scaled = scaler.transform(x_train)?;
-                let x_test_scaled = scaler.transform(x_test)?;
+                scaler.fit(x)?;
+                let x_scaled = scaler.transform(x)?;
 
-                Ok(HashMap::from([
-                    (X_TRAIN, Value::Features(x_train_scaled)),
-                    (X_TEST, Value::Features(x_test_scaled)),
-                ]))
+                Ok(HashMap::from([(X, Value::Features(x_scaled))]))
             }
 
             BlockKind::SimpleLinearRegression => {
@@ -506,24 +489,16 @@ mod tests {
     }
 
     #[test]
-    fn standard_scale_learns_on_train_only() {
-        // train : [0, 2] -> moyenne 1, écart-type 1
-        let x_train = Value::Features(vec![vec![0.0], vec![2.0]]);
-        let x_test = Value::Features(vec![vec![100.0]]);
-        let inputs = HashMap::from([(X_TRAIN, &x_train), (X_TEST, &x_test)]);
+    fn standard_scale_uses_all_rows() {
+        // [0, 2] -> moyenne 1, écart-type 1
+        let x = Value::Features(vec![vec![0.0], vec![2.0]]);
+        let inputs = HashMap::from([(X, &x)]);
 
         let outputs = run(&BlockKind::StandardScale, &inputs).unwrap();
 
-        let train = outputs.get(X_TRAIN).unwrap().as_features().unwrap();
-        let test = outputs.get(X_TEST).unwrap().as_features().unwrap();
-        assert!((train[0][0] - -1.0).abs() < 1e-4);
-        assert!((train[1][0] - 1.0).abs() < 1e-4);
-        // si le scaler avait appris sur le test, la valeur serait très différente
-        assert!(
-            (test[0][0] - 99.0).abs() < 1e-3,
-            "test normalisé = {}",
-            test[0][0]
-        );
+        let scaled = outputs.get(X).unwrap().as_features().unwrap();
+        assert!((scaled[0][0] - -1.0).abs() < 1e-4);
+        assert!((scaled[1][0] - 1.0).abs() < 1e-4);
     }
 
     #[test]

@@ -708,10 +708,7 @@ impl App {
             model: n.kind.title(),
             stop: None,
             lr: n.kind.is_iterative().then_some(n.params.lr),
-            normalized: self
-                .graph
-                .input_link(n.id, ml::pipelines::block::X)
-                .is_some_and(|e| self.graph.kind(e.from) == Some(BlockType::Normalisation)),
+            normalized: self.graph.normalizer_of(n.id, ml::pipelines::block::X).is_some(),
             epochs: 0,
             metrics: None,
         }).collect();

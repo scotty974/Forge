@@ -900,10 +900,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 .push(muted("Sans mélange, les dernières lignes du fichier servent à la vérification. Le mélange est identique d'un essai à l'autre, pour des résultats comparables."));
         }
         BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
-            let normalized = app
-                .graph
-                .input_link(node.id, ml::pipelines::block::X)
-                .is_some_and(|e| app.graph.kind(e.from) == Some(BlockType::Normalisation));
+            let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
             let lr_i = fmt::parse(&d.lr).map_or(6, lr_index);
             body = body
                 .push(field("Réglages"))
@@ -954,10 +951,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
         BlockType::KNearestNeighbors => {
-            let normalized = app
-                .graph
-                .input_link(node.id, ml::pipelines::block::X)
-                .is_some_and(|e| app.graph.kind(e.from) == Some(BlockType::Normalisation));
+            let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
             let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
             body = body
                 .push(field("Réglages"))
@@ -1091,8 +1085,8 @@ fn overview_inspector(app: &App) -> El<'_> {
         body = body.push(field("Pour commencer")).push(gap(2.0));
         for (i, step) in [
             "Glissez « Charger CSV » et choisissez votre fichier.",
-            "Ajoutez « Choisir la cible », puis « Séparer ».",
-            "Ajoutez « Normaliser », un modèle et « Évaluer ».",
+            "Ajoutez « Choisir la cible », puis « Normaliser ».",
+            "Ajoutez « Séparer », un modèle et « Évaluer ».",
             "Reliez les blocs entre eux, puis lancez l'entraînement.",
         ]
         .into_iter()
