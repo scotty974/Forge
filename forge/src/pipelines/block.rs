@@ -42,6 +42,7 @@ pub enum BlockKind {
         lr: f32,
         epochs: usize,
         tol: Option<f32>,
+        alpha:f32
     },
     Evaluate,
 }
@@ -246,11 +247,11 @@ impl BlockKind {
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
 
-            BlockKind::MultipleLinearRegression { lr, epochs, tol } => {
+            BlockKind::MultipleLinearRegression { lr, epochs, tol , alpha} => {
                 let x = input(inputs, X)?.as_features()?;
                 let y = input(inputs, Y)?.as_target()?;
 
-                let mut model = MultipleLinearRegression::new(*lr, *epochs);
+                let mut model = MultipleLinearRegression::new(*lr, *epochs).with_alpha(*alpha);
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t);
                 }
@@ -373,6 +374,7 @@ mod tests {
                 lr: 0.01,
                 epochs: 1_000,
                 tol: None,
+                alpha:0.0
             },
             BlockKind::LogisticRegression {
                 lr: 0.1,
@@ -536,6 +538,7 @@ mod tests {
                 lr: 0.01,
                 epochs: 10_000,
                 tol: None,
+                alpha:0.0
             },
         ] {
             let model_out = run(&kind, &inputs).unwrap();
@@ -569,6 +572,7 @@ mod tests {
             lr: 0.01,
             epochs: 50,
             tol: None,
+            alpha:0.0
         };
 
         let mut count = 0;
@@ -590,6 +594,7 @@ mod tests {
             lr: 0.01,
             epochs: 1_000,
             tol: None,
+            alpha:0.0
         };
 
         let mut count = 0;

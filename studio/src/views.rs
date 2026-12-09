@@ -773,6 +773,12 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Passes maximum", fmt::int(d.epochs)),
             ("Arrêt automatique", "non".into()),
         ],
+        BlockType::RidgeRegression => vec![
+            ("Vitesse d'apprentissage", fmt::short(d.lr)),
+            ("Passes maximum", fmt::int(d.epochs)),
+            ("Arrêt automatique", "non".into()),
+            ("Pénalité", fmt::short(d.alpha)),
+        ],
         BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
         BlockType::Evaluate => vec![("Mesures", "adaptées au modèle".into())],
     }
@@ -831,6 +837,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
     let has_draft = matches!(
         node.kind,
         BlockType::MultipleRegression
+            | BlockType::RidgeRegression
             | BlockType::LogisticRegression
             | BlockType::KNearestNeighbors
             | BlockType::TrainTestSplit
@@ -892,7 +899,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 .push(row![field("Mélanger les lignes"), fill_x(), toggler(d.shuffle).on_toggle(Message::DraftShuffle).size(20).style(style::switch)])
                 .push(muted("Sans mélange, les dernières lignes du fichier servent à la vérification. Le mélange est identique d'un essai à l'autre, pour des résultats comparables."));
         }
-        BlockType::MultipleRegression | BlockType::LogisticRegression => {
+        BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
             let normalized = app
                 .graph
                 .input_link(node.id, ml::pipelines::block::X)
@@ -922,6 +929,17 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                     .push(text("Seuil d'arrêt").size(13).color(style::MUTED))
                     .push(text_input("1e-6", &d.tol).on_input(Message::DraftTol).padding(10).size(14).style(style::input))
                     .push(text("L'entraînement s'arrête automatiquement lorsque l'erreur diminue de moins que ce seuil.").size(12).color(style::MUTED));
+            }
+            if node.kind == BlockType::RidgeRegression {
+                body = body
+                    .push(gap(6.0))
+                    .push(text("Pénalité sur les poids").size(13).color(style::MUTED))
+                    .push(text_input("1", &d.alpha).on_input(Message::DraftAlpha).padding(10).size(14).style(style::input))
+                    .push(
+                        text("0 : régression multiple classique ; plus elle est forte, plus les poids restent petits. Vitesse × pénalité doit rester sous 1, sinon l'apprentissage diverge.")
+                            .size(12)
+                            .color(style::MUTED),
+                    );
             }
             let hint = match (node.kind.is_classifier(), normalized) {
                 (false, true) => "Les colonnes sont à la même échelle : une vitesse comprise entre 0,001 et 0,05 est recommandée.",

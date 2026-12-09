@@ -389,9 +389,9 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
         ],
         BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
         BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
-        BlockType::MultipleRegression | BlockType::LogisticRegression => {
+        BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
             let done = app.fresh_result().and_then(|r| r.model(node.id)).map(|m| m.epochs);
-            vec![
+            let mut rows = vec![
                 ("vitesse".into(), fmt::short(p.lr)),
                 (
                     "passes".into(),
@@ -401,7 +401,11 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
                     },
                 ),
                 ("arrêt auto".into(), if p.early_stop { "oui".into() } else { "non".into() }),
-            ]
+            ];
+            if node.kind == BlockType::RidgeRegression {
+                rows.push(("pénalité".into(), fmt::short(p.alpha)));
+            }
+            rows
         }
         BlockType::KNearestNeighbors => vec![("voisins".into(), p.k.to_string()), ("décision".into(), "vote".into())],
         BlockType::Evaluate => {

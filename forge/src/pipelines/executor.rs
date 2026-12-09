@@ -110,6 +110,7 @@ mod tests {
             lr: 0.05,
             epochs: 5_000,
             tol: None,
+            alpha:0.0
         }
     }
 
@@ -242,6 +243,7 @@ mod tests {
             lr: 0.001,
             epochs: 1_000,
             tol: None,
+            alpha:0.0
         });
 
         p.connect(load, DATASET, split, DATASET).unwrap();
@@ -300,6 +302,7 @@ mod tests {
                 lr: 0.05,
                 epochs: 50,
                 tol: None,
+                alpha:0.0
             },
         );
 

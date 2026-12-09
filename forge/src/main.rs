@@ -17,6 +17,7 @@ fn main() -> Result<(), ForgeError> {
         lr: 0.005,
         epochs: 100_000,
         tol: Some(1e-6),
+        alpha:0.0
     });
     let eval = p.add_blocks(BlockKind::Evaluate);
 

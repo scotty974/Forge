@@ -543,6 +543,7 @@ fn run_inner(
             BlockType::Normalisation => NodeOutput::Norm,
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
+            | BlockType::RidgeRegression
             | BlockType::LogisticRegression
             | BlockType::KNearestNeighbors => {
                 let stop = if !node.kind.is_iterative() {
@@ -788,6 +789,34 @@ mod tests {
         // la prédiction depuis les valeurs brutes retrouve y = 3a - 2b + 5
         let y = m.predict(&[10.0, 3.0]);
         assert!((y - 29.0).abs() < 0.5, "prédit {y}");
+    }
+
+    #[test]
+    fn ridge_block_shrinks_weights_and_zero_penalty_matches_plain_regression() {
+        let norm = |w: &[f32]| w.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let with = |alpha: Option<f32>| {
+            let mut g = demo("forge_studio_ridge.csv");
+            let reg = g.first(BlockType::is_model).unwrap();
+            if let Some(a) = alpha {
+                let n = g.node_mut(reg).unwrap();
+                n.kind = BlockType::RidgeRegression;
+                n.params.alpha = a;
+            }
+            run_sync(g).unwrap().model(reg).unwrap().clone()
+        };
+
+        let plain = with(None);
+        let zero = with(Some(0.0));
+        let ridge = with(Some(1.0));
+        assert_eq!(plain.weights, zero.weights);
+        assert_eq!(zero.kind, BlockType::RidgeRegression);
+        assert!(norm(&ridge.weights) < norm(&plain.weights), "ridge {:?} vs {:?}", ridge.weights, plain.weights);
+    }
+
+    #[test]
+    fn ridge_block_round_trips_through_its_key() {
+        assert_eq!(BlockType::from_key("ridge_regression"), Some(BlockType::RidgeRegression));
+        assert!(BlockType::RidgeRegression.is_iterative() && !BlockType::RidgeRegression.is_classifier());
     }
 
     /// y = 1 si a + b > 20, sinon 0.

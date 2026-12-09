@@ -13,6 +13,7 @@ pub struct MultipleLinearRegression {
     epoch: usize,
     loss_history: Vec<f32>,
     tol: Option<f32>,
+    alpha: f32
 }
 
 impl MultipleLinearRegression {
@@ -25,6 +26,7 @@ impl MultipleLinearRegression {
             lr: lr,
             loss_history: Vec::new(),
             tol: None,
+            alpha: 0.0,
         }
     }
 
@@ -41,6 +43,10 @@ impl MultipleLinearRegression {
         self.bias
     }
 
+    pub fn with_alpha(mut self, alpha:f32)-> Self {
+        self.alpha = alpha;
+        self
+    }
     pub fn loss_history(&self) -> &[f32] {
         &self.loss_history
     }
@@ -133,16 +139,20 @@ impl Model for MultipleLinearRegression {
             }
 
             for (w, g) in self.weights.iter_mut().zip(&grad) {
-                *w -= self.lr * (2.0 * g / n);
+                *w -= self.lr * (2.0 * g / n + 2.0 * self.alpha * *w);
             }
             self.bias -= self.lr * (2.0 * (sum_error / n));
 
             let mse = sum_sq / n;
-            if !mse.is_finite() {
+            let penalty = self.alpha * self.weights.iter().map(|w|w*w).sum::<f32>();
+            let loss = mse + penalty;
+            if !loss.is_finite() {
                 return Err(ForgeError::Diverged { epoch });
             }
-            self.loss_history.push(mse);
-            if matches!(callback(EpochInfo { epoch, loss: mse }), Control::Stop) {
+
+            
+            self.loss_history.push(loss);
+            if matches!(callback(EpochInfo { epoch, loss: loss }), Control::Stop) {
                 break;
             }
             if let Some(tol) = self.tol {
@@ -322,5 +332,93 @@ mod test {
             "le modèle aurait dû s'arrêter avant"
         );
         assert!((model.weights()[0] - 2.0).abs() < 1e-2);
+    }
+
+        // ---------- Ridge (alpha > 0) ----------
+
+    fn norm(w: &[f32]) -> f32 {
+        w.iter().map(|v| v * v).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn alpha_zero_gives_same_model_as_plain_regression() {
+        let (x, y) = generate(300, &[2.0, 3.0], 5.0, 42);
+        let mut plain = MultipleLinearRegression::new(0.01, 2000);
+        plain.fit(&x, &y).unwrap();
+        let mut ridge = MultipleLinearRegression::new(0.01, 2000).with_alpha(0.0);
+        ridge.fit(&x, &y).unwrap();
+        assert_eq!(plain.weights(), ridge.weights());
+        assert_eq!(plain.bias(), ridge.bias());
+    }
+
+    #[test]
+    fn ridge_shrinks_the_weights() {
+        let (x, y) = generate(300, &[2.0, 3.0], 5.0, 42);
+        let mut plain = MultipleLinearRegression::new(0.01, 5000);
+        plain.fit(&x, &y).unwrap();
+        let mut ridge = MultipleLinearRegression::new(0.01, 5000).with_alpha(1.0);
+        ridge.fit(&x, &y).unwrap();
+        assert!(
+            norm(ridge.weights()) < norm(plain.weights()),
+            "ridge {:?} vs sans pénalité {:?}", ridge.weights(), plain.weights()
+        );
+    }
+
+    #[test]
+    fn larger_alpha_shrinks_more() {
+        let (x, y) = generate(300, &[2.0, 3.0], 5.0, 42);
+        let mut previous = f32::INFINITY;
+        for alpha in [0.0, 0.1, 1.0, 10.0] {
+            let mut model = MultipleLinearRegression::new(0.01, 5000).with_alpha(alpha);
+            model.fit(&x, &y).unwrap();
+            let n = norm(model.weights());
+            assert!(n < previous, "alpha = {alpha} : norme {n} >= {previous}");
+            previous = n;
+        }
+    }
+
+    #[test]
+    fn bias_is_not_penalized() {
+        // Avec un alpha énorme, les poids tendent vers 0 et le modèle prédit
+        // une constante : la moyenne de y. Si le biais était pénalisé, il serait
+        // lui aussi tiré vers 0.
+        // lr petit obligatoire : il faut lr·alpha < 1, sinon ça diverge.
+        let (x, y) = generate(300, &[2.0, 3.0], 5.0, 42);
+        let mean_y = y.iter().sum::<f32>() / y.len() as f32;
+        let mut model = MultipleLinearRegression::new(0.0005, 30_000).with_alpha(1_000.0);
+        model.fit(&x, &y).unwrap();
+        assert!(norm(model.weights()) < 0.1, "poids = {:?}", model.weights());
+        assert!(
+            (model.bias() - mean_y).abs() < 0.5,
+            "biais {} au lieu de la moyenne {mean_y}", model.bias()
+        );
+    }
+
+    #[test]
+    fn too_large_alpha_for_the_learning_rate_diverges() {
+        // lr·alpha = 10 > 1 : chaque poids change de signe et grossit à chaque epoch
+        let (x, y) = generate(100, &[2.0, 3.0], 5.0, 42);
+        let result = MultipleLinearRegression::new(0.01, 1_000).with_alpha(1_000.0).fit(&x, &y);
+        assert!(matches!(result, Err(ForgeError::Diverged { .. })));
+    }
+
+    #[test]
+    fn matches_closed_form_on_one_column() {
+        // Une colonne : w = cov(x, y) / (var(x) + alpha), b = moyenne(y) - w·moyenne(x)
+        let (x, y) = generate(300, &[4.0], 1.0, 7);
+        let alpha = 2.0;
+        let n = y.len() as f32;
+        let mx = x.iter().map(|r| r[0]).sum::<f32>() / n;
+        let my = y.iter().sum::<f32>() / n;
+        let cov = x.iter().zip(&y).map(|(r, yi)| (r[0] - mx) * (yi - my)).sum::<f32>() / n;
+        let var = x.iter().map(|r| (r[0] - mx).powi(2)).sum::<f32>() / n;
+        let w_expected = cov / (var + alpha);
+        let b_expected = my - w_expected * mx;
+
+        let mut model = MultipleLinearRegression::new(0.01, 10_000).with_alpha(alpha);
+        model.fit(&x, &y).unwrap();
+
+        assert!((model.weights()[0] - w_expected).abs() < 1e-2, "w = {}, attendu {w_expected}", model.weights()[0]);
+        assert!((model.bias() - b_expected).abs() < 1e-1, "b = {}, attendu {b_expected}", model.bias());
     }
 }
