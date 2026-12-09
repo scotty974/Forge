@@ -12,7 +12,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
-use crate::charts::{ConfusionChart, Icon, Logo, LossChart, Minimap, Play, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, KCurveChart, Logo, LossChart, Minimap, Play, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params};
 use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput};
@@ -773,6 +773,7 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Passes maximum", fmt::int(d.epochs)),
             ("Arrêt automatique", "non".into()),
         ],
+        BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
         BlockType::Evaluate => vec![("Mesures", "adaptées au modèle".into())],
     }
 }
@@ -806,7 +807,14 @@ fn training_sentence(m: &ModelOut) -> String {
             format!("Terminé après les {} passes prévues. Le modèle aurait peut-être pu progresser encore.", fmt::int(m.epochs))
         }
         crate::runner::StopReason::Manual => format!("Arrêté manuellement après {} passes.", fmt::int(m.epochs)),
-        crate::runner::StopReason::Direct => "Calcul direct, sans passes.".into(),
+        crate::runner::StopReason::Direct => match &m.neighbors {
+            Some(n) => format!(
+                "{} lignes mémorisées, sans passes : chaque prédiction suit le vote des {} plus proches.",
+                fmt::int(n.y.len()),
+                n.k
+            ),
+            None => "Calcul direct, sans passes.".into(),
+        },
     }
 }
 
@@ -822,7 +830,11 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
     let d = &app.draft;
     let has_draft = matches!(
         node.kind,
-        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::TrainTestSplit | BlockType::SelectTarget
+        BlockType::MultipleRegression
+            | BlockType::LogisticRegression
+            | BlockType::KNearestNeighbors
+            | BlockType::TrainTestSplit
+            | BlockType::SelectTarget
     );
     let mut body = column![muted(node.kind.description()), gap(12.0)].spacing(8);
 
@@ -923,6 +935,29 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
+        BlockType::KNearestNeighbors => {
+            let normalized = app
+                .graph
+                .input_link(node.id, ml::pipelines::block::X)
+                .is_some_and(|e| app.graph.kind(e.from) == Some(BlockType::Normalisation));
+            let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
+            body = body
+                .push(field("Réglages"))
+                .push(text("Nombre de voisins consultés").size(13).color(style::MUTED))
+                .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
+                .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
+                .push(
+                    text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Un nombre impair évite les égalités.")
+                        .size(12)
+                        .color(style::MUTED),
+                );
+            let hint = if normalized {
+                "Les colonnes sont à la même échelle : chacune pèse autant dans la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+            } else {
+                "Ajoutez « Normaliser » en amont : sans cela, les colonnes aux grandes valeurs dominent la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+            };
+            body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
+        }
         _ => {}
     }
     if let Some(e) = &d.error {
@@ -1013,10 +1048,13 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
         body = body.push(kv(metric_label(name), val(value)));
     }
     if let Some(m) = model {
-        body = body.push(kv("Passes", val(fmt::int(m.epochs))));
+        body = match &m.neighbors {
+            Some(n) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
+            None => body.push(kv("Passes", val(fmt::int(m.epochs)))),
+        };
     }
     body = body.push(gap(10.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 200.0));
-    if let Some(m) = model {
+    if let Some(m) = model.filter(|m| m.neighbors.is_none()) {
         body = body.push(gap(10.0)).push(field("Ce qui compte le plus")).push(weight_bars(m, false));
         let note = if m.scaling.is_some() { "Poids calculés sur des colonnes mises à la même échelle." } else { "Poids calculés sur les colonnes brutes." };
         body = body.push(text(note).size(12).color(style::MUTED));
@@ -1184,6 +1222,38 @@ fn shown(v: f32, classifier: bool, predicted: bool) -> String {
     }
 }
 
+/// Plus proches voisins : bonnes réponses selon le nombre de voisins, avec sa légende.
+fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
+    let c = e.k_curve.as_ref()?;
+    let best = c.test.iter().enumerate().fold(0, |b, (i, v)| if *v > c.test[b] { i } else { b });
+    let pct = |v: f32| format!("{} %", (v * 100.0).round());
+    let advice = match c.test.get(c.k.saturating_sub(1)) {
+        Some(&now) if best + 1 != c.k && c.test[best] - now >= 0.01 => format!(
+            "Avec {} voisins, le modèle atteindrait {} de bonnes réponses en vérification, contre {} avec {} aujourd'hui.",
+            best + 1,
+            pct(c.test[best]),
+            pct(now),
+            c.k
+        ),
+        Some(_) => format!("Avec {} voisins, le modèle est au mieux de ce que permettent ces données.", c.k),
+        None => format!("Courbe tracée de 1 à {} voisins.", c.test.len()),
+    };
+    Some(
+        column![
+            row![
+                text("Bonnes réponses selon le nombre de voisins").size(13).font(BOLD),
+                fill_x(),
+                muted("trait plein : vérification · pointillé : apprentissage").size(12)
+            ]
+            .align_y(Alignment::Center),
+            canvas(KCurveChart { train: &c.train, test: &c.test, k: c.k }).width(Fill).height(200),
+            text(advice).size(13).color(style::MUTED),
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
 fn results_page(app: &App) -> El<'_> {
     let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) else {
         let action = (!app.is_running()).then_some(("Entraîner", Message::Launch));
@@ -1235,14 +1305,35 @@ fn results_page(app: &App) -> El<'_> {
     }
 
     // ce qui compte le plus, et quelques prédictions
-    let weights = card(
-        column![
-            column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
-                .spacing(2),
-            weight_bars(m, true),
-        ]
-        .spacing(18),
-    );
+    let weights = match &m.neighbors {
+        Some(n) => card(
+            column![
+                column![section(format!("Comment le modèle décide {target}")), text("Par comparaison avec les lignes d'apprentissage").size(12).color(style::MUTED)]
+                    .spacing(2),
+                text(format!(
+                    "Pour une nouvelle ligne, le modèle cherche les {} lignes d'apprentissage qui lui ressemblent le plus, puis retient la réponse la plus fréquente parmi elles.",
+                    n.k
+                ))
+                .size(14),
+                knn_curve(e).unwrap_or_else(|| column![
+                    kv("Voisins consultés", val(n.k.to_string())),
+                    kv("Lignes mémorisées", val(fmt::int(n.y.len()))),
+                    kv("Colonnes comparées", val(m.features.len().to_string())),
+                ]
+                .spacing(6)
+                .into()),
+            ]
+            .spacing(18),
+        ),
+        None => card(
+            column![
+                column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
+                    .spacing(2),
+                weight_bars(m, true),
+            ]
+            .spacing(18),
+        ),
+    };
     let mut table = column![
         row![
             text("Ligne").size(12).color(style::MUTED).width(Fill),
@@ -1275,8 +1366,12 @@ fn results_page(app: &App) -> El<'_> {
     } else {
         m.stop.label().into()
     };
+    let first_stat = match &m.neighbors {
+        Some(n) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
+        None => stat_card("Passes", fmt::int(m.epochs), passes_sub),
+    };
     let stats = row![
-        stat_card("Passes", fmt::int(m.epochs), passes_sub),
+        first_stat,
         stat_card("Temps de calcul", fmt::duration_ms(m.duration), "sur cet ordinateur".into()),
         stat_card(
             "Données",
@@ -1328,8 +1423,14 @@ fn results_page(app: &App) -> El<'_> {
             column![row![section(prediction_title(e)), fill_x(), muted(hint).size(12)].align_y(Alignment::Center), prediction_chart(e, unit, 240.0)]
                 .spacing(12),
         );
-        let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
-        details = details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16));
+        details = match &m.neighbors {
+            // pas de passes ni de poids : la courbe d'erreur et les poids n'ont pas de sens
+            Some(_) => details.push(row![scatter, card(measures)].spacing(16)),
+            None => {
+                let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
+                details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16))
+            }
+        };
     }
 
     // historique des entraînements (maquette 11)

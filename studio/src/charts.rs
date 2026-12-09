@@ -71,6 +71,18 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
             });
             frame.stroke(&path, s);
         }
+        BlockType::KNearestNeighbors => {
+            // un point entouré de ses voisins
+            let near = Stroke::default().with_color(Color { a: 0.45, ..color }).with_width(1.0 * k);
+            frame.stroke(&Path::circle(c, 5.0 * k), near);
+            frame.fill(&Path::circle(c, 1.8 * k), color);
+            for (x, y) in [(-2.5, -3.0), (3.2, -1.5), (0.5, 3.6)] {
+                frame.fill(&Path::circle(p(x, y), 1.2 * k), color);
+            }
+            for (x, y) in [(-6.5, 4.5), (6.3, 5.0), (5.5, -5.5)] {
+                frame.stroke(&Path::circle(p(x, y), 1.1 * k), near);
+            }
+        }
         BlockType::Evaluate => {
             for (x, h) in [(-5.5, 4.0), (-1.25, 7.5), (3.0, 11.0)] {
                 frame.fill_rectangle(p(x, 5.5 - h), Size::new(2.6 * k, h * k), color);
@@ -366,6 +378,81 @@ impl<Message> canvas::Program<Message> for ConfusionChart {
                     ..Text::default()
                 });
             }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------- plus proches voisins : bonnes réponses selon k ----------
+
+/// Taux de bonnes réponses selon le nombre de voisins consultés : vérification en
+/// encre, apprentissage en pointillé discret, le k retenu marqué en cuivre.
+pub struct KCurveChart<'a> {
+    pub train: &'a [f32],
+    pub test: &'a [f32],
+    pub k: usize,
+}
+
+impl<Message> canvas::Program<Message> for KCurveChart<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let n = self.test.len().min(self.train.len());
+        if n == 0 {
+            return vec![frame.into_geometry()];
+        }
+        let plot = Rectangle::new(Point::new(44.0, 10.0), Size::new(bounds.width - 60.0, bounds.height - 40.0));
+
+        // axe y : pourcentages, par pas de 10 %, qui encadrent les deux courbes
+        let all = self.test[..n].iter().chain(&self.train[..n]);
+        let lo = (all.fold(1.0_f32, |a, v| a.min(*v)) * 10.0).floor().min(9.0) / 10.0;
+        let hi = 1.0_f32;
+        let to_y = |v: f32| plot.y + (1.0 - (v - lo) / (hi - lo)) * plot.height;
+        // axe x : k = 1 à gauche, k = n à droite
+        let to_x = |k: usize| plot.x + if n > 1 { (k - 1) as f32 / (n - 1) as f32 * plot.width } else { plot.width / 2.0 };
+
+        let grid = Stroke::default().with_color(style::LINE).with_width(1.0);
+        let ticks = ((hi - lo) * 10.0).round() as usize;
+        let every = ticks.div_ceil(5).max(1);
+        for t in (0..=ticks).step_by(every) {
+            let v = lo + t as f32 / 10.0;
+            let y = to_y(v);
+            frame.stroke(&Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)), grid);
+            frame.fill_text(small(format!("{} %", (v * 100.0).round()), Point::new(plot.x - 8.0, y), alignment::Horizontal::Right));
+        }
+        let step = nice_step(n as f32, 5.0) as usize;
+        let mut ks: Vec<usize> = std::iter::once(1).chain((step..=n).step_by(step.max(1))).collect();
+        ks.dedup();
+        for k in ks {
+            frame.fill_text(small(k.to_string(), Point::new(to_x(k), plot.y + plot.height + 14.0), alignment::Horizontal::Center));
+        }
+
+        // le k retenu
+        if (1..=n).contains(&self.k) {
+            let x = to_x(self.k);
+            let mut mark = Stroke::default().with_color(style::COPPER).with_width(1.5);
+            mark.line_dash = LineDash { segments: &[4.0, 4.0], offset: 0 };
+            frame.stroke(&Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)), mark);
+        }
+
+        let line = |values: &[f32]| {
+            Path::new(|b| {
+                b.move_to(Point::new(to_x(1), to_y(values[0])));
+                for (i, v) in values.iter().enumerate().skip(1) {
+                    b.line_to(Point::new(to_x(i + 1), to_y(*v)));
+                }
+            })
+        };
+        let mut faint = Stroke::default().with_color(Color { a: 0.4, ..style::INK }).with_width(1.5);
+        faint.line_dash = LineDash { segments: &[5.0, 4.0], offset: 0 };
+        frame.stroke(&line(&self.train[..n]), faint);
+        frame.stroke(&line(&self.test[..n]), Stroke::default().with_color(style::INK).with_width(2.0));
+
+        if (1..=n).contains(&self.k) {
+            let p = Point::new(to_x(self.k), to_y(self.test[self.k - 1]));
+            frame.fill(&Path::circle(p, 9.0), style::COPPER_SOFT);
+            frame.fill(&Path::circle(p, 5.0), style::COPPER);
         }
         vec![frame.into_geometry()]
     }

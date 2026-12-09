@@ -403,6 +403,7 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
                 ("arrêt auto".into(), if p.early_stop { "oui".into() } else { "non".into() }),
             ]
         }
+        BlockType::KNearestNeighbors => vec![("voisins".into(), p.k.to_string()), ("décision".into(), "vote".into())],
         BlockType::Evaluate => {
             let classifier = app
                 .graph

@@ -132,6 +132,7 @@ pub struct Draft {
     pub epochs: String,
     pub early_stop: bool,
     pub tol: String,
+    pub k: String,
     pub test_size: f32,
     pub shuffle: bool,
     pub target: Option<String>,
@@ -198,6 +199,7 @@ pub enum Message {
     DraftEpochs(String),
     DraftEarlyStop(bool),
     DraftTol(String),
+    DraftK(String),
     DraftTestSize(f32),
     DraftShuffle(bool),
     DraftTarget(String),
@@ -569,6 +571,7 @@ impl App {
             epochs: p.epochs.to_string(),
             early_stop: p.early_stop,
             tol: fmt::short(p.tol),
+            k: p.k.to_string(),
             test_size: p.test_size,
             shuffle: p.shuffle,
             target: (!p.target.is_empty()).then(|| p.target.clone()),
@@ -905,6 +908,7 @@ impl App {
             Message::DraftEpochs(s) => self.draft.epochs = s,
             Message::DraftEarlyStop(b) => self.draft.early_stop = b,
             Message::DraftTol(s) => self.draft.tol = s,
+            Message::DraftK(s) => self.draft.k = s,
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
             Message::DraftTarget(t) => self.draft.target = Some(t),
@@ -938,6 +942,13 @@ impl App {
                             }
                         }
                     }
+                    BlockType::KNearestNeighbors => match d.k.trim().parse::<usize>().ok().filter(|k| *k > 0) {
+                        Some(k) => node.params.k = k,
+                        None => {
+                            self.draft.error = Some("Valeur attendue : un nombre entier de voisins supérieur à 0 (ex. 5).".into());
+                            return Task::none();
+                        }
+                    },
                     BlockType::TrainTestSplit => {
                         node.params.test_size = d.test_size;
                         node.params.shuffle = d.shuffle;
@@ -1258,6 +1269,7 @@ impl App {
             "features": m.features,
             "weights": m.weights,
             "bias": m.bias,
+            "k": m.neighbors.as_ref().map(|n| n.k),
             "scaler": m.scaling.as_ref().map(|(mean, std)| serde_json::json!({ "mean": mean, "std": std })),
             "training": {
                 "epochs": m.epochs,
@@ -1299,15 +1311,23 @@ impl App {
                 s += &format!("- {name} (vérification) : {value}\n");
             }
         }
-        s += if m.is_classifier() {
-            "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
+        if let Some(n) = &m.neighbors {
+            s += &format!(
+                "\n## Plus proches voisins\n\nChaque prédiction est le vote majoritaire des {} lignes d'apprentissage les plus proches (distance euclidienne), parmi {} lignes mémorisées.\n",
+                n.k,
+                n.y.len()
+            );
         } else {
-            "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
-        };
-        for (f, w) in m.features.iter().zip(&m.weights) {
-            s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
+            s += if m.is_classifier() {
+                "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
+            } else {
+                "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
+            };
+            for (f, w) in m.features.iter().zip(&m.weights) {
+                s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
+            }
+            s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         }
-        s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         if !self.history.is_empty() {
             s += "\n## Historique des exécutions\n\n| Essai | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|\n";
             for (i, r) in self.history.iter().enumerate() {
