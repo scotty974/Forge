@@ -96,7 +96,7 @@ mod tests {
         let split = p.add_blocks(BlockKind::SplitTarget { target: "prix".to_string() });
         let tts = p.add_blocks(BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) });
         let scaler = p.add_blocks(BlockKind::StandardScale);
-        let reg = p.add_blocks(BlockKind::MultipleLinearRegression { lr: 0.005, epochs: 1_000, tol: None });
+        let reg = p.add_blocks(BlockKind::MultipleLinearRegression { lr: 0.005, epochs: 1_000, tol: None, alpha:0.0 });
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();

@@ -226,6 +226,7 @@ mod tests {
             lr: 0.005,
             epochs: 1_000,
             tol: None,
+            alpha:0.0
         });
         let eval = p.add_blocks(BlockKind::Evaluate);
 
