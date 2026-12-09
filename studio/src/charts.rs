@@ -49,7 +49,7 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
                 frame.fill(&Path::circle(p(x, y), 1.8 * k), color);
             }
         }
-        BlockType::SimpleRegression | BlockType::MultipleRegression => {
+        BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::RidgeRegression => {
             let path = Path::new(|b| {
                 b.move_to(p(-6.0, 4.5));
                 b.line_to(p(-2.0, 0.0));

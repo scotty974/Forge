@@ -132,6 +132,7 @@ pub struct Draft {
     pub epochs: String,
     pub early_stop: bool,
     pub tol: String,
+    pub alpha: String,
     pub k: String,
     pub test_size: f32,
     pub shuffle: bool,
@@ -205,6 +206,7 @@ pub enum Message {
     DraftEpochs(String),
     DraftEarlyStop(bool),
     DraftTol(String),
+    DraftAlpha(String),
     DraftK(String),
     DraftTestSize(f32),
     DraftShuffle(bool),
@@ -603,6 +605,7 @@ impl App {
             epochs: p.epochs.to_string(),
             early_stop: p.early_stop,
             tol: fmt::short(p.tol),
+            alpha: fmt::short(p.alpha),
             k: p.k.to_string(),
             test_size: p.test_size,
             shuffle: p.shuffle,
@@ -948,6 +951,7 @@ impl App {
             Message::DraftEpochs(s) => self.draft.epochs = s,
             Message::DraftEarlyStop(b) => self.draft.early_stop = b,
             Message::DraftTol(s) => self.draft.tol = s,
+            Message::DraftAlpha(s) => self.draft.alpha = s,
             Message::DraftK(s) => self.draft.k = s,
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
@@ -963,21 +967,27 @@ impl App {
                 let Some(node) = self.graph.node_mut(id) else { return Task::none() };
                 let before = node.params.clone();
                 match node.kind {
-                    BlockType::MultipleRegression | BlockType::LogisticRegression => {
+                    BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
+                        let ridge = node.kind == BlockType::RidgeRegression;
                         let lr = fmt::parse(&d.lr).filter(|v| *v > 0.0);
                         let epochs = d.epochs.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok().filter(|e| *e > 0);
                         let tol = fmt::parse(&d.tol).filter(|v| *v >= 0.0);
-                        match (lr, epochs, tol) {
-                            (Some(lr), Some(e), Some(t)) => {
+                        // la pénalité ne concerne que la ridge : ailleurs on garde la valeur actuelle
+                        let alpha = if ridge { fmt::parse(&d.alpha).filter(|v| *v >= 0.0) } else { Some(node.params.alpha) };
+                        match (lr, epochs, tol, alpha) {
+                            (Some(lr), Some(e), Some(t), Some(a)) => {
                                 node.params.lr = lr;
                                 node.params.epochs = e;
                                 node.params.early_stop = d.early_stop;
                                 node.params.tol = t;
+                                node.params.alpha = a;
                             }
                             _ => {
-                                self.draft.error = Some(
-                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into(),
-                                );
+                                self.draft.error = Some(if ridge {
+                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6), pénalité positive ou nulle (ex. 1).".into()
+                                } else {
+                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into()
+                                });
                                 return Task::none();
                             }
                         }

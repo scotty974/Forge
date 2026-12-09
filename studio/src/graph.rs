@@ -44,6 +44,7 @@ pub enum BlockType {
     Normalisation,
     SimpleRegression,
     MultipleRegression,
+    RidgeRegression,
     LogisticRegression,
     KNearestNeighbors,
     Evaluate,
@@ -56,13 +57,14 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 9] = [
+    pub const ALL: [BlockType; 10] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
         BlockType::TrainTestSplit,
         BlockType::Normalisation,
         BlockType::SimpleRegression,
         BlockType::MultipleRegression,
+        BlockType::RidgeRegression,
         BlockType::LogisticRegression,
         BlockType::KNearestNeighbors,
         BlockType::Evaluate,
@@ -77,6 +79,7 @@ impl BlockType {
             BlockType::Normalisation => "standard_scale",
             BlockType::SimpleRegression => "simple_linear_regression",
             BlockType::MultipleRegression => "multiple_linear_regression",
+            BlockType::RidgeRegression => "ridge_regression",
             BlockType::LogisticRegression => "logistic_regression",
             BlockType::KNearestNeighbors => "k_nearest_neighbors",
             BlockType::Evaluate => "evaluate",
@@ -95,6 +98,7 @@ impl BlockType {
             BlockType::Normalisation => "Normaliser",
             BlockType::SimpleRegression => "Régression simple",
             BlockType::MultipleRegression => "Régression multiple",
+            BlockType::RidgeRegression => "Régression ridge",
             BlockType::LogisticRegression => "Régression logistique",
             BlockType::KNearestNeighbors => "Plus proches voisins",
             BlockType::Evaluate => "Évaluer",
@@ -109,6 +113,7 @@ impl BlockType {
             BlockType::Normalisation => "Ramène toutes les colonnes à la même échelle pour un apprentissage plus rapide et plus stable.",
             BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
             BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. À placer après « Normaliser ».",
+            BlockType::RidgeRegression => "Comme la régression multiple, mais retient les poids trop grands pour éviter de coller aux données d'apprentissage. À placer après « Normaliser ».",
             BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
             BlockType::KNearestNeighbors => "Prédit une réponse oui ou non (colonne à 0 ou 1) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
             BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
@@ -121,6 +126,7 @@ impl BlockType {
             BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
+            | BlockType::RidgeRegression
             | BlockType::LogisticRegression
             | BlockType::KNearestNeighbors => Category::Model,
             BlockType::Evaluate => Category::Eval,
@@ -133,7 +139,7 @@ impl BlockType {
 
     /// Modèle entraîné par descente de gradient (learning rate, epochs, tolérance).
     pub fn is_iterative(self) -> bool {
-        matches!(self, BlockType::MultipleRegression | BlockType::LogisticRegression)
+        matches!(self, BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression)
     }
 
     /// Modèle de classification : prédit une classe 0 ou 1.
@@ -174,6 +180,8 @@ pub struct Params {
     pub epochs: usize,
     pub early_stop: bool,
     pub tol: f32,
+    // Régression ridge : force de la pénalité sur les poids
+    pub alpha: f32,
     // Plus proches voisins
     pub k: usize,
 }
@@ -190,6 +198,7 @@ impl Default for Params {
             epochs: 1_000,
             early_stop: false,
             tol: 1e-6,
+            alpha: 1.0,
             k: 5,
         }
     }
@@ -224,6 +233,13 @@ impl Params {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
+                alpha: 0.0,
+            },
+            BlockType::RidgeRegression => BlockKind::MultipleLinearRegression {
+                lr: self.lr,
+                epochs: self.epochs,
+                tol: self.tol(),
+                alpha: self.alpha,
             },
             BlockType::LogisticRegression => BlockKind::LogisticRegression {
                 lr: self.lr,
@@ -249,6 +265,7 @@ pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
         BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors => 2,
         BlockType::MultipleRegression | BlockType::LogisticRegression => 3,
+        BlockType::RidgeRegression => 4,
         _ => 1,
     }
 }
