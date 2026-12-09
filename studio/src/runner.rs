@@ -132,7 +132,7 @@ pub struct Neighbors {
 
 impl Neighbors {
     /// Part de « oui » parmi les k lignes les plus proches.
-    fn vote(&self, row: &[f32]) -> f32 {
+    pub fn vote(&self, row: &[f32]) -> f32 {
         let mut d: Vec<(f32, f32)> = self
             .x
             .iter()
@@ -254,6 +254,8 @@ pub struct KCurve {
     pub k: usize,
     pub train: Vec<f32>,
     pub test: Vec<f32>,
+    /// Lignes de vérification, dans l'espace d'entrée du modèle (pour le plan des classes).
+    pub x_test: Vec<Vec<f32>>,
 }
 
 /// Au plus ce nombre de lignes interrogées par courbe : le calcul reste rapide.
@@ -575,6 +577,7 @@ fn run_inner(
                             k: m.params.k,
                             train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max),
                             test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max),
+                            x_test: x_test.to_vec(),
                         })
                     }
                     _ => None,

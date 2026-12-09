@@ -7,6 +7,7 @@ use iced::{Color, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, alig
 
 use crate::fmt;
 use crate::graph::{BlockType, Graph};
+use crate::runner::Neighbors;
 use crate::style;
 
 // ---------- icônes de blocs ----------
@@ -456,6 +457,153 @@ impl<Message> canvas::Program<Message> for KCurveChart<'_> {
         }
         vec![frame.into_geometry()]
     }
+}
+
+// ---------- plus proches voisins : les classes sur un plan ----------
+
+/// Les lignes placées sur deux colonnes (abscisse, ordonnée) : le fond montre la
+/// décision du modèle sur ce plan, les autres colonnes tenues à leur moyenne ;
+/// les points de vérification portent leur classe réelle, cerclés s'ils sont mal prédits.
+pub struct KnnPlaneChart<'a> {
+    pub neighbors: &'a Neighbors,
+    pub x_test: &'a [Vec<f32>],
+    pub y_true: &'a [f32],
+    pub y_pred: &'a [f32],
+    /// Colonnes affichées (indices dans l'espace d'entrée du modèle).
+    pub axes: (usize, usize),
+    pub names: (&'a str, &'a str),
+    /// Moyennes et écarts-types : graduations en valeurs brutes.
+    pub scaling: Option<&'a (Vec<f32>, Vec<f32>)>,
+}
+
+/// Le fond (régions de décision) coûte cher : il est gardé tant que le modèle et
+/// les axes ne changent pas.
+#[derive(Default)]
+pub struct PlaneCache {
+    regions: canvas::Cache,
+    key: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
+}
+
+/// Classe « non » : encre ; classe « oui » : cuivre.
+fn class_color(yes: bool) -> Color {
+    if yes { style::COPPER } else { style::INK }
+}
+
+impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
+    type State = PlaneCache;
+
+    fn draw(&self, state: &PlaneCache, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let (ax, ay) = self.axes;
+        let n = self.neighbors;
+        let dims = n.x.first().map_or(0, Vec::len);
+        if ax >= dims || ay >= dims || n.x.is_empty() {
+            return vec![];
+        }
+        let plot = Rectangle::new(Point::new(52.0, 22.0), Size::new(bounds.width - 64.0, bounds.height - 64.0));
+
+        // étendue de chaque axe : toutes les lignes, avec une petite marge
+        let range = |i: usize| {
+            let (lo, hi) = n.x.iter().chain(self.x_test).fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[i]), b.max(r[i])));
+            let pad = ((hi - lo) * 0.06).max(1e-3);
+            (lo - pad, hi + pad)
+        };
+        let (x0, x1) = range(ax);
+        let (y0, y1) = range(ay);
+        let to_p = |x: f32, y: f32| {
+            Point::new(plot.x + (x - x0) / (x1 - x0) * plot.width, plot.y + (1.0 - (y - y0) / (y1 - y0)) * plot.height)
+        };
+
+        // fond : vote des voisins sur une grille, les autres colonnes à leur moyenne
+        let key = (n.x.as_ptr() as usize, n.k, ax, ay);
+        if state.key.get() != Some(key) {
+            state.regions.clear();
+            state.key.set(Some(key));
+        }
+        let regions = state.regions.draw(renderer, bounds.size(), |frame| {
+            let mut base = vec![0.0_f32; dims];
+            for r in &n.x {
+                for (b, v) in base.iter_mut().zip(r) {
+                    *b += v / n.x.len() as f32;
+                }
+            }
+            let cell = 8.0;
+            let cols = (plot.width / cell).ceil() as usize;
+            let rows = (plot.height / cell).ceil() as usize;
+            let mut d: Vec<(f32, bool)> = Vec::with_capacity(n.x.len());
+            for j in 0..rows {
+                for i in 0..cols {
+                    let mut q = base.clone();
+                    q[ax] = x0 + (i as f32 + 0.5) * cell / plot.width * (x1 - x0);
+                    q[ay] = y1 - (j as f32 + 0.5) * cell / plot.height * (y1 - y0);
+                    let share = vote_share(n, &q, &mut d);
+                    let yes = share > 0.5;
+                    // plus le vote est net, plus la teinte est franche
+                    let sure = ((share - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                    let alpha = if yes { 0.08 + 0.14 * sure } else { 0.03 + 0.07 * sure };
+                    let tl = Point::new(plot.x + i as f32 * cell, plot.y + j as f32 * cell);
+                    let size = Size::new(cell.min(plot.x + plot.width - tl.x), cell.min(plot.y + plot.height - tl.y));
+                    frame.fill_rectangle(tl, size, Color { a: alpha, ..class_color(yes) });
+                }
+            }
+        });
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        // axes et graduations, en valeurs brutes
+        let axis = Stroke::default().with_color(style::LINE).with_width(1.0);
+        let bottom = plot.y + plot.height;
+        frame.stroke(&Path::line(Point::new(plot.x, plot.y), Point::new(plot.x, bottom)), axis);
+        frame.stroke(&Path::line(Point::new(plot.x, bottom), Point::new(plot.x + plot.width, bottom)), axis);
+        let raw = |i: usize, v: f32| match self.scaling {
+            Some((mean, std)) => v * std[i] + mean[i],
+            None => v,
+        };
+        let tick = |v: f32| fmt::num(v, if v.abs() >= 100.0 { 0 } else if v.abs() >= 10.0 { 1 } else { 2 });
+        for t in [0.0_f32, 0.5, 1.0] {
+            let vx = x0 + t * (x1 - x0);
+            let px = to_p(vx, y0).x;
+            frame.stroke(&Path::line(Point::new(px, bottom), Point::new(px, bottom + 4.0)), axis);
+            frame.fill_text(small(tick(raw(ax, vx)), Point::new(px, bottom + 14.0), alignment::Horizontal::Center));
+            let vy = y0 + t * (y1 - y0);
+            let py = to_p(x0, vy).y;
+            frame.stroke(&Path::line(Point::new(plot.x - 4.0, py), Point::new(plot.x, py)), axis);
+            frame.fill_text(small(tick(raw(ay, vy)), Point::new(plot.x - 8.0, py), alignment::Horizontal::Right));
+        }
+        let name = |s: &str, p: Point, a| Text { color: style::INK, ..small(s.to_string(), p, a) };
+        frame.fill_text(name(self.names.1, Point::new(plot.x, plot.y - 12.0), alignment::Horizontal::Left));
+        frame.fill_text(name(self.names.0, Point::new(plot.x + plot.width, bottom + 34.0), alignment::Horizontal::Right));
+
+        // lignes d'apprentissage : petites et discrètes
+        let step = (n.x.len() / 600).max(1);
+        for (r, y) in n.x.iter().zip(&n.y).step_by(step) {
+            frame.fill(&Path::circle(to_p(r[ax], r[ay]), 2.0), Color { a: 0.28, ..class_color(*y >= 0.5) });
+        }
+        // lignes de vérification : classe réelle, cerclées si le modèle se trompe
+        let ring = Stroke::default().with_color(style::WHITE).with_width(2.0);
+        let miss = Stroke::default().with_color(style::INK).with_width(1.5);
+        let step = (self.x_test.len() / 600).max(1);
+        for ((r, t), p) in self.x_test.iter().zip(self.y_true).zip(self.y_pred).step_by(step) {
+            let c = to_p(r[ax], r[ay]);
+            let truth = *t >= 0.5;
+            frame.fill(&Path::circle(c, 4.0), class_color(truth));
+            frame.stroke(&Path::circle(c, 4.0), ring);
+            if truth != (*p >= 0.5) {
+                frame.stroke(&Path::circle(c, 7.5), miss);
+            }
+        }
+        vec![regions, frame.into_geometry()]
+    }
+}
+
+/// Part de « oui » parmi les k plus proches de `q` (même règle que le modèle),
+/// avec une sélection partielle plutôt qu'un tri complet : le fond reste rapide.
+fn vote_share(n: &Neighbors, q: &[f32], d: &mut Vec<(f32, bool)>) -> f32 {
+    d.clear();
+    d.extend(n.x.iter().zip(&n.y).map(|(r, &y)| (r.iter().zip(q).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), y >= 0.5)));
+    let k = n.k.min(d.len()).max(1);
+    if k < d.len() {
+        d.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+    }
+    d[..k].iter().filter(|(_, yes)| *yes).count() as f32 / k as f32
 }
 
 // ---------- mini-carte ----------

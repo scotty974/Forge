@@ -230,6 +230,8 @@ pub enum Message {
     CloseRunPanel,
     // résultats
     ToggleDetails,
+    KnnAxisX(String),
+    KnnAxisY(String),
     PredictInput(usize, String),
     Predict,
     ExportModel,
@@ -292,6 +294,8 @@ pub struct App {
     pub trained_at: Option<std::time::Instant>,
     /// Page Résultats : les détails techniques (courbes, mesures) sont dépliés.
     pub show_details: bool,
+    /// Plus proches voisins : colonnes en abscisse et en ordonnée du plan des classes.
+    pub knn_axes: (usize, usize),
 }
 
 impl App {
@@ -365,6 +369,7 @@ impl App {
             unsaved: false,
             trained_at: None,
             show_details: false,
+            knn_axes: (0, 1),
         }
     }
 
@@ -1095,6 +1100,16 @@ impl App {
             Message::Run(event) => self.on_run_event(event),
             Message::CloseRunPanel => self.run_panel = false,
             Message::ToggleDetails => self.show_details = !self.show_details,
+            Message::KnnAxisX(name) => {
+                if let Some(i) = self.model_out().and_then(|m| m.features.iter().position(|f| *f == name)) {
+                    self.knn_axes.0 = i;
+                }
+            }
+            Message::KnnAxisY(name) => {
+                if let Some(i) = self.model_out().and_then(|m| m.features.iter().position(|f| *f == name)) {
+                    self.knn_axes.1 = i;
+                }
+            }
 
             // ---------- résultats ----------
             Message::PredictInput(i, s) => {

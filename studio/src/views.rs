@@ -12,7 +12,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
-use crate::charts::{ConfusionChart, Icon, KCurveChart, Logo, LossChart, Minimap, Play, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params};
 use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput};
@@ -1222,6 +1222,69 @@ fn shown(v: f32, classifier: bool, predicted: bool) -> String {
     }
 }
 
+/// Plus proches voisins : les classes placées sur deux colonnes au choix.
+fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
+    let n = m.neighbors.as_ref()?;
+    let c = e.k_curve.as_ref()?;
+    let dims = m.features.len();
+    if dims < 2 || c.x_test.len() != e.y_true.len() {
+        return None;
+    }
+    let (mut ax, mut ay) = app.knn_axes;
+    if ax >= dims {
+        ax = 0;
+    }
+    if ay >= dims || ay == ax {
+        ay = if ax == 0 { 1 } else { 0 };
+    }
+    let pick = |label: &'static str, i: usize, on: fn(String) -> Message| {
+        column![
+            text(label).size(12).color(style::MUTED),
+            pick_list(m.features.clone(), Some(m.features[i].clone()), on).padding([6, 10]).text_size(13).style(style::select),
+        ]
+        .spacing(4)
+    };
+    let swatch = |color: Color| container(Space::new().width(10).height(10)).style(style::rounded_fill(color, 5.0));
+    let legend = row![
+        swatch(style::INK),
+        muted("non").size(12),
+        swatch(style::COPPER),
+        muted("oui").size(12),
+        container(Space::new().width(12).height(12)).style(|_| container::Style {
+            border: iced::Border { color: style::INK, width: 1.5, radius: 6.0.into() },
+            ..container::Style::default()
+        }),
+        muted("mal prédit").size(12),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let note = if dims > 2 {
+        "Fond : la réponse du modèle en chaque point du plan, les autres colonnes tenues à leur moyenne. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+    } else {
+        "Fond : la réponse du modèle en chaque point du plan. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+    };
+    Some(
+        column![
+            row![text("Les classes sur deux colonnes").size(13).font(BOLD), fill_x(), legend].align_y(Alignment::Center),
+            row![pick("Abscisse", ax, Message::KnnAxisX), pick("Ordonnée", ay, Message::KnnAxisY)].spacing(12),
+            canvas(KnnPlaneChart {
+                neighbors: n,
+                x_test: &c.x_test,
+                y_true: &e.y_true,
+                y_pred: &e.y_pred,
+                axes: (ax, ay),
+                names: (&m.features[ax], &m.features[ay]),
+                scaling: m.scaling.as_ref(),
+            })
+            .width(Fill)
+            .height(320),
+            text(note).size(12).color(style::MUTED),
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
 /// Plus proches voisins : bonnes réponses selon le nombre de voisins, avec sa légende.
 fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     let c = e.k_curve.as_ref()?;
@@ -1409,6 +1472,7 @@ fn results_page(app: &App) -> El<'_> {
                     n.k
                 ))
                 .size(14),
+                knn_plane(app, m, e).unwrap_or_else(|| Space::new().into()),
                 knn_curve(e).unwrap_or_else(|| column![
                     kv("Voisins consultés", val(n.k.to_string())),
                     kv("Lignes mémorisées", val(fmt::int(n.y.len()))),
