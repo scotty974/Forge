@@ -4,7 +4,7 @@
 
 ### Machine learning from scratch, written in Rust
 
-*Common ML algorithms built by hand, measured against scikit-learn, and trainable without writing a line of code in Forge Studio.*
+*Common ML algorithms built by hand, measured against scikit-learn, and trainable without writing a line of code in Forge Lab.*
 
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-benchmark-3776AB?logo=python&logoColor=white)
@@ -14,7 +14,7 @@
 
 [Why Rust?](#-why-rust) •
 [Features](#-features) •
-[Forge Studio](#-forge-studio) •
+[Forge Lab](#-forge-lab) •
 [Quick start](#-quick-start) •
 [Usage](#-usage) •
 [Benchmark](#-rust-vs-python-benchmark) •
@@ -36,7 +36,7 @@ The project has three goals:
 1. **Learn by building.** Understand what `fit` and `predict` actually do under the hood.
 2. **Measure Rust in practice.** A twin pipeline in Python / scikit-learn runs the same steps on
    the same data, and both sides export comparable benchmark reports (time, heap, RSS).
-3. **Make it usable by anyone.** **Forge Studio**, a desktop app, lets you build a pipeline by
+3. **Make it usable by anyone.** **Forge Lab**, a desktop app, lets you build a pipeline by
    wiring blocks together, train it and read the results without writing code.
 
 ## 🦀 Why Rust?
@@ -59,32 +59,33 @@ machine learning?**
 | Module | What's inside |
 |---|---|
 | 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
-| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `name`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` helpers |
+| 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
+| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🧪 **`preprocessing`** | `StandardScaler` (z-score, fitted on train only) |
 | 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target` · per-column statistics with `describe` |
-| 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance |
-| 📏 **`metrics`** | MSE · RMSE · MAE · R² |
+| 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
+| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · Euclidean distance |
 | 📊 **`plot`** | Loss curve (log scale) and *true vs predicted* scatter plot, rendered with `plotters` |
 | ⏱️ **`bench`** | Per-phase timing, a tracking global allocator for heap peaks, RSS sampling, JSON export |
 | 🚨 **`error`** | A single `ForgeError` enum: no panics, every failure comes back as a `Result` |
 
-## 🖱️ Forge Studio
+## 🖱️ Forge Lab
 
-**Forge Studio** (`studio/`) is a native desktop app built with [Iced](https://iced.rs) on top of
-the `pipelines` module. You draw the pipeline as a graph of blocks; Studio compiles it 1:1 into an
-engine `Pipeline` and runs it on a background thread.
+**Forge Lab** (in `studio/`, crate `forge-studio`) is a native desktop app built with
+[Iced](https://iced.rs) on top of the `pipelines` module. You draw the pipeline as a graph of
+blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a background thread.
 
 > [!NOTE]
-> The interface is in French.
+> The interface is in French. Everything is computed locally: your data never leaves your machine.
 
 ### Three pages
 
 | Page | What it does |
 |---|---|
-| 🧩 **Éditeur** | Infinite canvas with pan, zoom, fit-to-view and a minimap. A searchable block library on the left, an inspector on the right for the selected block's settings. |
-| 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and toggle which features to use. |
-| ▶️ **Exécutions** | Results of the last run: R² on test and train (with an overfitting hint), MAE, epochs and stop reason, loss curve, *true vs predicted* plot, per-feature weights, and a history table comparing runs (learning rate, scaling, epochs, R², MAE). |
+| 🧩 **Éditeur** | Infinite canvas with pan, zoom, fit-to-view and a minimap. A searchable block library on the left, and an inspector on the right for the selected block's settings. |
+| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R² and MAE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1 and a confusion matrix. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
+| 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and choose which features to use. |
 
 ### Blocks
 
@@ -92,29 +93,42 @@ engine `Pipeline` and runs it on a background thread.
 |---|---|---|
 | **Charger CSV** | Data | → `dataset` |
 | **Choisir la cible** | Data | `dataset` → `x`, `y` |
-| **Train / test split** | Preparation | `x`, `y` → `x_train`, `x_test`, `y_train`, `y_test` |
-| **Normalisation** | Preparation | `x_train`, `x_test` → scaled `x_train`, `x_test` |
+| **Séparer** (train / test split) | Preparation | `x`, `y` → `x_train`, `x_test`, `y_train`, `y_test` |
+| **Normaliser** (standard scaler) | Preparation | `x_train`, `x_test` → scaled `x_train`, `x_test` |
 | **Régression simple** | Model | `x`, `y` → `model` |
 | **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping) |
-| **Évaluer** | Evaluation | `model`, `x`, `y` → `report` |
+| **Régression logistique** | Model | `x`, `y` → `model` (0/1 target; learning rate, epochs, optional early stopping) |
+| **Plus proches voisins** | Model | `x`, `y` → `model` (0/1 target; number of neighbours *k*) |
+| **Évaluer** | Result | `model`, `x`, `y` → `report` |
 
 Ports are read straight from the engine, so the GUI and the library can't drift apart. Wires are
-colour-coded by type: while you drag a link, inputs of the wrong type are greyed out, and links
+colour-coded by type. While you drag a link, inputs of the wrong type are greyed out, and links
 that would create a cycle are refused.
+
+### Compare models
+
+Add several model blocks to the same pipeline, each with its own **Évaluer** block. They all train
+on the same split, and **Résultats** opens with a comparison table: main score, second metric,
+train score and training time for each model. Click a row to see that model's details. The run
+history below it compares your successive runs.
 
 ### Workflow
 
 1. **Load a CSV**: file picker, drag and drop onto the window, a recent file, or another CSV from
    the same folder (one click, no dialog).
 2. **Wire the blocks** and tune them in the inspector (test ratio, shuffle, learning rate on a
-   log-scale slider, epochs, tolerance).
+   log-scale slider, epochs, tolerance, *k*).
 3. **Run** with `Ctrl ↵`. Each block lights up as it runs, the journal logs every step, and the
    loss curve updates live. Training can be **paused**, **stopped** (the rest of the pipeline
    still runs on the model trained so far) or the whole run **cancelled**.
-4. **Read the results**: R², MAE, *true vs predicted* scatter plot, and a form to predict a value
-   from your own inputs.
-5. **Export** the trained model (`modele.json`: weights, bias, scaler parameters, evaluation) or a
-   Markdown report (`rapport.md`), or copy the report to the clipboard.
+4. **Read the results** and try a prediction on your own inputs. For a classifier this gives the
+   probability of *yes*.
+5. **Save the project** (`Ctrl S`) as a `.forge` file: blocks, settings, positions and wires, as
+   JSON. CSV paths under the project folder are stored relative to it, so the folder can be moved.
+   Run results are not saved.
+6. **Export** the trained model (`modele.json`: model type, target, features, weights and bias or
+   *k*, scaler parameters, training info, evaluation) or a Markdown report (`rapport.md`), or copy
+   the report to the clipboard.
 
 Because the library returns a `ForgeError` instead of panicking, errors show up as readable
 messages (for example *"Line 12, Column 3: value abc is not a number"*) instead of a crash.
@@ -124,6 +138,9 @@ messages (for example *"Line 12, Column 3: value abc is not a number"*) instead 
 | Key | Action |
 |---|---|
 | `Ctrl ↵` | Run the pipeline |
+| `Ctrl S` | Save the project |
+| `Ctrl Shift S` | Save the project as… |
+| `Ctrl O` | Open a project |
 | `/` | Search the block library |
 | `Suppr` / `Delete` | Remove the selected block |
 | `↵` | Add the block highlighted in the library |
@@ -131,11 +148,12 @@ messages (for example *"Line 12, Column 3: value abc is not a number"*) instead 
 
 ```mermaid
 flowchart LR
-    U([👤 User]) -->|draws blocks & wires| S[🖱️ Forge Studio]
+    U([👤 User]) -->|draws blocks & wires| S[🖱️ Forge Lab]
     S -->|compiles to Pipeline| E[🔗 pipelines::executor]
     E -->|ExecEvent: started / epoch / finished| S
-    E -->|model, report| S
+    E -->|models, reports| S
     S -->|pause · stop · cancel| E
+    S <-->|.forge project| F[(💾 disk)]
 ```
 
 ## 🚀 Quick start
@@ -150,18 +168,19 @@ git clone https://github.com/scotty974/Forge.git
 cd Forge
 ```
 
-### Launch Forge Studio
+### Launch Forge Lab
 
 ```bash
 cd studio
 cargo run --release
 ```
 
-The app opens on an empty canvas. Drop a CSV on it, or add a **Charger CSV** block to get started.
+The app opens on an empty canvas. Drop a CSV on it, add a **Charger CSV** block, or open a saved
+`.forge` project (`Ctrl O`) to get started.
 
 > [!TIP]
 > In debug builds the dependencies (the `ml` engine, Iced, wgpu) are still compiled with
-> optimisations, so `cargo run` stays responsive while only Studio itself recompiles quickly.
+> optimisations, so `cargo run` stays responsive while only the app itself recompiles quickly.
 > On Windows the build embeds the app icon in the executable.
 
 ### Run the library demo
@@ -193,12 +212,12 @@ The crate is named `ml`. There are two ways to use it.
 
 ### As a block pipeline
 
-This is what Forge Studio runs under the hood. Blocks are connected port to port, and the types
+This is what Forge Lab runs under the hood. Blocks are connected port to port, and the types
 are checked when you connect them:
 
 ```rust
 use ml::{
-    model::callback::Control,
+    model::{callback::Control, evaluate::EvaluationReport},
     pipelines::{
         block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN},
         executor::{execute_with_events, ExecEvent},
@@ -235,11 +254,17 @@ let outputs = execute_with_events(&p, &mut |event| {
     Control::Continue // Stop on an Epoch ends training; Stop on BlockStarted cancels the run
 })?;
 
-let report = outputs[&(eval, REPORT.to_string())].as_report()?;
-println!("R² = {:.4}, MAE = {:.4}", report.r2, report.mae);
+// The report matches the model's task
+match outputs[&(eval, REPORT.to_string())].as_report()? {
+    EvaluationReport::Regression { r2, mae, .. } => println!("R² = {r2:.4}, MAE = {mae:.4}"),
+    EvaluationReport::Classification { accuracy, f1, .. } => println!("accuracy = {accuracy:.4}, F1 = {f1:.4}"),
+}
 ```
 
-Use `execute(&p)` when you don't need the events.
+Use `execute(&p)` when you don't need the events. To train a classifier instead, swap the model
+block for `BlockKind::LogisticRegression { lr, epochs, tol }` or `BlockKind::KNearestNeighbors { k }`
+and point `SplitTarget` at a 0/1 column. A pipeline can hold several model blocks, each with its
+own `Evaluate` block, to compare them on the same split.
 
 ### As plain functions
 
@@ -247,7 +272,7 @@ Use `execute(&p)` when you don't need the events.
 use ml::{
     input_treat::loader::load_csv,
     linear::multiple_linear::MultipleLinearRegression,
-    model::{callback::Control, evaluate::evaluate, model::Model},
+    model::{callback::Control, evaluate::{evaluate, EvaluationReport}, model::Model},
     preprocessing::scaler::StandardScaler,
     utils::split::train_test_split,
 };
@@ -276,8 +301,9 @@ fn main() -> Result<(), ml::error::error::ForgeError> {
     })?;
 
     // 5. Evaluate
-    let report = evaluate(&model, &x_test, &y_test)?;
-    println!("{} → R² = {:.4}, MAE = {:.4}", model.name(), report.r2, report.mae);
+    if let EvaluationReport::Regression { r2, mae, .. } = evaluate(&model, &x_test, &y_test)? {
+        println!("{} → R² = {r2:.4}, MAE = {mae:.4}", model.name());
+    }
     Ok(())
 }
 ```
@@ -295,8 +321,32 @@ let mut models: Vec<Box<dyn Model>> = vec![
 ];
 
 for model in models.iter_mut() {
-    let report = train_evaluate(model.as_mut(), &x_train, &y_train, &x_test, &y_test)?;
-    println!("{:<30} R² = {:.4}", model.name(), report.r2);
+    if let EvaluationReport::Regression { r2, .. } =
+        train_evaluate(model.as_mut(), &x_train, &y_train, &x_test, &y_test)?
+    {
+        println!("{:<30} R² = {r2:.4}", model.name());
+    }
+}
+```
+
+Classifiers work the same way on a 0/1 target. `evaluate` reads `model.task()` and returns
+classification metrics:
+
+```rust
+use ml::classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression};
+
+// e.g. the Pima diabetes dataset, `Outcome` is 0 or 1 (scale x first, as above)
+let mut models: Vec<Box<dyn Model>> = vec![
+    Box::new(LogisticRegression::new(0.1, 10_000).with_tolerance(1e-6)),
+    Box::new(KNearestNeighbors::new(5)),
+];
+
+for model in models.iter_mut() {
+    if let EvaluationReport::Classification { accuracy, precision, recall, f1, .. } =
+        train_evaluate(model.as_mut(), &x_train, &y_train, &x_test, &y_test)?
+    {
+        println!("{:<20} acc {accuracy:.3} · P {precision:.3} · R {recall:.3} · F1 {f1:.3}", model.name());
+    }
 }
 ```
 
@@ -371,26 +421,31 @@ Forge/
 │   └── src/
 │       ├── main.rs           demo: real estate pipeline built from blocks
 │       ├── linear/           simple & multiple linear regression
+│       ├── classification/   logistic regression, k-nearest neighbors
 │       ├── model/            Model trait, callbacks, evaluation
 │       ├── pipelines/        blocks, values, graph, validation, executor
 │       ├── preprocessing/    StandardScaler
 │       ├── input_treat/      CSV loader, Dataset, column statistics
-│       ├── utils/            split, shuffle, statistics
-│       ├── metrics/          MSE, RMSE, MAE, R²
+│       ├── utils/            split, shuffle, statistics, sigmoid
+│       ├── metrics/          MSE, RMSE, MAE, R² · confusion matrix, accuracy,
+│       │                     precision, recall, F1, distance
 │       ├── plot/             loss & prediction charts
 │       ├── bench/            timer, tracking allocator, JSON report
 │       └── error/            ForgeError
-├── studio/                   🖱️ Forge Studio, desktop app (Iced)
+├── studio/                   🖱️ Forge Lab, desktop app (Iced)
 │   ├── build.rs              generates the icon, embeds it in the Windows .exe
+│   ├── assets/fonts/         Inter (bundled UI font)
 │   └── src/
 │       ├── main.rs           app state, messages, update loop
 │       ├── views.rs          pages, library, inspector, results panels
 │       ├── editor.rs         canvas: drag, pan, zoom, wiring
 │       ├── graph.rs          visual blocks mapped onto engine blocks
 │       ├── runner.rs         compiles the graph and runs it on a thread
-│       ├── charts.rs         loss curve, scatter plot, minimap, icons
-│       ├── files.rs          recent files & neighbouring CSVs
-│       ├── style.rs · fmt.rs · icon.rs
+│       ├── project.rs        .forge project files (save / open)
+│       ├── charts.rs         loss curve, scatter, confusion matrix, kNN plane
+│       │                     & k curve, minimap, logo, icons
+│       ├── files.rs          recent CSVs & projects, neighbouring CSVs
+│       ├── style.rs · fmt.rs · icon.rs   look & feel, number formatting, app icon
 │       └── shots.rs          scripted screenshots (debug only)
 ├── python/                   🐍 scikit-learn twin pipeline
 │   ├── main.py
@@ -405,18 +460,18 @@ Forge/
 ```mermaid
 flowchart LR
     A[📂 Charger CSV] -->|dataset| B[Choisir la cible]
-    B -->|x, y| C[Train / test split]
-    C -->|x_train, x_test| D[Normalisation]
-    D -->|x_train| E[Régression]
+    B -->|x, y| C[Séparer]
+    C -->|x_train, x_test| D[Normaliser]
+    D -->|x_train| E[Modèle: régression,<br/>logistique ou kNN]
     C -->|y_train| E
     E -->|model| F[Évaluer]
     D -->|x_test| F
     C -->|y_test| F
-    F -->|report| G[📏 R² / MAE]
+    F -->|report| G[📏 R² / MAE<br/>or accuracy / F1]
 ```
 
 <details>
-<summary><b>Scripted screenshots of Studio</b></summary>
+<summary><b>Scripted screenshots of Forge Lab</b></summary>
 
 <br>
 
@@ -441,13 +496,15 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] CSV loader with separator detection, a `Dataset` type and column statistics
 - [x] Rust vs Python benchmark
 - [x] Block pipeline engine (typed ports, validation, executor with events)
-- [x] 🖱️ **Forge Studio**: build, run and evaluate pipelines with clicks
+- [x] 🖱️ **Forge Lab**: build, run and evaluate pipelines with clicks
 - [x] Live loss curve, pause / stop / cancel, model and report export
-- [ ] Save and reopen a Studio project
+- [x] Save and reopen a project (`.forge`)
+- [x] Logistic regression & classification metrics (confusion matrix, accuracy, precision, recall, F1)
+- [x] k-Nearest Neighbors
+- [x] Compare several models on the same split
 - [ ] Load an exported model back for prediction
-- [ ] Logistic regression & classification metrics
+- [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)
-- [ ] k-Nearest Neighbors
 - [ ] k-Means clustering
 - [ ] Decision trees
 - [ ] Parallel training with `rayon`
