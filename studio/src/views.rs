@@ -1254,6 +1254,97 @@ fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     )
 }
 
+/// Nom d'un modèle dans la comparaison, avec le réglage qui le distingue.
+fn model_label(app: &App, id: usize) -> String {
+    let Some(n) = app.graph.node(id) else { return "Modèle".into() };
+    let title = n.kind.title();
+    if n.kind == BlockType::KNearestNeighbors {
+        format!("{title} · k = {}", n.params.k)
+    } else if n.kind.is_iterative() {
+        format!("{title} · vitesse {}", fmt::short(n.params.lr))
+    } else {
+        title.to_string()
+    }
+}
+
+/// Comparaison des modèles entraînés ensemble, quand il y en a plusieurs.
+fn comparison<'a>(app: &'a App) -> Option<El<'a>> {
+    let models = app.compared();
+    if models.len() < 2 {
+        return None;
+    }
+    let active = app.model_id();
+    let same_task = models.iter().all(|(_, m, _)| m.is_classifier() == models[0].1.is_classifier());
+    let same_rows = models.iter().all(|(_, _, e)| e.y_true == models[0].2.y_true);
+    let best = models
+        .iter()
+        .filter(|_| same_task)
+        .max_by(|a, b| a.2.metrics.score().total_cmp(&b.2.metrics.score()))
+        .map(|(id, ..)| *id);
+    let (score_head, second_head) = if same_task {
+        (models[0].2.metrics.score_name(), models[0].2.metrics.second().0)
+    } else {
+        ("Score", "Second")
+    };
+
+    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
+    let mut table = column![
+        row![
+            text("Modèle").size(12).color(style::MUTED).width(Length::FillPortion(2)),
+            head(score_head),
+            head(second_head),
+            head("Sur l'apprentissage"),
+            head("Temps"),
+            head(""),
+        ]
+        .padding([10, 20])
+    ];
+    let mut ranked = models.clone();
+    ranked.sort_by(|a, b| b.2.metrics.score().total_cmp(&a.2.metrics.score()));
+    for (id, m, e) in ranked {
+        let shown = active == Some(id);
+        let tag = if Some(id) == best { "Meilleur score" } else { "" };
+        let line = row![
+            column![
+                text(model_label(app, id)).size(14).font(BOLD),
+                text(tag).size(12).color(style::COPPER),
+            ]
+            .width(Length::FillPortion(2)),
+            text(pct(e.metrics.score())).size(14).font(BOLD).width(Fill),
+            text(e.metrics.second().1).size(14).width(Fill),
+            text(pct(m.train_score)).size(14).width(Fill),
+            text(fmt::duration_ms(m.duration)).size(14).width(Fill),
+            text(if shown { "Affiché ci-dessous" } else { "Voir le détail" })
+                .size(12)
+                .color(if shown { style::MUTED } else { style::COPPER })
+                .width(Fill),
+        ]
+        .padding([12, 20])
+        .align_y(Alignment::Center);
+        let line = button(line).width(Fill).padding(0).style(style::btn_ghost).on_press(Message::PickModel(id));
+        table = table.push(hline()).push(if shown {
+            container(line).width(Fill).style(style::fill(style::COPPER_SOFT))
+        } else {
+            container(line).width(Fill)
+        });
+    }
+
+    let subtitle = if same_rows {
+        format!("{} modèles évalués sur les mêmes {} lignes de test. Cliquez sur un modèle pour voir son détail.", models.len(), fmt::int(models[0].2.y_true.len()))
+    } else {
+        "Attention : ces modèles ne sont pas évalués sur les mêmes lignes ; reliez-les au même découpage pour une comparaison équitable.".into()
+    };
+    let mut block = column![
+        column![section("Comparaison des modèles"), text(subtitle).size(13).color(if same_rows { style::MUTED } else { style::COPPER })].spacing(4),
+        container(table).width(Fill).clip(true).style(style::card),
+    ]
+    .spacing(14);
+    if !same_task {
+        block = block.push(text("Ces modèles ne prédisent pas le même type de valeur : leurs scores ne se comparent pas directement.").size(13).color(style::COPPER));
+    }
+    Some(block.into())
+}
+
 fn results_page(app: &App) -> El<'_> {
     let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) else {
         let action = (!app.is_running()).then_some(("Entraîner", Message::Launch));
@@ -1296,7 +1387,10 @@ fn results_page(app: &App) -> El<'_> {
             format!("Il répond correctement dans {} des cas, sur {} lignes qu'il n'avait jamais vues.", pct(accuracy), fmt::int(n_test)),
         ),
     };
-    let model_title = app.model_id().and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title);
+    let model_title = match app.model_id() {
+        Some(id) if app.compared().len() > 1 => model_label(app, id),
+        id => id.and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title).to_string(),
+    };
     let mut intro = column![kicker(format!("{model_title} · {target}")), h1(headline), text(detail).size(16).color(style::MUTED)].spacing(8);
     if app.dirty {
         intro = intro.push(
@@ -1439,16 +1533,17 @@ fn results_page(app: &App) -> El<'_> {
     let mut history = column![
         row![head("Essai"), head("Modèle"), head(score_head), head("Vitesse"), head("Même échelle"), head("Fin"), head("")].padding([10, 20])
     ];
-    let last = app.history.len().saturating_sub(1);
-    for (i, r) in app.history.iter().enumerate() {
-        let current = i == last;
+    let last = app.history.last().map_or(0, |r| r.run);
+    let active = app.model_id();
+    for r in &app.history {
+        let current = r.run == last && Some(r.node) == active;
         let end = match r.stop {
             Some(s) if r.lr.is_some() => format!("{} passes, {s}", fmt::int(r.epochs)),
             Some(s) => s.to_string(),
             None => "—".into(),
         };
         let line = row![
-            text(format!("Essai {}", i + 1)).size(14).width(Fill),
+            text(format!("Essai {}", r.run)).size(14).width(Fill),
             text(r.model).size(14).width(Fill),
             text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD).width(Fill),
             text(r.lr.map_or("—".into(), fmt::short)).size(14).width(Fill),
@@ -1471,7 +1566,11 @@ fn results_page(app: &App) -> El<'_> {
     ]
     .spacing(14);
 
-    let main = column![intro, row![weights, predictions].spacing(16), stats, details, history_block].spacing(32);
+    let mut main = column![intro].spacing(32);
+    if let Some(c) = comparison(app) {
+        main = main.push(c);
+    }
+    let main = main.push(row![weights, predictions].spacing(16)).push(stats).push(details).push(history_block);
 
     // essayer une prédiction
     let target_title = app.target_name().map_or("Valeur".into(), |t| pretty(&t));

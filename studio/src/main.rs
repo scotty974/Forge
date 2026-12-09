@@ -160,6 +160,10 @@ pub struct JournalLine {
 /// Une ligne de l'historique des exécutions.
 #[derive(Debug, Clone)]
 pub struct RunRecord {
+    /// Numéro de l'entraînement (1, 2, …) : plusieurs modèles peuvent partager le même.
+    pub run: usize,
+    /// Bloc modèle concerné.
+    pub node: usize,
     /// Nom du bloc modèle (« Régression multiple »).
     pub model: &'static str,
     /// Comment l'entraînement s'est terminé (« arrêté tout seul »).
@@ -173,6 +177,8 @@ pub struct RunRecord {
 #[derive(Debug, Clone)]
 pub enum Message {
     Nav(Page),
+    /// Page Résultats : afficher le détail de ce modèle.
+    PickModel(usize),
     Escape,
     Enter,
     FocusSearch,
@@ -272,7 +278,9 @@ pub struct App {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub history: Vec<RunRecord>,
-    pending_record: Option<RunRecord>,
+    pending_records: Vec<RunRecord>,
+    /// Modèle affiché en détail sur la page Résultats, quand plusieurs sont comparés.
+    pub active_model: Option<usize>,
     pub predict_inputs: Vec<String>,
     pub prediction: Option<f32>,
     /// Le fichier `.forge` du pipeline affiché, s'il a été enregistré ou ouvert.
@@ -348,7 +356,8 @@ impl App {
             error: None,
             notice: None,
             history: Vec::new(),
-            pending_record: None,
+            pending_records: Vec::new(),
+            active_model: None,
             predict_inputs: Vec::new(),
             prediction: None,
             project_path: None,
@@ -431,8 +440,26 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Le modèle affiché : celui choisi dans la comparaison, sinon le premier du graphe.
     pub fn model_id(&self) -> Option<usize> {
-        self.graph.first(BlockType::is_model)
+        self.active_model
+            .filter(|id| self.graph.kind(*id).is_some_and(BlockType::is_model))
+            .or_else(|| self.graph.first(BlockType::is_model))
+    }
+
+    /// Tous les modèles évalués du dernier run, dans l'ordre du graphe.
+    pub fn compared(&self) -> Vec<(usize, &ModelOut, &runner::EvalOut)> {
+        let Some(r) = self.result.as_deref() else { return Vec::new() };
+        self.graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind.is_model())
+            .filter_map(|n| {
+                let m = r.model(n.id)?;
+                let e = self.graph.nodes.iter().find_map(|x| r.eval(x.id).filter(|e| e.model == n.id))?;
+                Some((n.id, m, e))
+            })
+            .collect()
     }
 
     /// Résultat du dernier run, s'il correspond encore au graphe affiché.
@@ -666,8 +693,10 @@ impl App {
         self.run_panel = true;
         self.prediction = None;
 
-        let model = self.model_id().and_then(|m| self.graph.node(m));
-        self.pending_record = model.map(|n| RunRecord {
+        let run = self.history.last().map_or(0, |r| r.run) + 1;
+        self.pending_records = self.graph.nodes.iter().filter(|n| n.kind.is_model()).map(|n| RunRecord {
+            run,
+            node: n.id,
             model: n.kind.title(),
             stop: None,
             lr: n.kind.is_iterative().then_some(n.params.lr),
@@ -677,7 +706,7 @@ impl App {
                 .is_some_and(|e| self.graph.kind(e.from) == Some(BlockType::Normalisation)),
             epochs: 0,
             metrics: None,
-        });
+        }).collect();
 
         let controls = Arc::new(Controls::default());
         self.controls = Some(controls.clone());
@@ -740,14 +769,15 @@ impl App {
                 self.paused = false;
                 self.result = Some(result);
                 self.trained_at = Some(std::time::Instant::now());
-                if let Some(mut rec) = self.pending_record.take() {
-                    if let Some(m) = self.model_out() {
+                let mut records = std::mem::take(&mut self.pending_records);
+                for rec in &mut records {
+                    if let Some((_, m, e)) = self.compared().into_iter().find(|(id, ..)| *id == rec.node) {
                         rec.epochs = m.epochs;
                         rec.stop = Some(m.stop.label());
+                        rec.metrics = Some(e.metrics);
                     }
-                    rec.metrics = self.eval_out().map(|e| e.metrics);
-                    self.history.push(rec);
                 }
+                self.history.extend(records);
                 self.journal.push(JournalLine {
                     label: "Entraînement".into(),
                     status: "terminé".into(),
@@ -772,7 +802,7 @@ impl App {
     fn finish_failed(&mut self) {
         self.controls = None;
         self.paused = false;
-        self.pending_record = None;
+        self.pending_records.clear();
         self.dirty = true;
     }
 
@@ -883,6 +913,11 @@ impl App {
                     self.touch();
                     return self.update(Message::WireStart(edge.from, edge.from_port));
                 }
+            }
+            Message::PickModel(id) => {
+                self.active_model = Some(id);
+                self.prediction = None;
+                self.reset_prediction_inputs();
             }
             Message::Select(id) => {
                 self.selected = id;
@@ -1235,7 +1270,8 @@ impl App {
         self.error = None;
         self.history.clear();
         self.trained_at = None;
-        self.pending_record = None;
+        self.pending_records.clear();
+        self.active_model = None;
         self.predict_inputs.clear();
         self.prediction = None;
         self.page = Page::Editeur;

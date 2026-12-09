@@ -870,6 +870,38 @@ mod tests {
     }
 
     #[test]
+    fn two_models_on_the_same_split_are_both_evaluated() {
+        use ml::pipelines::block::{MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
+        let mut g = logistic_demo("forge_studio_compare.csv", false);
+        let logit = g.first(BlockType::is_model).unwrap();
+        let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
+        let knn = g.add(BlockType::KNearestNeighbors, iced::Point::new(340.0, 660.0));
+        g.node_mut(knn).unwrap().params.k = 3;
+        let eval2 = g.add(BlockType::Evaluate, iced::Point::new(620.0, 660.0));
+        for (a, ap, b, bp) in [
+            (norm, X_TRAIN, knn, X),
+            (split, Y_TRAIN, knn, Y),
+            (knn, MODEL, eval2, MODEL),
+            (norm, X_TEST, eval2, X),
+            (split, Y_TEST, eval2, Y),
+        ] {
+            g.connect(a, ap, b, bp).unwrap();
+        }
+
+        let r = run_sync(g).unwrap();
+        let evals: Vec<&EvalOut> = r.nodes.values().filter_map(|n| match n {
+            NodeOutput::Eval(e) => Some(e),
+            _ => None,
+        }).collect();
+        assert_eq!(evals.len(), 2);
+        assert!(evals.iter().any(|e| e.model == logit) && evals.iter().any(|e| e.model == knn));
+        // mêmes lignes de test pour les deux modèles
+        assert_eq!(evals[0].y_true, evals[1].y_true);
+        assert!(evals.iter().all(|e| e.metrics.score() > 0.8));
+    }
+
+    #[test]
     fn logistic_replay_matches_engine_after_early_stop() {
         let g = logistic_demo("forge_studio_logistic_tol.csv", true);
         let reg = g.first(BlockType::is_model).unwrap();
