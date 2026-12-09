@@ -387,6 +387,7 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             ("part test".into(), format!("{} %", (p.test_size * 100.0).round())),
             ("mélange".into(), if p.shuffle { "oui".into() } else { "non".into() }),
         ],
+        BlockType::Impute => vec![("remplace par".into(), p.fill.label().into())],
         BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
         BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
         BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {

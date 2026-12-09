@@ -766,6 +766,7 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
         BlockType::LoadCsv => vec![("Fichier", "à choisir".into())],
         BlockType::SelectTarget => vec![("Colonne à prédire", "dernière colonne".into())],
         BlockType::TrainTestSplit => vec![("Part mise de côté", format!("{} %", d.test_size * 100.0)), ("Mélange", "oui".into())],
+        BlockType::Impute => vec![("Remplacer par", d.fill.label().into())],
         BlockType::Normalisation => vec![("Méthode", "standard".into())],
         BlockType::SimpleRegression => vec![("Méthode", "calcul direct".into())],
         BlockType::MultipleRegression | BlockType::LogisticRegression => vec![
@@ -842,6 +843,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             | BlockType::KNearestNeighbors
             | BlockType::TrainTestSplit
             | BlockType::SelectTarget
+            | BlockType::Impute
     );
     let mut body = column![muted(node.kind.description()), gap(12.0)].spacing(8);
 
@@ -889,6 +891,22 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 body.push(pick_list(headers, d.target.clone(), Message::DraftTarget).padding(10).width(Fill).style(style::select))
                     .push(muted("Les autres colonnes servent de base à la prédiction."))
             };
+        }
+        BlockType::Impute => {
+            body = body
+                .push(field("Remplacer chaque case vide par"))
+                .push(pick_list(crate::graph::Fill::ALL, Some(d.fill), Message::DraftFill).padding(10).width(Fill).style(style::select))
+                .push(muted(match d.fill {
+                    crate::graph::Fill::Mean => "La moyenne des valeurs connues de la colonne. Simple, mais tirée par les valeurs extrêmes.",
+                    crate::graph::Fill::Median => "La valeur du milieu de la colonne : insensible aux valeurs extrêmes.",
+                }))
+                .push(gap(4.0))
+                .push(
+                    container(text("Placez ce bloc juste après « Choisir la cible » et avant « Normaliser » : une case vide rendrait toute la colonne inutilisable. Une colonne entièrement vide doit être exclue dans l'onglet Données.").size(13))
+                        .padding([12, 14])
+                        .width(Fill)
+                        .style(style::soft_card),
+                );
         }
         BlockType::TrainTestSplit => {
             let pct = (d.test_size * 100.0).round() as u32;
@@ -1007,6 +1025,8 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             NodeOutput::Model(m) => format!("{} Durée : {}.", training_sentence(m), fmt::duration_ms(m.duration)),
             NodeOutput::Eval(e) => score_sentence(&e.metrics),
             NodeOutput::Norm => "Colonnes mises à la même échelle.".into(),
+            NodeOutput::Impute { filled: 0 } => "Aucune case vide : les données passent telles quelles.".into(),
+            NodeOutput::Impute { filled } => format!("{} cases vides complétées.", fmt::int(*filled)),
         };
         let mut info = column![text(sentence).size(14)].spacing(6);
         if app.dirty {

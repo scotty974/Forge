@@ -26,7 +26,7 @@ use iced::{Color, Element, Point, Size, Subscription, Task, Vector};
 use ml::input_treat::{dataset::Dataset, stats::describe};
 use ml::pipelines::value::ValueType;
 
-use graph::{BlockType, Graph};
+use graph::{BlockType, Fill, Graph};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
 
 /// Valeurs proposées par le curseur du learning rate (échelle logarithmique).
@@ -134,6 +134,7 @@ pub struct Draft {
     pub tol: String,
     pub alpha: String,
     pub k: String,
+    pub fill: Fill,
     pub test_size: f32,
     pub shuffle: bool,
     pub target: Option<String>,
@@ -208,6 +209,7 @@ pub enum Message {
     DraftTol(String),
     DraftAlpha(String),
     DraftK(String),
+    DraftFill(Fill),
     DraftTestSize(f32),
     DraftShuffle(bool),
     DraftTarget(String),
@@ -607,6 +609,7 @@ impl App {
             tol: fmt::short(p.tol),
             alpha: fmt::short(p.alpha),
             k: p.k.to_string(),
+            fill: p.fill,
             test_size: p.test_size,
             shuffle: p.shuffle,
             target: (!p.target.is_empty()).then(|| p.target.clone()),
@@ -950,6 +953,7 @@ impl App {
             Message::DraftTol(s) => self.draft.tol = s,
             Message::DraftAlpha(s) => self.draft.alpha = s,
             Message::DraftK(s) => self.draft.k = s,
+            Message::DraftFill(f) => self.draft.fill = f,
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
             Message::DraftTarget(t) => self.draft.target = Some(t),
@@ -996,6 +1000,7 @@ impl App {
                             return Task::none();
                         }
                     },
+                    BlockType::Impute => node.params.fill = d.fill,
                     BlockType::TrainTestSplit => {
                         node.params.test_size = d.test_size;
                         node.params.shuffle = d.shuffle;

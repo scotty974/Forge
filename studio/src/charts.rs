@@ -43,6 +43,14 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
             });
             frame.stroke(&path, s);
         }
+        BlockType::Impute => {
+            // grille de 2 × 2 cases : trois pleines, la quatrième en train d'être remplie
+            for (x, y) in [(-3.0, -3.0), (3.0, -3.0), (-3.0, 3.0)] {
+                frame.fill(&Path::circle(p(x, y), 2.0 * k), color);
+            }
+            frame.stroke(&Path::circle(p(3.0, 3.0), 2.4 * k), s);
+            frame.fill(&Path::circle(p(3.0, 3.0), 0.9 * k), color);
+        }
         BlockType::Normalisation => {
             for (y, x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -0.5)] {
                 frame.stroke(&Path::line(p(-6.0, y), p(6.0, y)), s);
