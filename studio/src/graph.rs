@@ -5,6 +5,7 @@
 
 use iced::{Point, Rectangle, Size};
 use ml::pipelines::{block::BlockKind, value::ValueType};
+use ml::preprocessing::imputer::ImputerStrategy;
 use serde::{Deserialize, Serialize};
 
 
@@ -40,6 +41,7 @@ impl Category {
 pub enum BlockType {
     LoadCsv,
     SelectTarget,
+    Impute,
     TrainTestSplit,
     Normalisation,
     SimpleRegression,
@@ -57,9 +59,10 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 10] = [
+    pub const ALL: [BlockType; 11] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
+        BlockType::Impute,
         BlockType::TrainTestSplit,
         BlockType::Normalisation,
         BlockType::SimpleRegression,
@@ -75,6 +78,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "load_csv",
             BlockType::SelectTarget => "select_target",
+            BlockType::Impute => "impute",
             BlockType::TrainTestSplit => "train_test_split",
             BlockType::Normalisation => "standard_scale",
             BlockType::SimpleRegression => "simple_linear_regression",
@@ -94,6 +98,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charger CSV",
             BlockType::SelectTarget => "Choisir la cible",
+            BlockType::Impute => "Compléter les manques",
             BlockType::TrainTestSplit => "Séparer",
             BlockType::Normalisation => "Normaliser",
             BlockType::SimpleRegression => "Régression simple",
@@ -109,6 +114,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charge votre fichier CSV (séparateur virgule, point-virgule ou tabulation). Le fichier reste sur cet ordinateur.",
             BlockType::SelectTarget => "Désigne la colonne à prédire. Les autres colonnes servent de base à la prédiction.",
+            BlockType::Impute => "Remplit les cases vides du fichier par la moyenne ou la médiane de leur colonne. À placer avant « Normaliser ».",
             BlockType::TrainTestSplit => "Réserve une partie des lignes pour tester le modèle sur des données qu'il n'a jamais vues.",
             BlockType::Normalisation => "Ramène toutes les colonnes à la même échelle pour un apprentissage plus rapide et plus stable.",
             BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
@@ -123,7 +129,7 @@ impl BlockType {
     pub fn category(self) -> Category {
         match self {
             BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
-            BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
+            BlockType::Impute | BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
             | BlockType::RidgeRegression
@@ -161,6 +167,45 @@ impl BlockType {
     }
 }
 
+/// Valeur de remplacement d'une case vide (bloc « Compléter les manques »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fill {
+    #[default]
+    Mean,
+    Median,
+}
+
+impl Fill {
+    pub const ALL: [Fill; 2] = [Fill::Mean, Fill::Median];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Fill::Mean => "moyenne",
+            Fill::Median => "médiane",
+        }
+    }
+
+    fn engine(self) -> ImputerStrategy {
+        match self {
+            Fill::Mean => ImputerStrategy::Mean,
+            Fill::Median => ImputerStrategy::Median,
+        }
+    }
+}
+
+impl std::fmt::Display for Fill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = self.label();
+        let mut chars = label.chars();
+        // « Moyenne », « Médiane » dans les listes
+        match chars.next() {
+            Some(c) => write!(f, "{}{}", c.to_uppercase(), chars.as_str()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Réglages d'un bloc. Chaque type n'utilise que les champs qui le concernent.
 ///
 /// Sérialisés tels quels dans les fichiers projet : un champ absent prend sa valeur par défaut.
@@ -172,6 +217,8 @@ pub struct Params {
     pub excluded: Vec<String>,
     // Choisir la cible
     pub target: String,
+    // Compléter les manques
+    pub fill: Fill,
     // Train / test split
     pub test_size: f32,
     pub shuffle: bool,
@@ -192,6 +239,7 @@ impl Default for Params {
             path: String::new(),
             excluded: Vec::new(),
             target: String::new(),
+            fill: Fill::Mean,
             test_size: 0.2,
             shuffle: true,
             lr: 0.01,
@@ -223,6 +271,7 @@ impl Params {
         match kind {
             BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
             BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
+            BlockType::Impute => BlockKind::Impute { strategy: self.fill.engine() },
             BlockType::TrainTestSplit => BlockKind::TrainTestSplit {
                 test_size: self.test_size,
                 seed: self.shuffle.then_some(42),

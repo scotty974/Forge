@@ -76,6 +76,8 @@ pub enum NodeOutput {
     Target { features: usize },
     Split { train: usize, test: usize },
     Norm,
+    /// Nombre de cases vides remplies.
+    Impute { filled: usize },
     Model(ModelOut),
     Eval(EvalOut),
 }
@@ -541,6 +543,9 @@ fn run_inner(
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
+            BlockType::Impute => NodeOutput::Impute {
+                filled: ctx.input(node.id, X)?.as_features().map_err(err)?.iter().flatten().filter(|v| v.is_nan()).count(),
+            },
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
             | BlockType::RidgeRegression
@@ -811,6 +816,64 @@ mod tests {
     fn ridge_block_round_trips_through_its_key() {
         assert_eq!(BlockType::from_key("ridge_regression"), Some(BlockType::RidgeRegression));
         assert!(BlockType::RidgeRegression.is_iterative() && !BlockType::RidgeRegression.is_classifier());
+    }
+
+    /// Le pipeline de démonstration, sur un CSV à trous, avec « Compléter les manques »
+    /// inséré entre « Choisir la cible » et « Normaliser ».
+    fn impute_demo(name: &str, fill: crate::graph::Fill) -> (Graph, usize) {
+        use ml::pipelines::block::X;
+        let mut s = String::from("a,b,y\n");
+        for i in 0..40 {
+            let a = i as f32;
+            let b = (i % 7) as f32;
+            let y = 3.0 * a - 2.0 * b + 5.0;
+            // une case vide sur 5 dans a, une sur 6 dans b
+            let a = if i % 5 == 2 { String::new() } else { a.to_string() };
+            let b = if i % 6 == 3 { String::new() } else { b.to_string() };
+            s.push_str(&format!("{a},{b},{y}\n"));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+
+        let mut g = demo(&format!("{name}.base"));
+        g.node_mut(g.first(|k| k == BlockType::LoadCsv).unwrap()).unwrap().params.path = path.to_string_lossy().to_string();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
+        let imp = g.add(BlockType::Impute, iced::Point::new(60.0, 660.0));
+        g.node_mut(imp).unwrap().params.fill = fill;
+        g.connect(select, X, imp, X).unwrap();
+        g.connect(imp, X, norm, X).unwrap();
+        (g, imp)
+    }
+
+    #[test]
+    fn impute_block_fills_blank_cells_and_the_pipeline_trains() {
+        for fill in crate::graph::Fill::ALL {
+            let (g, imp) = impute_demo("forge_studio_impute.csv", fill);
+            let reg = g.first(BlockType::is_model).unwrap();
+            let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+            let r = run_sync(g).unwrap();
+            // a : i % 5 == 2 → 8 cases ; b : i % 6 == 3 → 7 cases
+            assert!(matches!(r.nodes[&imp], NodeOutput::Impute { filled: 15 }), "{:?}", r.nodes[&imp]);
+            let m = r.model(reg).unwrap();
+            assert!(m.weights.iter().all(|w| w.is_finite()), "{fill:?} : {:?}", m.weights);
+            assert!(r.eval(eval).unwrap().metrics.score().is_finite());
+            // la normalisation en aval de l'imputation donne une échelle exploitable
+            assert!(m.scaling.as_ref().unwrap().0.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn impute_block_round_trips_through_its_key_and_project_params() {
+        assert_eq!(BlockType::from_key("impute"), Some(BlockType::Impute));
+        assert_eq!(BlockType::Impute.category(), crate::graph::Category::Prep);
+        let p = crate::graph::Params { fill: crate::graph::Fill::Median, ..Default::default() };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"fill\":\"median\""), "{json}");
+        assert_eq!(serde_json::from_str::<crate::graph::Params>(&json).unwrap(), p);
+        // anciens projets, sans le champ : moyenne par défaut
+        assert_eq!(serde_json::from_str::<crate::graph::Params>("{}").unwrap().fill, crate::graph::Fill::Mean);
     }
 
     /// y = 1 si a + b > 20, sinon 0.
