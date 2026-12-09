@@ -3,7 +3,7 @@ use crate::{
         callback::{Control, EpochInfo},
         evaluate::evaluate,
         model::Model,
-    }, pipelines::value::{Value, ValueType}, preprocessing::scaler::StandardScaler, utils::split::train_test_split,
+    }, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, scaler::StandardScaler}, utils::split::train_test_split,
 };
 use std::collections::HashMap;
 
@@ -28,6 +28,7 @@ pub enum BlockKind {
         test_size: f32,
         seed: Option<u64>,
     },
+    Impute {strategy: ImputerStrategy},
     StandardScale,
     SimpleLinearRegression,
     KNearestNeighbors {
@@ -56,6 +57,7 @@ impl BlockKind {
     pub fn name(&self) -> &'static str {
         match self {
             BlockKind::LoadCsv { .. } => "LoadCsv",
+            BlockKind::Impute { .. } => "Imputer",
             BlockKind::SplitTarget { .. } => "SplitTarget",
             BlockKind::TrainTestSplit { .. } => "TrainTestSplit",
             BlockKind::StandardScale => "Scaler",
@@ -86,10 +88,11 @@ impl BlockKind {
                 },
             ],
 
-            BlockKind::StandardScale => vec![Port {
+            BlockKind::StandardScale | BlockKind::Impute { .. } => vec![Port {
                 name: X,
                 value_type: ValueType::Features,
             }],
+
 
             BlockKind::SimpleLinearRegression
             | BlockKind::MultipleLinearRegression { .. }
@@ -155,7 +158,7 @@ impl BlockKind {
                     value_type: ValueType::Target,
                 },
             ],
-            BlockKind::StandardScale => vec![Port {
+            BlockKind::StandardScale | BlockKind::Impute { .. } => vec![Port {
                 name: X,
                 value_type: ValueType::Features,
             }],
@@ -218,6 +221,16 @@ impl BlockKind {
                 let x_scaled = scaler.transform(x)?;
 
                 Ok(HashMap::from([(X, Value::Features(x_scaled))]))
+            }
+
+            BlockKind::Impute { strategy } => {
+                let x = input(inputs, X)?.as_features()?;
+                let mut imputer = Imputer::new(*strategy);
+                imputer.fit(x)?;
+                let x_impute = imputer.transform(x)?;
+
+                Ok(HashMap::from([(X, Value::Features(x_impute))]))
+
             }
 
             BlockKind::SimpleLinearRegression => {
@@ -364,6 +377,7 @@ mod tests {
                 epochs: 1_000,
                 tol: None,
             },
+            BlockKind::Impute { strategy: ImputerStrategy::Mean },
             BlockKind::KNearestNeighbors { k: 3 },
             BlockKind::Evaluate,
         ]
@@ -755,6 +769,89 @@ mod tests {
         let y = Value::Target(binary_ys());
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::KNearestNeighbors { k: 3 };
+
+        let mut count = 0;
+        kind.run(&inputs, &mut |_| {
+            count += 1;
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(count, 0);
+    }
+
+        #[test]
+    fn impute_mean_fills_missing_values() {
+        // [1, NaN, 3] -> moyenne des valeurs connues = 2
+        let x = Value::Features(vec![vec![1.0], vec![f32::NAN], vec![3.0]]);
+        let inputs = HashMap::from([(X, &x)]);
+        let kind = BlockKind::Impute {
+            strategy: ImputerStrategy::Mean,
+        };
+
+        let outputs = run(&kind, &inputs).unwrap();
+
+        let filled = outputs.get(X).unwrap().as_features().unwrap();
+        assert_eq!(filled, &[vec![1.0], vec![2.0], vec![3.0]]);
+    }
+
+    #[test]
+    fn impute_median_ignores_outliers() {
+        // [1, 2, 1000, NaN] -> médiane 2 (la moyenne vaudrait 334,3)
+        let x = Value::Features(vec![vec![1.0], vec![2.0], vec![1000.0], vec![f32::NAN]]);
+        let inputs = HashMap::from([(X, &x)]);
+        let kind = BlockKind::Impute {
+            strategy: ImputerStrategy::Median,
+        };
+
+        let outputs = run(&kind, &inputs).unwrap();
+
+        let filled = outputs.get(X).unwrap().as_features().unwrap();
+        assert_eq!(filled[3][0], 2.0);
+    }
+
+    #[test]
+    fn impute_then_scale_leaves_no_nan() {
+        // 2 colonnes avec des trous, imputées puis normalisées à la suite
+        let x = Value::Features(vec![
+            vec![1.0, 10.0],
+            vec![f32::NAN, 20.0],
+            vec![3.0, f32::NAN],
+            vec![5.0, 40.0],
+        ]);
+        let inputs = HashMap::from([(X, &x)]);
+        let kind = BlockKind::Impute {
+            strategy: ImputerStrategy::Mean,
+        };
+
+        let imputed = run(&kind, &inputs).unwrap();
+        let scale_inputs = HashMap::from([(X, imputed.get(X).unwrap())]);
+        let scaled = run(&BlockKind::StandardScale, &scale_inputs).unwrap();
+
+        let out = scaled.get(X).unwrap().as_features().unwrap();
+        assert!(out.iter().flatten().all(|v| v.is_finite()), "{out:?}");
+    }
+
+    #[test]
+    fn impute_column_with_only_missing_values_returns_error() {
+        let x = Value::Features(vec![vec![1.0, f32::NAN], vec![2.0, f32::NAN]]);
+        let inputs = HashMap::from([(X, &x)]);
+        let kind = BlockKind::Impute {
+            strategy: ImputerStrategy::Mean,
+        };
+
+        let result = run(&kind, &inputs);
+
+        assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    #[test]
+    fn impute_never_calls_the_epoch_callback() {
+        let x = sample(ValueType::Features);
+        let inputs = HashMap::from([(X, &x)]);
+        let kind = BlockKind::Impute {
+            strategy: ImputerStrategy::Median,
+        };
 
         let mut count = 0;
         kind.run(&inputs, &mut |_| {
