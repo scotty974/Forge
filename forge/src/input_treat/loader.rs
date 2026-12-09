@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use crate::{error::error::ForgeError, input_treat::dataset::Dataset};
 
 fn detect_separator(header: &str) -> u8 {
@@ -38,11 +40,15 @@ pub fn parse_csv(content: &str) -> Result<Dataset, ForgeError> {
         let mut row: Vec<f32> = Vec::with_capacity(record.len());
         for (column, field) in record.iter().enumerate() {
             // Conversion texte -> nombre, avec la position en cas d'erreur
-            let value: f32 = field.trim().parse().map_err(|_| ForgeError::Parse {
-                line,
-                column,
-                value: field.to_string(),
-            })?;
+            let value: f32 = if field.trim().is_empty() {
+                f32::NAN
+            } else {
+                field.trim().parse().map_err(|_| ForgeError::Parse {
+                    line,
+                    column,
+                    value: field.to_string(),
+                })?
+            };
             row.push(value);
         }
         rows.push(row);
@@ -51,7 +57,7 @@ pub fn parse_csv(content: &str) -> Result<Dataset, ForgeError> {
     Dataset::new(headers, rows)
 }
 
-pub fn load_csv(path:&str)-> Result<Dataset, ForgeError>{
+pub fn load_csv(path: &str) -> Result<Dataset, ForgeError> {
     let content = std::fs::read_to_string(path)?;
     parse_csv(&content)
 }
@@ -85,7 +91,10 @@ mod tests {
     #[test]
     fn detect_separator_most_frequent_wins() {
         // un nom contient une virgule, mais le séparateur est le point-virgule
-        assert_eq!(detect_separator("surface (m2, habitable);chambres;prix"), b';');
+        assert_eq!(
+            detect_separator("surface (m2, habitable);chambres;prix"),
+            b';'
+        );
     }
 
     // ---------- parse_csv : cas valides ----------
@@ -171,7 +180,11 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(ForgeError::LengthMismatch { left: 2, right: 3, .. })
+            Err(ForgeError::LengthMismatch {
+                left: 2,
+                right: 3,
+                ..
+            })
         ));
     }
 

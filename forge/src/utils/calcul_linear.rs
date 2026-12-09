@@ -60,6 +60,23 @@ pub fn get_coefficient(x: &[f32], y: &[f32]) -> Result<(f32, f32), ForgeError> {
     Ok((m, b))
 }
 
+pub fn median(values: &mut [f32]) -> Result<f32, ForgeError> {
+    if values.is_empty() {
+        return Err(ForgeError::EmptyData { context: "median : array is empty" });
+    }
+
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+
+    if n % 2 == 0 {
+        // pair : moyenne des deux valeurs du milieu
+        Ok((values[n / 2 - 1] + values[n / 2]) / 2.0)
+    } else {
+        // impair : la valeur du milieu
+        Ok(values[n / 2])
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
