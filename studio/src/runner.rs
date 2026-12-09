@@ -117,6 +117,32 @@ pub struct ModelOut {
     /// Score sur le train : R² pour une régression, accuracy pour une classification.
     pub train_score: f32,
     pub n_train: usize,
+    /// Plus proches voisins : les lignes mémorisées (pas de poids).
+    pub neighbors: Option<Neighbors>,
+}
+
+/// Ce que mémorise un modèle des plus proches voisins.
+#[derive(Debug, Clone)]
+pub struct Neighbors {
+    pub k: usize,
+    /// Lignes d'apprentissage, dans l'espace d'entrée du modèle (normalisé si besoin).
+    pub x: Vec<Vec<f32>>,
+    pub y: Vec<f32>,
+}
+
+impl Neighbors {
+    /// Part de « oui » parmi les k lignes les plus proches.
+    pub fn vote(&self, row: &[f32]) -> f32 {
+        let mut d: Vec<(f32, f32)> = self
+            .x
+            .iter()
+            .zip(&self.y)
+            .map(|(xi, &yi)| (xi.iter().zip(row).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), yi))
+            .collect();
+        d.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let k = self.k.min(d.len()).max(1);
+        d.iter().take(k).filter(|(_, y)| *y >= 0.5).count() as f32 / k as f32
+    }
 }
 
 impl ModelOut {
@@ -141,12 +167,19 @@ impl ModelOut {
     /// Prédiction à partir de valeurs brutes (non normalisées).
     /// Pour un classifieur : probabilité de la classe 1.
     pub fn predict(&self, raw: &[f32]) -> f32 {
-        let mut y = self.bias;
-        for (i, (&w, &v)) in self.weights.iter().zip(raw).enumerate() {
-            let x = match &self.scaling {
+        let scaled: Vec<f32> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| match &self.scaling {
                 Some((mean, std)) => (v - mean[i]) / std[i],
                 None => v,
-            };
+            })
+            .collect();
+        if let Some(n) = &self.neighbors {
+            return n.vote(&scaled);
+        }
+        let mut y = self.bias;
+        for (&w, &x) in self.weights.iter().zip(&scaled) {
             y += w * x;
         }
         if self.is_classifier() { ml::utils::sigmoid::sigmoid(y) } else { y }
@@ -210,6 +243,47 @@ pub struct EvalOut {
     pub metrics: Metrics,
     pub y_true: Vec<f32>,
     pub y_pred: Vec<f32>,
+    /// Plus proches voisins : taux de bonnes réponses selon le nombre de voisins.
+    pub k_curve: Option<KCurve>,
+}
+
+/// Taux de bonnes réponses pour k = 1, 2, … voisins (indice `i` ↔ `k = i + 1`).
+#[derive(Debug, Clone)]
+pub struct KCurve {
+    /// Le nombre de voisins retenu par le modèle.
+    pub k: usize,
+    pub train: Vec<f32>,
+    pub test: Vec<f32>,
+    /// Lignes de vérification, dans l'espace d'entrée du modèle (pour le plan des classes).
+    pub x_test: Vec<Vec<f32>>,
+}
+
+/// Au plus ce nombre de lignes interrogées par courbe : le calcul reste rapide.
+const K_CURVE_ROWS: usize = 400;
+
+/// Taux de bonnes réponses du vote des `k` plus proches (k = 1..=`k_max`) pour les
+/// lignes `(xq, yq)`, comparées aux lignes mémorisées `(xr, yr)`. Même règle que le
+/// moteur : « oui » seulement s'il a la majorité stricte.
+fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max: usize) -> Vec<f32> {
+    let mut hits = vec![0usize; k_max];
+    let step = (xq.len() / K_CURVE_ROWS).max(1);
+    let mut n = 0;
+    for (row, &truth) in xq.iter().zip(yq).step_by(step) {
+        let mut d: Vec<(f32, bool)> = xr
+            .iter()
+            .zip(yr)
+            .map(|(xi, &yi)| (xi.iter().zip(row).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), yi == 1.0))
+            .collect();
+        d.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ones = 0;
+        for (i, (_, yes)) in d.iter().take(k_max).enumerate() {
+            ones += *yes as usize;
+            let pred = ones * 2 > i + 1;
+            hits[i] += (pred == (truth >= 0.5)) as usize;
+        }
+        n += 1;
+    }
+    hits.iter().map(|h| *h as f32 / n.max(1) as f32).collect()
 }
 
 impl EvalOut {
@@ -467,8 +541,11 @@ fn run_inner(
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
-            BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => {
-                let stop = if node.kind == BlockType::SimpleRegression {
+            BlockType::SimpleRegression
+            | BlockType::MultipleRegression
+            | BlockType::LogisticRegression
+            | BlockType::KNearestNeighbors => {
+                let stop = if !node.kind.is_iterative() {
                     StopReason::Direct
                 } else if manual_stop.contains(&lib) {
                     StopReason::Manual
@@ -489,11 +566,28 @@ fn run_inner(
                     }
                 };
                 let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
+                let y_test = ctx.input(node.id, Y)?.as_target().map_err(err)?;
+                let k_curve = match graph.node(model.from) {
+                    Some(m) if m.kind == BlockType::KNearestNeighbors => {
+                        let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
+                        let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
+                        let x_test = ctx.input(node.id, X)?.as_features().map_err(err)?;
+                        let k_max = m.params.k.max(25).min(y_train.len());
+                        Some(KCurve {
+                            k: m.params.k,
+                            train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max),
+                            test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max),
+                            x_test: x_test.to_vec(),
+                        })
+                    }
+                    _ => None,
+                };
                 NodeOutput::Eval(EvalOut {
                     model: model.from,
                     metrics,
-                    y_true: ctx.input(node.id, Y)?.as_target().map_err(err)?.to_vec(),
+                    y_true: y_test.to_vec(),
                     y_pred: report.predictions().to_vec(),
+                    k_curve,
                 })
             }
         };
@@ -557,7 +651,10 @@ impl Extract<'_> {
         let y_train = self.input(gui, Y)?.as_target().map_err(err)?;
         let n_features = x_train.first().map_or(0, Vec::len);
 
-        let (weights, bias) = if node.kind.is_classifier() {
+        let (weights, bias) = if node.kind == BlockType::KNearestNeighbors {
+            // pas de poids : le modèle compare aux lignes mémorisées
+            (Vec::new(), 0.0)
+        } else if node.kind.is_classifier() {
             // la sortie est seuillée (0 ou 1) : les sondes ne donnent pas les poids.
             // L'entraînement est déterministe (poids nuls au départ, gradient sur tout le
             // lot) : le rejouer sur le même nombre d'epochs redonne exactement le modèle,
@@ -624,6 +721,11 @@ impl Extract<'_> {
                 r2(y_train, &pred).map_err(err)?
             },
             n_train: y_train.len(),
+            neighbors: (node.kind == BlockType::KNearestNeighbors).then(|| Neighbors {
+                k: node.params.k,
+                x: x_train.to_vec(),
+                y: y_train.to_vec(),
+            }),
         })
     }
 }
@@ -736,6 +838,70 @@ mod tests {
         assert!(m.weights.iter().all(|w| *w > 0.0), "{:?}", m.weights);
         assert!(m.predict(&[35.0, 5.0]) > 0.9);
         assert!(m.predict(&[2.0, 1.0]) < 0.1);
+    }
+
+    #[test]
+    fn knn_pipeline_gives_classification_metrics_and_predicts_by_vote() {
+        let mut g = Graph::demo(binary_csv("forge_studio_knn.csv"), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(reg).unwrap();
+        n.kind = BlockType::KNearestNeighbors;
+        n.params.k = 3;
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        let Metrics::Classification { accuracy, .. } = r.eval(eval).unwrap().metrics else {
+            panic!("métriques de classification attendues");
+        };
+        assert!(accuracy > 0.8, "accuracy = {accuracy}");
+
+        let m = r.model(reg).unwrap();
+        assert!(m.is_classifier());
+        assert_eq!(m.stop, StopReason::Direct);
+        assert!(m.weights.is_empty());
+        assert_eq!(m.neighbors.as_ref().unwrap().k, 3);
+        // la courbe par nombre de voisins retrouve, pour k = 3, le score de l'évaluation
+        let c = r.eval(eval).unwrap().k_curve.as_ref().expect("courbe des voisins attendue");
+        assert_eq!(c.k, 3);
+        assert!(c.test.len() >= 3 && c.train.len() == c.test.len());
+        assert!((c.test[2] - accuracy).abs() < 1e-6, "courbe {} ≠ accuracy {accuracy}", c.test[2]);
+        // avec un seul voisin, chaque ligne d'apprentissage se retrouve elle-même
+        assert!((c.train[0] - 1.0).abs() < 1e-6);
+        // la prédiction depuis les valeurs brutes passe par la normalisation puis le vote
+        assert!(m.predict(&[35.0, 5.0]) > 0.5);
+        assert!(m.predict(&[2.0, 1.0]) < 0.5);
+    }
+
+    #[test]
+    fn two_models_on_the_same_split_are_both_evaluated() {
+        use ml::pipelines::block::{MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
+        let mut g = logistic_demo("forge_studio_compare.csv", false);
+        let logit = g.first(BlockType::is_model).unwrap();
+        let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
+        let knn = g.add(BlockType::KNearestNeighbors, iced::Point::new(340.0, 660.0));
+        g.node_mut(knn).unwrap().params.k = 3;
+        let eval2 = g.add(BlockType::Evaluate, iced::Point::new(620.0, 660.0));
+        for (a, ap, b, bp) in [
+            (norm, X_TRAIN, knn, X),
+            (split, Y_TRAIN, knn, Y),
+            (knn, MODEL, eval2, MODEL),
+            (norm, X_TEST, eval2, X),
+            (split, Y_TEST, eval2, Y),
+        ] {
+            g.connect(a, ap, b, bp).unwrap();
+        }
+
+        let r = run_sync(g).unwrap();
+        let evals: Vec<&EvalOut> = r.nodes.values().filter_map(|n| match n {
+            NodeOutput::Eval(e) => Some(e),
+            _ => None,
+        }).collect();
+        assert_eq!(evals.len(), 2);
+        assert!(evals.iter().any(|e| e.model == logit) && evals.iter().any(|e| e.model == knn));
+        // mêmes lignes de test pour les deux modèles
+        assert_eq!(evals[0].y_true, evals[1].y_true);
+        assert!(evals.iter().all(|e| e.metrics.score() > 0.8));
     }
 
     #[test]

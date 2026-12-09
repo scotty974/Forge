@@ -132,6 +132,7 @@ pub struct Draft {
     pub epochs: String,
     pub early_stop: bool,
     pub tol: String,
+    pub k: String,
     pub test_size: f32,
     pub shuffle: bool,
     pub target: Option<String>,
@@ -159,6 +160,10 @@ pub struct JournalLine {
 /// Une ligne de l'historique des exécutions.
 #[derive(Debug, Clone)]
 pub struct RunRecord {
+    /// Numéro de l'entraînement (1, 2, …) : plusieurs modèles peuvent partager le même.
+    pub run: usize,
+    /// Bloc modèle concerné.
+    pub node: usize,
     /// Nom du bloc modèle (« Régression multiple »).
     pub model: &'static str,
     /// Comment l'entraînement s'est terminé (« arrêté tout seul »).
@@ -172,6 +177,8 @@ pub struct RunRecord {
 #[derive(Debug, Clone)]
 pub enum Message {
     Nav(Page),
+    /// Page Résultats : afficher le détail de ce modèle.
+    PickModel(usize),
     Escape,
     Enter,
     FocusSearch,
@@ -198,6 +205,7 @@ pub enum Message {
     DraftEpochs(String),
     DraftEarlyStop(bool),
     DraftTol(String),
+    DraftK(String),
     DraftTestSize(f32),
     DraftShuffle(bool),
     DraftTarget(String),
@@ -222,6 +230,8 @@ pub enum Message {
     CloseRunPanel,
     // résultats
     ToggleDetails,
+    KnnAxisX(String),
+    KnnAxisY(String),
     PredictInput(usize, String),
     Predict,
     ExportModel,
@@ -270,7 +280,9 @@ pub struct App {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub history: Vec<RunRecord>,
-    pending_record: Option<RunRecord>,
+    pending_records: Vec<RunRecord>,
+    /// Modèle affiché en détail sur la page Résultats, quand plusieurs sont comparés.
+    pub active_model: Option<usize>,
     pub predict_inputs: Vec<String>,
     pub prediction: Option<f32>,
     /// Le fichier `.forge` du pipeline affiché, s'il a été enregistré ou ouvert.
@@ -282,6 +294,8 @@ pub struct App {
     pub trained_at: Option<std::time::Instant>,
     /// Page Résultats : les détails techniques (courbes, mesures) sont dépliés.
     pub show_details: bool,
+    /// Plus proches voisins : colonnes en abscisse et en ordonnée du plan des classes.
+    pub knn_axes: (usize, usize),
 }
 
 impl App {
@@ -346,7 +360,8 @@ impl App {
             error: None,
             notice: None,
             history: Vec::new(),
-            pending_record: None,
+            pending_records: Vec::new(),
+            active_model: None,
             predict_inputs: Vec::new(),
             prediction: None,
             project_path: None,
@@ -354,6 +369,7 @@ impl App {
             unsaved: false,
             trained_at: None,
             show_details: false,
+            knn_axes: (0, 1),
         }
     }
 
@@ -429,8 +445,26 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Le modèle affiché : celui choisi dans la comparaison, sinon le premier du graphe.
     pub fn model_id(&self) -> Option<usize> {
-        self.graph.first(BlockType::is_model)
+        self.active_model
+            .filter(|id| self.graph.kind(*id).is_some_and(BlockType::is_model))
+            .or_else(|| self.graph.first(BlockType::is_model))
+    }
+
+    /// Tous les modèles évalués du dernier run, dans l'ordre du graphe.
+    pub fn compared(&self) -> Vec<(usize, &ModelOut, &runner::EvalOut)> {
+        let Some(r) = self.result.as_deref() else { return Vec::new() };
+        self.graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind.is_model())
+            .filter_map(|n| {
+                let m = r.model(n.id)?;
+                let e = self.graph.nodes.iter().find_map(|x| r.eval(x.id).filter(|e| e.model == n.id))?;
+                Some((n.id, m, e))
+            })
+            .collect()
     }
 
     /// Résultat du dernier run, s'il correspond encore au graphe affiché.
@@ -569,6 +603,7 @@ impl App {
             epochs: p.epochs.to_string(),
             early_stop: p.early_stop,
             tol: fmt::short(p.tol),
+            k: p.k.to_string(),
             test_size: p.test_size,
             shuffle: p.shuffle,
             target: (!p.target.is_empty()).then(|| p.target.clone()),
@@ -663,8 +698,10 @@ impl App {
         self.run_panel = true;
         self.prediction = None;
 
-        let model = self.model_id().and_then(|m| self.graph.node(m));
-        self.pending_record = model.map(|n| RunRecord {
+        let run = self.history.last().map_or(0, |r| r.run) + 1;
+        self.pending_records = self.graph.nodes.iter().filter(|n| n.kind.is_model()).map(|n| RunRecord {
+            run,
+            node: n.id,
             model: n.kind.title(),
             stop: None,
             lr: n.kind.is_iterative().then_some(n.params.lr),
@@ -674,7 +711,7 @@ impl App {
                 .is_some_and(|e| self.graph.kind(e.from) == Some(BlockType::Normalisation)),
             epochs: 0,
             metrics: None,
-        });
+        }).collect();
 
         let controls = Arc::new(Controls::default());
         self.controls = Some(controls.clone());
@@ -737,14 +774,15 @@ impl App {
                 self.paused = false;
                 self.result = Some(result);
                 self.trained_at = Some(std::time::Instant::now());
-                if let Some(mut rec) = self.pending_record.take() {
-                    if let Some(m) = self.model_out() {
+                let mut records = std::mem::take(&mut self.pending_records);
+                for rec in &mut records {
+                    if let Some((_, m, e)) = self.compared().into_iter().find(|(id, ..)| *id == rec.node) {
                         rec.epochs = m.epochs;
                         rec.stop = Some(m.stop.label());
+                        rec.metrics = Some(e.metrics);
                     }
-                    rec.metrics = self.eval_out().map(|e| e.metrics);
-                    self.history.push(rec);
                 }
+                self.history.extend(records);
                 self.journal.push(JournalLine {
                     label: "Entraînement".into(),
                     status: "terminé".into(),
@@ -769,7 +807,7 @@ impl App {
     fn finish_failed(&mut self) {
         self.controls = None;
         self.paused = false;
-        self.pending_record = None;
+        self.pending_records.clear();
         self.dirty = true;
     }
 
@@ -881,6 +919,11 @@ impl App {
                     return self.update(Message::WireStart(edge.from, edge.from_port));
                 }
             }
+            Message::PickModel(id) => {
+                self.active_model = Some(id);
+                self.prediction = None;
+                self.reset_prediction_inputs();
+            }
             Message::Select(id) => {
                 self.selected = id;
                 self.library_pick = None;
@@ -905,6 +948,7 @@ impl App {
             Message::DraftEpochs(s) => self.draft.epochs = s,
             Message::DraftEarlyStop(b) => self.draft.early_stop = b,
             Message::DraftTol(s) => self.draft.tol = s,
+            Message::DraftK(s) => self.draft.k = s,
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
             Message::DraftTarget(t) => self.draft.target = Some(t),
@@ -938,6 +982,13 @@ impl App {
                             }
                         }
                     }
+                    BlockType::KNearestNeighbors => match d.k.trim().parse::<usize>().ok().filter(|k| *k > 0) {
+                        Some(k) => node.params.k = k,
+                        None => {
+                            self.draft.error = Some("Valeur attendue : un nombre entier de voisins supérieur à 0 (ex. 5).".into());
+                            return Task::none();
+                        }
+                    },
                     BlockType::TrainTestSplit => {
                         node.params.test_size = d.test_size;
                         node.params.shuffle = d.shuffle;
@@ -1049,6 +1100,16 @@ impl App {
             Message::Run(event) => self.on_run_event(event),
             Message::CloseRunPanel => self.run_panel = false,
             Message::ToggleDetails => self.show_details = !self.show_details,
+            Message::KnnAxisX(name) => {
+                if let Some(i) = self.model_out().and_then(|m| m.features.iter().position(|f| *f == name)) {
+                    self.knn_axes.0 = i;
+                }
+            }
+            Message::KnnAxisY(name) => {
+                if let Some(i) = self.model_out().and_then(|m| m.features.iter().position(|f| *f == name)) {
+                    self.knn_axes.1 = i;
+                }
+            }
 
             // ---------- résultats ----------
             Message::PredictInput(i, s) => {
@@ -1224,7 +1285,8 @@ impl App {
         self.error = None;
         self.history.clear();
         self.trained_at = None;
-        self.pending_record = None;
+        self.pending_records.clear();
+        self.active_model = None;
         self.predict_inputs.clear();
         self.prediction = None;
         self.page = Page::Editeur;
@@ -1258,6 +1320,7 @@ impl App {
             "features": m.features,
             "weights": m.weights,
             "bias": m.bias,
+            "k": m.neighbors.as_ref().map(|n| n.k),
             "scaler": m.scaling.as_ref().map(|(mean, std)| serde_json::json!({ "mean": mean, "std": std })),
             "training": {
                 "epochs": m.epochs,
@@ -1299,15 +1362,23 @@ impl App {
                 s += &format!("- {name} (vérification) : {value}\n");
             }
         }
-        s += if m.is_classifier() {
-            "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
+        if let Some(n) = &m.neighbors {
+            s += &format!(
+                "\n## Plus proches voisins\n\nChaque prédiction est le vote majoritaire des {} lignes d'apprentissage les plus proches (distance euclidienne), parmi {} lignes mémorisées.\n",
+                n.k,
+                n.y.len()
+            );
         } else {
-            "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
-        };
-        for (f, w) in m.features.iter().zip(&m.weights) {
-            s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
+            s += if m.is_classifier() {
+                "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
+            } else {
+                "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
+            };
+            for (f, w) in m.features.iter().zip(&m.weights) {
+                s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
+            }
+            s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         }
-        s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         if !self.history.is_empty() {
             s += "\n## Historique des exécutions\n\n| Essai | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|\n";
             for (i, r) in self.history.iter().enumerate() {

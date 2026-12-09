@@ -45,6 +45,7 @@ pub enum BlockType {
     SimpleRegression,
     MultipleRegression,
     LogisticRegression,
+    KNearestNeighbors,
     Evaluate,
 }
 
@@ -55,7 +56,7 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 8] = [
+    pub const ALL: [BlockType; 9] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
         BlockType::TrainTestSplit,
@@ -63,6 +64,7 @@ impl BlockType {
         BlockType::SimpleRegression,
         BlockType::MultipleRegression,
         BlockType::LogisticRegression,
+        BlockType::KNearestNeighbors,
         BlockType::Evaluate,
     ];
 
@@ -76,6 +78,7 @@ impl BlockType {
             BlockType::SimpleRegression => "simple_linear_regression",
             BlockType::MultipleRegression => "multiple_linear_regression",
             BlockType::LogisticRegression => "logistic_regression",
+            BlockType::KNearestNeighbors => "k_nearest_neighbors",
             BlockType::Evaluate => "evaluate",
         }
     }
@@ -93,6 +96,7 @@ impl BlockType {
             BlockType::SimpleRegression => "Régression simple",
             BlockType::MultipleRegression => "Régression multiple",
             BlockType::LogisticRegression => "Régression logistique",
+            BlockType::KNearestNeighbors => "Plus proches voisins",
             BlockType::Evaluate => "Évaluer",
         }
     }
@@ -106,6 +110,7 @@ impl BlockType {
             BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
             BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. À placer après « Normaliser ».",
             BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
+            BlockType::KNearestNeighbors => "Prédit une réponse oui ou non (colonne à 0 ou 1) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
             BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
         }
     }
@@ -114,7 +119,10 @@ impl BlockType {
         match self {
             BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
             BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
-            BlockType::SimpleRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => Category::Model,
+            BlockType::SimpleRegression
+            | BlockType::MultipleRegression
+            | BlockType::LogisticRegression
+            | BlockType::KNearestNeighbors => Category::Model,
             BlockType::Evaluate => Category::Eval,
         }
     }
@@ -130,7 +138,7 @@ impl BlockType {
 
     /// Modèle de classification : prédit une classe 0 ou 1.
     pub fn is_classifier(self) -> bool {
-        self == BlockType::LogisticRegression
+        matches!(self, BlockType::LogisticRegression | BlockType::KNearestNeighbors)
     }
 
     /// Le bloc moteur correspondant, avec des réglages quelconques (pour lire ses ports).
@@ -166,6 +174,8 @@ pub struct Params {
     pub epochs: usize,
     pub early_stop: bool,
     pub tol: f32,
+    // Plus proches voisins
+    pub k: usize,
 }
 
 impl Default for Params {
@@ -180,6 +190,7 @@ impl Default for Params {
             epochs: 1_000,
             early_stop: false,
             tol: 1e-6,
+            k: 5,
         }
     }
 }
@@ -219,6 +230,7 @@ impl Params {
                 epochs: self.epochs,
                 tol: self.tol(),
             },
+            BlockType::KNearestNeighbors => BlockKind::KNearestNeighbors { k: self.k },
             BlockType::Evaluate => BlockKind::Evaluate,
         }
     }
@@ -235,7 +247,7 @@ pub struct Node {
 /// Nombre de lignes du pied de bloc (réglages affichés).
 pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
-        BlockType::LoadCsv | BlockType::TrainTestSplit => 2,
+        BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors => 2,
         BlockType::MultipleRegression | BlockType::LogisticRegression => 3,
         _ => 1,
     }

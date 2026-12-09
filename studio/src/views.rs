@@ -12,7 +12,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
-use crate::charts::{ConfusionChart, Icon, Logo, LossChart, Minimap, Play, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params};
 use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput};
@@ -773,6 +773,7 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Passes maximum", fmt::int(d.epochs)),
             ("Arrêt automatique", "non".into()),
         ],
+        BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
         BlockType::Evaluate => vec![("Mesures", "adaptées au modèle".into())],
     }
 }
@@ -806,7 +807,14 @@ fn training_sentence(m: &ModelOut) -> String {
             format!("Terminé après les {} passes prévues. Le modèle aurait peut-être pu progresser encore.", fmt::int(m.epochs))
         }
         crate::runner::StopReason::Manual => format!("Arrêté manuellement après {} passes.", fmt::int(m.epochs)),
-        crate::runner::StopReason::Direct => "Calcul direct, sans passes.".into(),
+        crate::runner::StopReason::Direct => match &m.neighbors {
+            Some(n) => format!(
+                "{} lignes mémorisées, sans passes : chaque prédiction suit le vote des {} plus proches.",
+                fmt::int(n.y.len()),
+                n.k
+            ),
+            None => "Calcul direct, sans passes.".into(),
+        },
     }
 }
 
@@ -822,7 +830,11 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
     let d = &app.draft;
     let has_draft = matches!(
         node.kind,
-        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::TrainTestSplit | BlockType::SelectTarget
+        BlockType::MultipleRegression
+            | BlockType::LogisticRegression
+            | BlockType::KNearestNeighbors
+            | BlockType::TrainTestSplit
+            | BlockType::SelectTarget
     );
     let mut body = column![muted(node.kind.description()), gap(12.0)].spacing(8);
 
@@ -923,6 +935,29 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
+        BlockType::KNearestNeighbors => {
+            let normalized = app
+                .graph
+                .input_link(node.id, ml::pipelines::block::X)
+                .is_some_and(|e| app.graph.kind(e.from) == Some(BlockType::Normalisation));
+            let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
+            body = body
+                .push(field("Réglages"))
+                .push(text("Nombre de voisins consultés").size(13).color(style::MUTED))
+                .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
+                .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
+                .push(
+                    text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Un nombre impair évite les égalités.")
+                        .size(12)
+                        .color(style::MUTED),
+                );
+            let hint = if normalized {
+                "Les colonnes sont à la même échelle : chacune pèse autant dans la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+            } else {
+                "Ajoutez « Normaliser » en amont : sans cela, les colonnes aux grandes valeurs dominent la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+            };
+            body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
+        }
         _ => {}
     }
     if let Some(e) = &d.error {
@@ -1013,10 +1048,13 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
         body = body.push(kv(metric_label(name), val(value)));
     }
     if let Some(m) = model {
-        body = body.push(kv("Passes", val(fmt::int(m.epochs))));
+        body = match &m.neighbors {
+            Some(n) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
+            None => body.push(kv("Passes", val(fmt::int(m.epochs)))),
+        };
     }
     body = body.push(gap(10.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 200.0));
-    if let Some(m) = model {
+    if let Some(m) = model.filter(|m| m.neighbors.is_none()) {
         body = body.push(gap(10.0)).push(field("Ce qui compte le plus")).push(weight_bars(m, false));
         let note = if m.scaling.is_some() { "Poids calculés sur des colonnes mises à la même échelle." } else { "Poids calculés sur les colonnes brutes." };
         body = body.push(text(note).size(12).color(style::MUTED));
@@ -1184,6 +1222,192 @@ fn shown(v: f32, classifier: bool, predicted: bool) -> String {
     }
 }
 
+/// Plus proches voisins : les classes placées sur deux colonnes au choix.
+fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
+    let n = m.neighbors.as_ref()?;
+    let c = e.k_curve.as_ref()?;
+    let dims = m.features.len();
+    if dims < 2 || c.x_test.len() != e.y_true.len() {
+        return None;
+    }
+    let (mut ax, mut ay) = app.knn_axes;
+    if ax >= dims {
+        ax = 0;
+    }
+    if ay >= dims || ay == ax {
+        ay = if ax == 0 { 1 } else { 0 };
+    }
+    let pick = |label: &'static str, i: usize, on: fn(String) -> Message| {
+        column![
+            text(label).size(12).color(style::MUTED),
+            pick_list(m.features.clone(), Some(m.features[i].clone()), on).padding([6, 10]).text_size(13).style(style::select),
+        ]
+        .spacing(4)
+    };
+    let swatch = |color: Color| container(Space::new().width(10).height(10)).style(style::rounded_fill(color, 5.0));
+    let legend = row![
+        swatch(style::INK),
+        muted("non").size(12),
+        swatch(style::COPPER),
+        muted("oui").size(12),
+        container(Space::new().width(12).height(12)).style(|_| container::Style {
+            border: iced::Border { color: style::INK, width: 1.5, radius: 6.0.into() },
+            ..container::Style::default()
+        }),
+        muted("mal prédit").size(12),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let note = if dims > 2 {
+        "Fond : la réponse du modèle en chaque point du plan, les autres colonnes tenues à leur moyenne. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+    } else {
+        "Fond : la réponse du modèle en chaque point du plan. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+    };
+    Some(
+        column![
+            row![text("Les classes sur deux colonnes").size(13).font(BOLD), fill_x(), legend].align_y(Alignment::Center),
+            row![pick("Abscisse", ax, Message::KnnAxisX), pick("Ordonnée", ay, Message::KnnAxisY)].spacing(12),
+            canvas(KnnPlaneChart {
+                neighbors: n,
+                x_test: &c.x_test,
+                y_true: &e.y_true,
+                y_pred: &e.y_pred,
+                axes: (ax, ay),
+                names: (&m.features[ax], &m.features[ay]),
+                scaling: m.scaling.as_ref(),
+            })
+            .width(Fill)
+            .height(320),
+            text(note).size(12).color(style::MUTED),
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
+/// Plus proches voisins : bonnes réponses selon le nombre de voisins, avec sa légende.
+fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
+    let c = e.k_curve.as_ref()?;
+    let best = c.test.iter().enumerate().fold(0, |b, (i, v)| if *v > c.test[b] { i } else { b });
+    let pct = |v: f32| format!("{} %", (v * 100.0).round());
+    let advice = match c.test.get(c.k.saturating_sub(1)) {
+        Some(&now) if best + 1 != c.k && c.test[best] - now >= 0.01 => format!(
+            "Avec {} voisins, le modèle atteindrait {} de bonnes réponses en vérification, contre {} avec {} aujourd'hui.",
+            best + 1,
+            pct(c.test[best]),
+            pct(now),
+            c.k
+        ),
+        Some(_) => format!("Avec {} voisins, le modèle est au mieux de ce que permettent ces données.", c.k),
+        None => format!("Courbe tracée de 1 à {} voisins.", c.test.len()),
+    };
+    Some(
+        column![
+            row![
+                text("Bonnes réponses selon le nombre de voisins").size(13).font(BOLD),
+                fill_x(),
+                muted("trait plein : vérification · pointillé : apprentissage").size(12)
+            ]
+            .align_y(Alignment::Center),
+            canvas(KCurveChart { train: &c.train, test: &c.test, k: c.k }).width(Fill).height(200),
+            text(advice).size(13).color(style::MUTED),
+        ]
+        .spacing(10)
+        .into(),
+    )
+}
+
+/// Nom d'un modèle dans la comparaison, avec le réglage qui le distingue.
+fn model_label(app: &App, id: usize) -> String {
+    let Some(n) = app.graph.node(id) else { return "Modèle".into() };
+    let title = n.kind.title();
+    if n.kind == BlockType::KNearestNeighbors {
+        format!("{title} · k = {}", n.params.k)
+    } else if n.kind.is_iterative() {
+        format!("{title} · vitesse {}", fmt::short(n.params.lr))
+    } else {
+        title.to_string()
+    }
+}
+
+/// Comparaison des modèles entraînés ensemble, quand il y en a plusieurs.
+fn comparison<'a>(app: &'a App) -> Option<El<'a>> {
+    let models = app.compared();
+    if models.len() < 2 {
+        return None;
+    }
+    let active = app.model_id();
+    let same_task = models.iter().all(|(_, m, _)| m.is_classifier() == models[0].1.is_classifier());
+    let same_rows = models.iter().all(|(_, _, e)| e.y_true == models[0].2.y_true);
+    let best = models
+        .iter()
+        .filter(|_| same_task)
+        .max_by(|a, b| a.2.metrics.score().total_cmp(&b.2.metrics.score()))
+        .map(|(id, ..)| *id);
+    let (score_head, second_head) = if same_task {
+        (models[0].2.metrics.score_name(), models[0].2.metrics.second().0)
+    } else {
+        ("Score", "Second")
+    };
+
+    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
+    let mut table = column![
+        row![
+            text("Modèle").size(12).color(style::MUTED).width(Length::FillPortion(2)),
+            head(score_head),
+            head(second_head),
+            head("Sur l'apprentissage"),
+            head("Temps"),
+            head(""),
+        ]
+        .padding([10, 20])
+    ];
+    let mut ranked = models.clone();
+    ranked.sort_by(|a, b| b.2.metrics.score().total_cmp(&a.2.metrics.score()));
+    for (id, m, e) in ranked {
+        let shown = active == Some(id);
+        let tag = if Some(id) == best { "Meilleur score" } else { "" };
+        let line = row![
+            column![
+                text(model_label(app, id)).size(14).font(BOLD),
+                text(tag).size(12).color(style::COPPER),
+            ]
+            .width(Length::FillPortion(2)),
+            text(pct(e.metrics.score())).size(14).font(BOLD).width(Fill),
+            text(e.metrics.second().1).size(14).width(Fill),
+            text(pct(m.train_score)).size(14).width(Fill),
+            text(fmt::duration_ms(m.duration)).size(14).width(Fill),
+            text(if shown { "Affiché ci-dessous" } else { "Voir le détail" })
+                .size(12)
+                .color(if shown { style::MUTED } else { style::COPPER })
+                .width(Fill),
+        ]
+        .padding([12, 20])
+        .align_y(Alignment::Center);
+        let line = button(line).width(Fill).padding(0).style(style::btn_ghost).on_press(Message::PickModel(id));
+        table = table.push(hline()).push(if shown {
+            container(line).width(Fill).style(style::fill(style::COPPER_SOFT))
+        } else {
+            container(line).width(Fill)
+        });
+    }
+
+    let subtitle = if same_rows {
+        format!("{} modèles évalués sur les mêmes {} lignes de test. Cliquez sur un modèle pour voir son détail.", models.len(), fmt::int(models[0].2.y_true.len()))
+    } else {
+        "Attention : ces modèles ne sont pas évalués sur les mêmes lignes ; reliez-les au même découpage pour une comparaison équitable.".into()
+    };
+    let mut block = column![
+        column![section("Comparaison des modèles"), text(subtitle).size(13).color(if same_rows { style::MUTED } else { style::COPPER })].spacing(4),
+        container(table).width(Fill).clip(true).style(style::card),
+    ]
+    .spacing(14);
+    if !same_task {
+        block = block.push(text("Ces modèles ne prédisent pas le même type de valeur : leurs scores ne se comparent pas directement.").size(13).color(style::COPPER));
+    }
+    Some(block.into())
+}
+
 fn results_page(app: &App) -> El<'_> {
     let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) else {
         let action = (!app.is_running()).then_some(("Entraîner", Message::Launch));
@@ -1226,7 +1450,10 @@ fn results_page(app: &App) -> El<'_> {
             format!("Il répond correctement dans {} des cas, sur {} lignes qu'il n'avait jamais vues.", pct(accuracy), fmt::int(n_test)),
         ),
     };
-    let model_title = app.model_id().and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title);
+    let model_title = match app.model_id() {
+        Some(id) if app.compared().len() > 1 => model_label(app, id),
+        id => id.and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title).to_string(),
+    };
     let mut intro = column![kicker(format!("{model_title} · {target}")), h1(headline), text(detail).size(16).color(style::MUTED)].spacing(8);
     if app.dirty {
         intro = intro.push(
@@ -1235,14 +1462,36 @@ fn results_page(app: &App) -> El<'_> {
     }
 
     // ce qui compte le plus, et quelques prédictions
-    let weights = card(
-        column![
-            column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
-                .spacing(2),
-            weight_bars(m, true),
-        ]
-        .spacing(18),
-    );
+    let weights = match &m.neighbors {
+        Some(n) => card(
+            column![
+                column![section(format!("Comment le modèle décide {target}")), text("Par comparaison avec les lignes d'apprentissage").size(12).color(style::MUTED)]
+                    .spacing(2),
+                text(format!(
+                    "Pour une nouvelle ligne, le modèle cherche les {} lignes d'apprentissage qui lui ressemblent le plus, puis retient la réponse la plus fréquente parmi elles.",
+                    n.k
+                ))
+                .size(14),
+                knn_plane(app, m, e).unwrap_or_else(|| Space::new().into()),
+                knn_curve(e).unwrap_or_else(|| column![
+                    kv("Voisins consultés", val(n.k.to_string())),
+                    kv("Lignes mémorisées", val(fmt::int(n.y.len()))),
+                    kv("Colonnes comparées", val(m.features.len().to_string())),
+                ]
+                .spacing(6)
+                .into()),
+            ]
+            .spacing(18),
+        ),
+        None => card(
+            column![
+                column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
+                    .spacing(2),
+                weight_bars(m, true),
+            ]
+            .spacing(18),
+        ),
+    };
     let mut table = column![
         row![
             text("Ligne").size(12).color(style::MUTED).width(Fill),
@@ -1275,8 +1524,12 @@ fn results_page(app: &App) -> El<'_> {
     } else {
         m.stop.label().into()
     };
+    let first_stat = match &m.neighbors {
+        Some(n) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
+        None => stat_card("Passes", fmt::int(m.epochs), passes_sub),
+    };
     let stats = row![
-        stat_card("Passes", fmt::int(m.epochs), passes_sub),
+        first_stat,
         stat_card("Temps de calcul", fmt::duration_ms(m.duration), "sur cet ordinateur".into()),
         stat_card(
             "Données",
@@ -1328,8 +1581,14 @@ fn results_page(app: &App) -> El<'_> {
             column![row![section(prediction_title(e)), fill_x(), muted(hint).size(12)].align_y(Alignment::Center), prediction_chart(e, unit, 240.0)]
                 .spacing(12),
         );
-        let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
-        details = details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16));
+        details = match &m.neighbors {
+            // pas de passes ni de poids : la courbe d'erreur et les poids n'ont pas de sens
+            Some(_) => details.push(row![scatter, card(measures)].spacing(16)),
+            None => {
+                let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
+                details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16))
+            }
+        };
     }
 
     // historique des entraînements (maquette 11)
@@ -1338,16 +1597,17 @@ fn results_page(app: &App) -> El<'_> {
     let mut history = column![
         row![head("Essai"), head("Modèle"), head(score_head), head("Vitesse"), head("Même échelle"), head("Fin"), head("")].padding([10, 20])
     ];
-    let last = app.history.len().saturating_sub(1);
-    for (i, r) in app.history.iter().enumerate() {
-        let current = i == last;
+    let last = app.history.last().map_or(0, |r| r.run);
+    let active = app.model_id();
+    for r in &app.history {
+        let current = r.run == last && Some(r.node) == active;
         let end = match r.stop {
             Some(s) if r.lr.is_some() => format!("{} passes, {s}", fmt::int(r.epochs)),
             Some(s) => s.to_string(),
             None => "—".into(),
         };
         let line = row![
-            text(format!("Essai {}", i + 1)).size(14).width(Fill),
+            text(format!("Essai {}", r.run)).size(14).width(Fill),
             text(r.model).size(14).width(Fill),
             text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD).width(Fill),
             text(r.lr.map_or("—".into(), fmt::short)).size(14).width(Fill),
@@ -1370,7 +1630,11 @@ fn results_page(app: &App) -> El<'_> {
     ]
     .spacing(14);
 
-    let main = column![intro, row![weights, predictions].spacing(16), stats, details, history_block].spacing(32);
+    let mut main = column![intro].spacing(32);
+    if let Some(c) = comparison(app) {
+        main = main.push(c);
+    }
+    let main = main.push(row![weights, predictions].spacing(16)).push(stats).push(details).push(history_block);
 
     // essayer une prédiction
     let target_title = app.target_name().map_or("Valeur".into(), |t| pretty(&t));
