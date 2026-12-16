@@ -3,7 +3,7 @@ use crate::{
         callback::{Control, EpochInfo},
         evaluate::evaluate,
         model::Model,
-    }, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, scaler::StandardScaler}, utils::split::train_test_split,
+    }, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, scaler::StandardScaler}, utils::split::train_test_split,
 };
 use std::collections::HashMap;
 
@@ -29,6 +29,9 @@ pub enum BlockKind {
         seed: Option<u64>,
     },
     Impute {strategy: ImputerStrategy},
+    // Dataset -> Dataset : les colonnes texte deviennent des colonnes 0/1.
+    // À placer entre LoadCsv et SplitTarget.
+    OneHotEncode,
     StandardScale,
     SimpleLinearRegression,
     KNearestNeighbors {
@@ -58,6 +61,7 @@ impl BlockKind {
         match self {
             BlockKind::LoadCsv { .. } => "LoadCsv",
             BlockKind::Impute { .. } => "Imputer",
+            BlockKind::OneHotEncode => "OneHotEncoder",
             BlockKind::SplitTarget { .. } => "SplitTarget",
             BlockKind::TrainTestSplit { .. } => "TrainTestSplit",
             BlockKind::StandardScale => "Scaler",
@@ -72,7 +76,7 @@ impl BlockKind {
     pub fn inputs(&self) -> Vec<Port> {
         match self {
             BlockKind::LoadCsv { .. } => vec![],
-            BlockKind::SplitTarget { .. } => vec![Port {
+            BlockKind::SplitTarget { .. } | BlockKind::OneHotEncode => vec![Port {
                 name: DATASET,
                 value_type: ValueType::Dataset,
             }],
@@ -126,7 +130,7 @@ impl BlockKind {
 
     pub fn outputs(&self) -> Vec<Port> {
         match self {
-            BlockKind::LoadCsv { .. } => vec![Port {
+            BlockKind::LoadCsv { .. } | BlockKind::OneHotEncode => vec![Port {
                 name: DATASET,
                 value_type: ValueType::Dataset,
             }],
@@ -233,6 +237,23 @@ impl BlockKind {
 
             }
 
+            BlockKind::OneHotEncode => {
+                let dataset = input(inputs, DATASET)?.as_dataset()?;
+
+                // pas de colonne texte : rien à encoder, le dataset passe tel quel
+                if dataset.text_columns().is_empty() {
+                    return Ok(HashMap::from([(DATASET, Value::Dataset(dataset.clone()))]));
+                }
+
+                // apprend les catégories sur toutes les lignes, avant la séparation
+                // train / test (même place que l'Imputer et le Scaler)
+                let mut encoder = OneHotEncoder::new();
+                encoder.fit(dataset.text_columns())?;
+                let encoded = encoder.transform_dataset(dataset)?;
+
+                Ok(HashMap::from([(DATASET, Value::Dataset(encoded))]))
+            }
+
             BlockKind::SimpleLinearRegression => {
                 let x = input(inputs, X)?.as_features()?;
                 let y = input(inputs, Y)?.as_target()?;
@@ -309,7 +330,8 @@ fn input<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input_treat::dataset::Dataset;
+    use crate::input_treat::dataset::{Dataset, TextColumn};
+    use crate::input_treat::loader::parse_csv;
     use crate::model::evaluate::EvaluationReport;
 
     // Lance un bloc sans s'occuper des epochs
@@ -378,6 +400,7 @@ mod tests {
                 tol: None,
             },
             BlockKind::Impute { strategy: ImputerStrategy::Mean },
+            BlockKind::OneHotEncode,
             BlockKind::KNearestNeighbors { k: 3 },
             BlockKind::Evaluate,
         ]
@@ -861,5 +884,173 @@ mod tests {
         .unwrap();
 
         assert_eq!(count, 0);
+    }
+
+    // ---------- one-hot ----------
+
+    #[test]
+    fn one_hot_encode_block_name_and_ports() {
+        let kind = BlockKind::OneHotEncode;
+
+        assert_eq!(kind.name(), "OneHotEncoder");
+        assert_eq!(kind.inputs().len(), 1);
+        assert_eq!(kind.inputs()[0].name, DATASET);
+        assert_eq!(kind.inputs()[0].value_type, ValueType::Dataset);
+        assert_eq!(kind.outputs().len(), 1);
+        assert_eq!(kind.outputs()[0].name, DATASET);
+        assert_eq!(kind.outputs()[0].value_type, ValueType::Dataset);
+    }
+
+    #[test]
+    fn one_hot_encode_then_split_target() {
+        // comme un LoadCsv : surface numérique, ville texte, prix cible
+        let dataset = Value::Dataset(
+            parse_csv("surface,ville,prix\n50,Paris,300\n80,Lyon,250\n30,Paris,200\n40,,100")
+                .unwrap(),
+        );
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let encoded = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+        let ds = encoded.get(DATASET).unwrap().as_dataset().unwrap();
+        assert_eq!(ds.headers(), &["surface", "prix", "ville_Lyon", "ville_Paris"]);
+        assert!(ds.text_columns().is_empty());
+
+        let split_inputs = HashMap::from([(DATASET, encoded.get(DATASET).unwrap())]);
+        let kind = BlockKind::SplitTarget {
+            target: "prix".to_string(),
+        };
+        let outputs = run(&kind, &split_inputs).unwrap();
+
+        assert_eq!(
+            outputs.get(X).unwrap().as_features().unwrap(),
+            &[
+                vec![50.0, 0.0, 1.0],
+                vec![80.0, 1.0, 0.0],
+                vec![30.0, 0.0, 1.0],
+                // ville vide -> zéros
+                vec![40.0, 0.0, 0.0],
+            ]
+        );
+        assert_eq!(
+            outputs.get(Y).unwrap().as_target().unwrap(),
+            &[300.0, 250.0, 200.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn one_hot_encode_without_text_columns_passes_through() {
+        let dataset = sample(ValueType::Dataset);
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let outputs = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+
+        let ds = outputs.get(DATASET).unwrap().as_dataset().unwrap();
+        let original = dataset.as_dataset().unwrap();
+        assert_eq!(ds.headers(), original.headers());
+        assert_eq!(ds.rows(), original.rows());
+        assert!(ds.text_columns().is_empty());
+    }
+
+    #[test]
+    fn one_hot_encode_text_column_with_only_missing_values_returns_error() {
+        let dataset = Value::Dataset(
+            Dataset::with_text_columns(
+                vec!["y".to_string()],
+                vec![vec![1.0], vec![2.0]],
+                vec![TextColumn::new(
+                    "ville".to_string(),
+                    vec![String::new(), String::new()],
+                )],
+            )
+            .unwrap(),
+        );
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let result = run(&BlockKind::OneHotEncode, &inputs);
+
+        assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    #[test]
+    fn one_hot_encode_wrong_value_type_returns_error() {
+        let x = sample(ValueType::Features);
+        let inputs = HashMap::from([(DATASET, &x)]);
+
+        let result = run(&BlockKind::OneHotEncode, &inputs);
+
+        assert!(matches!(result, Err(ForgeError::TypeMissMatch { .. })));
+    }
+
+    #[test]
+    fn one_hot_encode_never_calls_the_epoch_callback() {
+        let dataset = Value::Dataset(parse_csv("ville,y\nParis,1\nLyon,2").unwrap());
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let mut count = 0;
+        BlockKind::OneHotEncode
+            .run(&inputs, &mut |_| {
+                count += 1;
+                Control::Continue
+            })
+            .unwrap();
+
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn one_hot_encode_constant_column_then_scale_has_no_zero_variance() {
+        // "pays" toujours France : aucune colonne 0/1, le Scaler ne voit pas de colonne constante
+        let dataset = Value::Dataset(
+            parse_csv(
+                "surface,ville,pays,prix\n50,Paris,France,300\n80,Lyon,France,250\n30,Paris,France,200\n40,,France,100",
+            )
+            .unwrap(),
+        );
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let encoded = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+        let ds = encoded.get(DATASET).unwrap().as_dataset().unwrap();
+        assert_eq!(ds.headers(), &["surface", "prix", "ville_Lyon", "ville_Paris"]);
+        assert!(ds.text_columns().is_empty());
+
+        let split_inputs = HashMap::from([(DATASET, encoded.get(DATASET).unwrap())]);
+        let kind = BlockKind::SplitTarget {
+            target: "prix".to_string(),
+        };
+        let split = run(&kind, &split_inputs).unwrap();
+
+        let scale_inputs = HashMap::from([(X, split.get(X).unwrap())]);
+        let scaled = run(&BlockKind::StandardScale, &scale_inputs).unwrap();
+        let x = scaled.get(X).unwrap().as_features().unwrap();
+        assert_eq!(x.len(), 4);
+        assert!(x.iter().all(|r| r.len() == 3 && r.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn one_hot_encode_only_constant_text_without_numeric_returns_error() {
+        let dataset = Value::Dataset(parse_csv("pays\nFrance\nFrance").unwrap());
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let result = run(&BlockKind::OneHotEncode, &inputs);
+
+        assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    #[test]
+    fn one_hot_encode_too_many_categories_returns_error() {
+        // identifiant : 60 valeurs différentes, au-delà de la limite par défaut (50)
+        let mut csv = String::from("id,y\n");
+        for i in 0..60 {
+            csv.push_str(&format!("client{i},{i}\n"));
+        }
+        let dataset = Value::Dataset(parse_csv(&csv).unwrap());
+        let inputs = HashMap::from([(DATASET, &dataset)]);
+
+        let result = run(&BlockKind::OneHotEncode, &inputs);
+
+        assert!(matches!(
+            result,
+            Err(ForgeError::TooManyCategories { ref column, count: 60, max: 50, .. }) if column == "id"
+        ));
     }
 }
