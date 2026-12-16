@@ -41,6 +41,7 @@ impl Category {
 pub enum BlockType {
     LoadCsv,
     SelectTarget,
+    OneHotEncode,
     Impute,
     TrainTestSplit,
     Normalisation,
@@ -59,9 +60,10 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 11] = [
+    pub const ALL: [BlockType; 12] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
+        BlockType::OneHotEncode,
         BlockType::Impute,
         BlockType::TrainTestSplit,
         BlockType::Normalisation,
@@ -78,6 +80,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "load_csv",
             BlockType::SelectTarget => "select_target",
+            BlockType::OneHotEncode => "one_hot_encode",
             BlockType::Impute => "impute",
             BlockType::TrainTestSplit => "train_test_split",
             BlockType::Normalisation => "standard_scale",
@@ -98,6 +101,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charger CSV",
             BlockType::SelectTarget => "Choisir la cible",
+            BlockType::OneHotEncode => "Encoder le texte",
             BlockType::Impute => "Compléter les manques",
             BlockType::TrainTestSplit => "Séparer",
             BlockType::Normalisation => "Normaliser",
@@ -114,6 +118,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charge votre fichier CSV (séparateur virgule, point-virgule ou tabulation). Le fichier reste sur cet ordinateur.",
             BlockType::SelectTarget => "Désigne la colonne à prédire. Les autres colonnes servent de base à la prédiction.",
+            BlockType::OneHotEncode => "Transforme chaque colonne de texte (ville, couleur…) en colonnes à 0 ou 1, une par valeur. À placer juste après « Charger CSV », avant « Choisir la cible ».",
             BlockType::Impute => "Remplit les cases vides du fichier par la moyenne ou la médiane de leur colonne. À placer avant « Normaliser ».",
             BlockType::TrainTestSplit => "Réserve une partie des lignes pour tester le modèle sur des données qu'il n'a jamais vues.",
             BlockType::Normalisation => "Ramène toutes les colonnes à la même échelle pour un apprentissage plus rapide et plus stable.",
@@ -129,7 +134,7 @@ impl BlockType {
     pub fn category(self) -> Category {
         match self {
             BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
-            BlockType::Impute | BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
+            BlockType::OneHotEncode | BlockType::Impute | BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
             | BlockType::RidgeRegression
@@ -271,6 +276,7 @@ impl Params {
         match kind {
             BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
             BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
+            BlockType::OneHotEncode => BlockKind::OneHotEncode,
             BlockType::Impute => BlockKind::Impute { strategy: self.fill.engine() },
             BlockType::TrainTestSplit => BlockKind::TrainTestSplit {
                 test_size: self.test_size,
@@ -602,6 +608,27 @@ mod tests {
         let b = g.add(BlockType::Normalisation, Point::ORIGIN);
         g.connect(a, X, b, X).unwrap();
         assert!(g.connect(b, X, a, X).is_err());
+    }
+
+    #[test]
+    fn one_hot_block_round_trips_through_its_key() {
+        assert_eq!(BlockType::from_key("one_hot_encode"), Some(BlockType::OneHotEncode));
+        assert_eq!(BlockType::OneHotEncode.category(), Category::Prep);
+    }
+
+    #[test]
+    fn one_hot_sits_between_load_and_select_target() {
+        let mut g = Graph::default();
+        let load = g.add(BlockType::LoadCsv, Point::ORIGIN);
+        let enc = g.add(BlockType::OneHotEncode, Point::ORIGIN);
+        let s = g.add(BlockType::SelectTarget, Point::ORIGIN);
+        let norm = g.add(BlockType::Normalisation, Point::ORIGIN);
+        g.connect(load, DATASET, enc, DATASET).unwrap();
+        g.connect(enc, DATASET, s, DATASET).unwrap();
+        // un dataset, pas des variables : pas après « Choisir la cible »
+        assert!(g.connect(s, X, enc, DATASET).is_err());
+        assert!(g.connect(enc, DATASET, norm, X).is_err());
+        assert_eq!(g.upstream(s, |k| k == BlockType::LoadCsv), Some(load));
     }
 
     #[test]

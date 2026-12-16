@@ -43,6 +43,17 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
             });
             frame.stroke(&path, s);
         }
+        BlockType::OneHotEncode => {
+            // une ligne de quatre cases vides, une seule allumée : le « 1 » parmi les « 0 »
+            for (i, x) in [-6.75, -3.25, 0.25, 3.75].into_iter().enumerate() {
+                let cell = Path::rounded_rectangle(p(x, -1.5), Size::new(3.0 * k, 3.0 * k), border::Radius::from(0.8 * k));
+                if i == 2 {
+                    frame.fill(&cell, color);
+                } else {
+                    frame.stroke(&cell, s);
+                }
+            }
+        }
         BlockType::Impute => {
             // grille de 2 × 2 cases : trois pleines, la quatrième en train d'être remplie
             for (x, y) in [(-3.0, -3.0), (3.0, -3.0), (-3.0, 3.0)] {

@@ -374,10 +374,22 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
     match node.kind {
         BlockType::LoadCsv => {
             let name = std::path::Path::new(&p.path).file_name().map_or("—".into(), |n| n.to_string_lossy().to_string());
-            let size = app
-                .datasets
-                .get(&p.path)
-                .map_or("—".into(), |d| format!("{} × {}", fmt::int(d.dataset.n_row()), d.dataset.n_cols() - p.excluded.len()));
+            let size = app.datasets.get(&p.path).map_or("—".into(), |d| {
+                // cibles des « Choisir la cible » alimentés par ce fichier : jamais retirées
+                let targets: Vec<&str> = app
+                    .graph
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == BlockType::SelectTarget)
+                    .filter(|n| app.graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
+                    .map(|n| n.params.target.as_str())
+                    .collect();
+                let in_file = |e: &str| d.dataset.headers().iter().any(|h| h == e) || d.dataset.text_column(e).is_ok();
+                // seules les exclusions qui visent une colonne du fichier (pas d'anciens noms)
+                let excluded = p.excluded.iter().filter(|e| in_file(e) && !targets.contains(&e.as_str())).count();
+                let cols = d.dataset.n_cols() + d.dataset.text_columns().len();
+                format!("{} × {}", fmt::int(d.dataset.n_row()), cols.saturating_sub(excluded))
+            });
             vec![("fichier".into(), truncate(&name, 17)), ("taille".into(), size)]
         }
         BlockType::SelectTarget => {
@@ -387,6 +399,7 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             ("part test".into(), format!("{} %", (p.test_size * 100.0).round())),
             ("mélange".into(), if p.shuffle { "oui".into() } else { "non".into() }),
         ],
+        BlockType::OneHotEncode => vec![("encodage".into(), "0 / 1 par valeur".into())],
         BlockType::Impute => vec![("remplace par".into(), p.fill.label().into())],
         BlockType::Normalisation => vec![("méthode".into(), "standard".into())],
         BlockType::SimpleRegression => vec![("méthode".into(), "moindres carrés".into())],
@@ -530,5 +543,90 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
                 ..label_text(&fmt::num(*losses.last().unwrap(), 1), Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DataInfo;
+    use crate::graph::Graph;
+    use ml::pipelines::block::DATASET;
+
+    // ---------- footer « Charger CSV » : taille ----------
+
+    /// a, b numériques, ville texte, y cible : 4 colonnes.
+    fn app(name: &str) -> App {
+        let mut s = String::from("a,b,ville,y\n");
+        for i in 0..5 {
+            s.push_str(&format!("{i},{},{},{}\n", i % 2, ["Paris", "Lyon"][i % 2], 2 * i));
+        }
+        let path = std::env::temp_dir().join(name).to_string_lossy().to_string();
+        std::fs::write(&path, s).unwrap();
+        let mut app = App::init();
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        app.graph = Graph::demo(path, "y".into());
+        app
+    }
+
+    fn size(app: &App) -> String {
+        let load = app.load_node().unwrap();
+        footer(app, load).into_iter().find(|(k, _)| k == "taille").unwrap().1
+    }
+
+    fn exclude(app: &mut App, cols: &[&str]) {
+        let load = app.graph.first(|k| k == BlockType::LoadCsv).unwrap();
+        app.graph.node_mut(load).unwrap().params.excluded = cols.iter().map(|c| c.to_string()).collect();
+    }
+
+    #[test]
+    fn load_footer_counts_text_columns() {
+        let app = app("forge_editor_footer_all.csv");
+        assert_eq!(size(&app), "5 × 4");
+    }
+
+    #[test]
+    fn load_footer_subtracts_real_numeric_and_text_exclusions() {
+        let mut app = app("forge_editor_footer_real.csv");
+        exclude(&mut app, &["b", "ville"]);
+        assert_eq!(size(&app), "5 × 2");
+    }
+
+    #[test]
+    fn load_footer_ignores_stale_exclusions() {
+        let mut app = app("forge_editor_footer_stale.csv");
+        exclude(&mut app, &["ancienne", "b"]);
+        assert_eq!(size(&app), "5 × 3");
+    }
+
+    #[test]
+    fn load_footer_ignores_target_exclusion() {
+        let mut app = app("forge_editor_footer_target.csv");
+        exclude(&mut app, &["y"]);
+        assert_eq!(size(&app), "5 × 4");
+    }
+
+    #[test]
+    fn load_footer_target_through_encoder_is_still_ignored() {
+        let mut app = app("forge_editor_footer_enc.csv");
+        let load = app.graph.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select, DATASET).unwrap();
+        exclude(&mut app, &["y", "ville"]);
+        assert_eq!(size(&app), "5 × 3");
+    }
+
+    #[test]
+    fn load_footer_target_of_another_file_is_subtracted() {
+        // « Choisir la cible » d'un autre fichier : sa cible n'est pas protégée ici
+        let mut app = app("forge_editor_footer_other.csv");
+        let select = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        app.graph.node_mut(select).unwrap().params.target = "a".into();
+        let other = app.graph.add(BlockType::LoadCsv, Point::new(0.0, 0.0));
+        app.graph.connect(other, DATASET, select, DATASET).unwrap();
+        exclude(&mut app, &["a"]);
+        assert_eq!(size(&app), "5 × 3");
     }
 }

@@ -16,15 +16,16 @@ use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
 use ml::{
     classification::regression_logistic::LogisticRegression,
-    input_treat::loader::load_csv,
+    input_treat::{dataset::Dataset, loader::load_csv},
     metrics::error::r2::r2,
     model::{callback::Control, model::Model},
     pipelines::{
-        block::{MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
+        block::{DATASET, MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with_events},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
+    preprocessing::one_hot::OneHotEncoder,
 };
 
 use crate::graph::{BlockType, Graph};
@@ -78,6 +79,10 @@ pub enum NodeOutput {
     Norm,
     /// Nombre de cases vides remplies.
     Impute { filled: usize },
+    /// Colonnes de texte encodées, et colonnes 0 / 1 créées à leur place.
+    /// `skipped` : colonnes de texte retirées sans colonne 0 / 1 car constantes
+    /// (une seule valeur), comptées dans `columns`.
+    OneHot { columns: usize, added: usize, skipped: usize },
     Model(ModelOut),
     Eval(EvalOut),
 }
@@ -305,8 +310,10 @@ struct Compiled {
     pipeline: Pipeline,
     gui_to_lib: HashMap<usize, LibId>,
     lib_to_gui: HashMap<LibId, usize>,
-    /// Colonnes de chaque bloc « Charger CSV » (après exclusion).
+    /// Colonnes numériques de chaque bloc « Charger CSV » (après exclusion).
     headers: HashMap<usize, Vec<String>>,
+    /// Colonnes de texte de chaque bloc « Charger CSV » (après exclusion).
+    texts: HashMap<usize, Vec<String>>,
     rows: HashMap<usize, usize>,
 }
 
@@ -323,6 +330,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     let mut gui_to_lib = HashMap::new();
     let mut lib_to_gui = HashMap::new();
     let mut headers = HashMap::new();
+    let mut texts = HashMap::new();
     let mut rows = HashMap::new();
 
     for node in &graph.nodes {
@@ -335,29 +343,28 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                 let dataset = load_csv(&params.path)
                     .map_err(|e| format!("Lecture de {} impossible : {e}", params.path))?;
                 let all = dataset.headers().to_vec();
-                // les cibles en aval ne sont jamais retirées
+                let all_texts: Vec<String> = dataset.text_columns().iter().map(|t| t.name().to_string()).collect();
+                // les cibles en aval (directement ou après « Encoder le texte ») ne sont jamais retirées
                 let targets: Vec<String> = graph
-                    .edges
+                    .nodes
                     .iter()
-                    .filter(|e| e.from == node.id)
-                    .filter_map(|e| graph.node(e.to))
                     .filter(|n| n.kind == BlockType::SelectTarget)
+                    .filter(|n| graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
                     .map(|n| n.params.target.clone())
                     .collect();
                 let excluded: Vec<&String> = params
                     .excluded
                     .iter()
-                    .filter(|c| all.contains(c) && !targets.contains(c))
+                    .filter(|c| (all.contains(c) || all_texts.contains(c)) && !targets.contains(c))
                     .collect();
                 if !excluded.is_empty() {
-                    params.path = write_filtered_csv(node.id, &all, dataset.rows(), &excluded)?;
+                    params.path = write_filtered_csv(node.id, &dataset, &excluded)?;
                 }
-                let kept: Vec<String> = all
-                    .iter()
-                    .filter(|h| !excluded.contains(h))
-                    .cloned()
-                    .collect();
-                headers.insert(node.id, kept);
+                let kept = |names: &[String]| -> Vec<String> {
+                    names.iter().filter(|h| !excluded.contains(h)).cloned().collect()
+                };
+                headers.insert(node.id, kept(&all));
+                texts.insert(node.id, kept(&all_texts));
                 rows.insert(node.id, dataset.n_row());
             }
             BlockType::SelectTarget => {
@@ -389,6 +396,12 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         .filter(|n| n.kind == BlockType::SelectTarget)
     {
         if let Some(load) = graph.upstream(node.id, |k| k == BlockType::LoadCsv) {
+            if texts[&load].contains(&node.params.target) {
+                return Err(format!(
+                    "La colonne « {} » contient du texte : elle ne peut pas servir de cible.",
+                    node.params.target
+                ));
+            }
             if !headers[&load].contains(&node.params.target) {
                 return Err(format!(
                     "Colonne cible « {} » introuvable.",
@@ -403,27 +416,52 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         gui_to_lib,
         lib_to_gui,
         headers,
+        texts,
         rows,
     })
 }
 
-fn write_filtered_csv(
-    id: usize,
-    headers: &[String],
-    rows: &[Vec<f32>],
-    excluded: &[&String],
-) -> Result<String, String> {
+/// Champ CSV entre guillemets s'il contient un séparateur, un guillemet ou un saut de ligne.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', ';', '\t', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Réécrit le CSV sans les colonnes exclues. Les colonnes de texte restantes suivent
+/// les colonnes numériques (« Encoder le texte » les traite par leur nom).
+fn write_filtered_csv(id: usize, dataset: &Dataset, excluded: &[&String]) -> Result<String, String> {
+    let headers = dataset.headers();
     let keep: Vec<usize> = (0..headers.len())
         .filter(|&i| !excluded.contains(&&headers[i]))
         .collect();
+    let texts: Vec<_> = dataset
+        .text_columns()
+        .iter()
+        .filter(|t| !excluded.iter().any(|e| e.as_str() == t.name()))
+        .collect();
     let mut out = keep
         .iter()
-        .map(|&i| headers[i].as_str())
+        .map(|&i| csv_field(&headers[i]))
+        .chain(texts.iter().map(|t| csv_field(t.name())))
         .collect::<Vec<_>>()
         .join(",");
     out.push('\n');
-    for row in rows {
-        let line: Vec<String> = keep.iter().map(|&i| row[i].to_string()).collect();
+    for (r, row) in dataset.rows().iter().enumerate() {
+        let line: Vec<String> = keep
+            .iter()
+            .map(|&i| row[i].to_string())
+            .chain(texts.iter().map(|t| csv_field(&t.values()[r])))
+            .collect();
+        // une seule colonne, vide : une ligne vide serait sautée à la relecture
+        if let [only] = line.as_slice() {
+            if only.is_empty() {
+                out.push_str("\"\"\n");
+                continue;
+            }
+        }
         out.push_str(&line.join(","));
         out.push('\n');
     }
@@ -520,7 +558,7 @@ fn run_inner(
             Control::Continue
         }
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(err)?;
 
     let ctx = Extract {
         graph,
@@ -533,7 +571,7 @@ fn run_inner(
         let out = match node.kind {
             BlockType::LoadCsv => NodeOutput::Load {
                 rows: c.rows[&node.id],
-                cols: c.headers[&node.id].len(),
+                cols: c.headers[&node.id].len() + c.texts[&node.id].len(),
             },
             BlockType::SelectTarget => NodeOutput::Target {
                 features: ctx.features(node.id).len(),
@@ -543,6 +581,24 @@ fn run_inner(
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
+            BlockType::OneHotEncode => {
+                let before = ctx.input(node.id, DATASET)?.as_dataset().map_err(err)?;
+                let after = ctx.value(lib, DATASET)?.as_dataset().map_err(err)?;
+                // colonnes constantes : on refait le fit (même réglage que le bloc) et
+                // on demande à l'encodeur lui-même, seule source de la règle
+                let skipped = if before.text_columns().is_empty() {
+                    0
+                } else {
+                    let mut encoder = OneHotEncoder::new();
+                    encoder.fit(before.text_columns()).map_err(err)?;
+                    encoder.skipped_columns().len()
+                };
+                NodeOutput::OneHot {
+                    columns: before.text_columns().len() - after.text_columns().len(),
+                    added: after.n_cols() - before.n_cols(),
+                    skipped,
+                }
+            }
             BlockType::Impute => NodeOutput::Impute {
                 filled: ctx.input(node.id, X)?.as_features().map_err(err)?.iter().flatten().filter(|v| v.is_nan()).count(),
             },
@@ -602,8 +658,15 @@ fn run_inner(
     Ok(result)
 }
 
+/// Message d'erreur du moteur, en français pour les cas que l'utilisateur peut corriger.
 fn err(e: ml::error::error::ForgeError) -> String {
-    e.to_string()
+    use ml::error::error::ForgeError;
+    match e {
+        ForgeError::TooManyCategories { column, count, max, .. } => format!(
+            "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans l'onglet Données."
+        ),
+        e => e.to_string(),
+    }
 }
 
 /// Lecture des sorties du moteur, en suivant les fils du graphe visuel.
@@ -629,18 +692,24 @@ impl Extract<'_> {
         self.value(self.c.gui_to_lib[&e.from], e.from_port)
     }
 
-    /// Noms des variables d'un bloc « Choisir la cible ».
+    /// Noms des variables d'un bloc « Choisir la cible » : les colonnes numériques du
+    /// dataset qu'il reçoit (colonnes 0 / 1 comprises après « Encoder le texte »), sauf la cible.
     fn features(&self, select: usize) -> Vec<String> {
         let target = self
             .graph
             .node(select)
             .map(|n| n.params.target.clone())
             .unwrap_or_default();
-        self.graph
-            .upstream(select, |k| k == BlockType::LoadCsv)
-            .and_then(|l| self.c.headers.get(&l))
-            .map(|h| h.iter().filter(|c| **c != target).cloned().collect())
-            .unwrap_or_default()
+        let headers = match self.input(select, DATASET).and_then(|v| v.as_dataset().map_err(err)) {
+            Ok(dataset) => dataset.headers().to_vec(),
+            Err(_) => self
+                .graph
+                .upstream(select, |k| k == BlockType::LoadCsv)
+                .and_then(|l| self.c.headers.get(&l))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        headers.into_iter().filter(|c| *c != target).collect()
     }
 
     fn model(
@@ -1012,6 +1081,108 @@ mod tests {
         assert!(e.metrics.score() > 0.9);
     }
 
+    /// y = 3a + effet de la ville (Paris +10, Lyon -5, Nantes 0) ; quelques villes vides.
+    fn city_csv(name: &str) -> String {
+        let mut s = String::from("a,b,ville,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let (ville, effet) = [("Paris", 10.0), ("Lyon", -5.0), ("Nantes", 0.0)][i % 3];
+            // une ville sur 13 manque : ligne de zéros, effet 0 comme Nantes
+            let ville = if i % 13 == 4 && ville == "Nantes" { "" } else { ville };
+            s.push_str(&format!("{a},{b},{ville},{}\n", 3.0 * a + effet));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Le pipeline de démonstration, avec « Encoder le texte » entre « Charger CSV »
+    /// et « Choisir la cible ».
+    fn one_hot_demo(name: &str) -> (Graph, usize) {
+        use ml::pipelines::block::DATASET;
+        let mut g = Graph::demo(city_csv(name), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        g.node_mut(reg).unwrap().params.lr = 0.05;
+        g.node_mut(reg).unwrap().params.epochs = 5_000;
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = g.add(BlockType::OneHotEncode, iced::Point::new(60.0, 660.0));
+        g.connect(load, DATASET, enc, DATASET).unwrap();
+        // remplace le fil « Charger CSV » → « Choisir la cible »
+        g.connect(enc, DATASET, select, DATASET).unwrap();
+        (g, enc)
+    }
+
+    #[test]
+    fn one_hot_block_encodes_text_columns_and_the_pipeline_trains() {
+        let (g, enc) = one_hot_demo("forge_studio_one_hot.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        // la colonne texte compte dans les colonnes lues
+        assert!(matches!(r.nodes[&load], NodeOutput::Load { rows: 60, cols: 4 }), "{:?}", r.nodes[&load]);
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 1, added: 3, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert!(matches!(r.nodes[&select], NodeOutput::Target { features: 5 }), "{:?}", r.nodes[&select]);
+        let m = r.model(reg).unwrap();
+        assert_eq!(m.features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99, "{:?}", r.eval(eval).unwrap().metrics);
+        // prédiction depuis les valeurs brutes : a = 10, à Paris → 40
+        let y = m.predict(&[10.0, 3.0, 0.0, 0.0, 1.0]);
+        assert!((y - 40.0).abs() < 1.0, "prédit {y}");
+    }
+
+    #[test]
+    fn one_hot_block_keeps_text_columns_when_other_columns_are_excluded() {
+        let (mut g, enc) = one_hot_demo("forge_studio_one_hot_excl.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["b".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 1, added: 3, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+    }
+
+    #[test]
+    fn one_hot_block_can_drop_an_excluded_text_column_and_passes_through() {
+        let (mut g, enc) = one_hot_demo("forge_studio_one_hot_drop.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["ville".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 0, added: 0, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn text_columns_are_ignored_without_the_one_hot_block() {
+        let g = Graph::demo(city_csv("forge_studio_text_ignored.csv"), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let r = run_sync(g).unwrap();
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn text_target_is_reported_before_running() {
+        let (mut g, _) = one_hot_demo("forge_studio_text_target.csv");
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        g.node_mut(select).unwrap().params.target = "ville".into();
+        let e = run_sync(g).unwrap_err();
+        assert_eq!(e, "La colonne « ville » contient du texte : elle ne peut pas servir de cible.");
+    }
+
+    #[test]
+    fn filtered_csv_quotes_text_fields() {
+        assert_eq!(csv_field("Paris"), "Paris");
+        assert_eq!(csv_field("Saint-Denis, 93"), "\"Saint-Denis, 93\"");
+        assert_eq!(csv_field("dit \"le grand\""), "\"dit \"\"le grand\"\"\"");
+    }
+
     #[test]
     fn excluded_columns_are_dropped() {
         let mut g = demo("forge_studio_excl.csv");
@@ -1036,5 +1207,226 @@ mod tests {
     fn missing_file_is_reported() {
         let g = Graph::demo("introuvable.csv".into(), "y".into());
         assert!(run_sync(g).is_err());
+    }
+
+    // ---------- one-hot : colonnes constantes, limite, fichier filtré ----------
+
+    /// Comme `city_csv`, avec une colonne `pays` donnée par `pays(i)`.
+    fn country_csv(name: &str, pays: impl Fn(usize) -> &'static str) -> String {
+        let mut s = String::from("a,b,ville,pays,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let (ville, effet) = [("Paris", 10.0), ("Lyon", -5.0), ("Nantes", 0.0)][i % 3];
+            s.push_str(&format!("{a},{b},{ville},{},{}\n", pays(i), 3.0 * a + effet));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// `one_hot_demo` sur un autre fichier (la démo contient « Normaliser »).
+    fn one_hot_graph(path: String) -> (Graph, usize) {
+        let mut g = Graph::demo(path, "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        g.node_mut(reg).unwrap().params.lr = 0.05;
+        g.node_mut(reg).unwrap().params.epochs = 5_000;
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = g.add(BlockType::OneHotEncode, iced::Point::new(60.0, 660.0));
+        g.connect(load, DATASET, enc, DATASET).unwrap();
+        g.connect(enc, DATASET, select, DATASET).unwrap();
+        (g, enc)
+    }
+
+    #[test]
+    fn one_hot_constant_column_is_skipped_and_normaliser_runs() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_const.csv", |_| "France"));
+        assert!(g.first(|k| k == BlockType::Normalisation).is_some());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 3, skipped: 1 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99);
+    }
+
+    #[test]
+    fn one_hot_constant_column_with_blank_cells_is_skipped() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_const_blank.csv", |i| if i % 5 == 0 { "" } else { "France" }));
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 3, skipped: 1 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+    }
+
+    #[test]
+    fn one_hot_skipped_matches_the_encoder_with_several_constant_columns() {
+        // pays constant, zone constante avec des cases vides, ville à 3 valeurs
+        let mut s = String::from("a,b,ville,pays,zone,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let ville = ["Paris", "Lyon", "Nantes"][i % 3];
+            let zone = if i % 4 == 0 { "" } else { "Nord" };
+            s.push_str(&format!("{a},{b},{ville},France,{zone},{}\n", 3.0 * a));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_two_const.csv");
+        std::fs::write(&path, &s).unwrap();
+        let path = path.to_string_lossy().to_string();
+
+        // ce que dit l'encodeur lui-même
+        let ds = ml::input_treat::loader::parse_csv(&s).unwrap();
+        let mut encoder = OneHotEncoder::new();
+        encoder.fit(ds.text_columns()).unwrap();
+        let expected = encoder.skipped_columns().len();
+        assert_eq!(expected, 2);
+
+        let (g, enc) = one_hot_graph(path);
+        let r = run_sync(g).unwrap();
+        match &r.nodes[&enc] {
+            NodeOutput::OneHot { columns, added, skipped } => {
+                assert_eq!(*skipped, expected);
+                assert_eq!((*columns, *added), (3, 3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_hot_two_valued_column_is_not_skipped() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_two.csv", |i| if i % 2 == 0 { "France" } else { "Italie" }));
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 5, skipped: 0 }), "{:?}", r.nodes[&enc]);
+    }
+
+    #[test]
+    fn one_hot_excluding_every_text_column_still_runs() {
+        let (mut g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_no_text.csv", |_| "France"));
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["ville".into(), "pays".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&load], NodeOutput::Load { rows: 60, cols: 3 }), "{:?}", r.nodes[&load]);
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 0, added: 0, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn err_explains_too_many_categories_in_french() {
+        let e = err(ml::error::error::ForgeError::TooManyCategories {
+            context: "OneHotEncoder::fit",
+            column: "id".into(),
+            count: 60,
+            max: 50,
+        });
+        assert_eq!(
+            e,
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+        );
+    }
+
+    #[test]
+    fn err_keeps_other_engine_messages() {
+        let e = ml::error::error::ForgeError::NotFitted;
+        let expected = e.to_string();
+        assert_eq!(err(ml::error::error::ForgeError::NotFitted), expected);
+    }
+
+    #[test]
+    fn id_like_text_column_fails_the_run_with_a_french_message() {
+        let mut s = String::from("a,id,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},client{i},{}\n", 2 * i + 1));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_ids.csv");
+        std::fs::write(&path, s).unwrap();
+        let (g, _) = one_hot_graph(path.to_string_lossy().to_string());
+
+        let e = run_sync(g).unwrap_err();
+        assert_eq!(
+            e,
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+        );
+    }
+
+    #[test]
+    fn id_like_text_column_can_be_excluded_and_the_run_succeeds() {
+        let mut s = String::from("a,id,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},client{i},{}\n", 2 * i + 1));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_ids_excl.csv");
+        std::fs::write(&path, s).unwrap();
+        let (mut g, _) = one_hot_graph(path.to_string_lossy().to_string());
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["id".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert_eq!(r.model(reg).unwrap().features, ["a"]);
+    }
+
+    /// Un identifiant de bloc propre à chaque appel : le fichier filtré
+    /// (`forge_studio_{pid}_{id}.csv`) n'est partagé avec aucun autre test.
+    fn unique_id() -> usize {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // loin des identifiants des graphes de test (petits entiers)
+        usize::MAX / 2 + NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Écrit le CSV filtré, le relit, puis supprime le fichier.
+    fn filtered_round_trip(dataset: &Dataset, excluded: &[&String]) -> Dataset {
+        let path = write_filtered_csv(unique_id(), dataset, excluded).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        ml::input_treat::loader::parse_csv(&content).unwrap()
+    }
+
+    #[test]
+    fn filtered_csv_single_text_column_with_blank_cells_keeps_every_row() {
+        let ds = ml::input_treat::loader::parse_csv("a,ville\n1,Paris\n2,\n3,\n4,Lyon").unwrap();
+        let a = "a".to_string();
+
+        let back = filtered_round_trip(&ds, &[&a]);
+
+        assert_eq!(back.n_row(), 4);
+        assert!(back.headers().is_empty());
+        assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "", "", "Lyon"]);
+    }
+
+    #[test]
+    fn filtered_csv_round_trips_numbers_and_quoted_text() {
+        let content = "a;nom;\"prix; en €\";ville\n1,5;\"Dupont, Jean\";300,5;Paris\n2;\"dit \"\"le grand\"\"\";;\n;x;7;Lyon\n";
+        let ds = ml::input_treat::loader::parse_csv(content).unwrap();
+        assert_eq!(ds.headers(), &["a", "prix; en €"]);
+
+        let back = filtered_round_trip(&ds, &[]);
+
+        assert_eq!(back.headers(), ds.headers());
+        assert_eq!(back.n_row(), 3);
+        assert_eq!(back.rows()[0], vec![1.5, 300.5]);
+        assert!(back.rows()[1][1].is_nan());
+        assert!(back.rows()[2][0].is_nan());
+        assert_eq!(back.text_columns(), ds.text_columns());
+        assert_eq!(back.text_column("nom").unwrap().values(), &["Dupont, Jean", "dit \"le grand\"", "x"]);
+    }
+
+    #[test]
+    fn filtered_csv_drops_excluded_text_and_numeric_columns() {
+        let ds = ml::input_treat::loader::parse_csv("a,b,ville,pays\n1,2,Paris,France\n3,4,Lyon,France").unwrap();
+        let (b, pays) = ("b".to_string(), "pays".to_string());
+
+        let back = filtered_round_trip(&ds, &[&b, &pays]);
+
+        assert_eq!(back.headers(), &["a"]);
+        assert_eq!(back.rows(), &[vec![1.0], vec![3.0]]);
+        assert_eq!(back.text_columns().len(), 1);
+        assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "Lyon"]);
     }
 }

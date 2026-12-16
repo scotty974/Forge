@@ -25,6 +25,7 @@ use iced::keyboard::{self, key};
 use iced::{Color, Element, Point, Size, Subscription, Task, Vector};
 use ml::input_treat::{dataset::Dataset, stats::describe};
 use ml::pipelines::value::ValueType;
+use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
 use graph::{BlockType, Fill, Graph};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
@@ -447,6 +448,64 @@ impl App {
             .and_then(|n| self.datasets.get(&n.params.path))
             .map(|d| d.dataset.headers().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Les blocs « Choisir la cible » alimentés (même indirectement) par ce « Charger CSV ».
+    fn targets_of(&self, load: usize) -> Vec<&graph::Node> {
+        self.graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == BlockType::SelectTarget)
+            .filter(|n| self.graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(load))
+            .collect()
+    }
+
+    /// Les colonnes de texte de ce « Charger CSV » arrivent-elles encodées à la cible ?
+    /// Vrai si au moins un « Choisir la cible » est alimenté par ce fichier, et chacun à
+    /// travers un bloc « Encoder le texte ». Un encodeur branché sur le fichier mais pas
+    /// sur le chemin de la cible (la cible encore reliée directement au fichier) ne compte pas.
+    pub fn text_is_encoded(&self, load: usize) -> bool {
+        let targets = self.targets_of(load);
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| self.graph.upstream(t.id, |k| k == BlockType::OneHotEncode).is_some())
+    }
+
+    /// Colonnes de texte de ce « Charger CSV » qui deviendront des variables : encodées
+    /// jusqu'à la cible (voir `text_is_encoded`), non exclues, pas la cible, et qui
+    /// produisent des colonnes 0 / 1 selon la règle de l'encodeur (ni vides, ni
+    /// constantes, ni trop de valeurs différentes).
+    fn encoded_text_features(&self, load: &graph::Node) -> Vec<String> {
+        if !self.text_is_encoded(load.id) {
+            return Vec::new();
+        }
+        let Some(d) = self.datasets.get(&load.params.path) else { return Vec::new() };
+        let targets: Vec<&str> = self.targets_of(load.id).iter().map(|t| t.params.target.as_str()).collect();
+        // même réglage que le bloc du moteur
+        let encoder = OneHotEncoder::new();
+        d.dataset
+            .text_columns()
+            .iter()
+            .filter(|t| !load.params.excluded.iter().any(|e| e == t.name()))
+            .filter(|t| !targets.contains(&t.name()))
+            .filter(|t| encoder.produces_columns(t))
+            .map(|t| t.name().to_string())
+            .collect()
+    }
+
+    /// Colonnes de texte du fichier qui alimente un bloc, avec leur nombre de valeurs
+    /// distinctes (les cases vides ne comptent pas) : ce qu'« Encoder le texte » va créer.
+    pub fn text_columns_for(&self, id: usize) -> Vec<(String, usize)> {
+        let Some(load) = self.graph.upstream(id, |k| k == BlockType::LoadCsv) else { return Vec::new() };
+        let Some(node) = self.graph.node(load) else { return Vec::new() };
+        let Some(d) = self.datasets.get(&node.params.path) else { return Vec::new() };
+        d.dataset
+            .text_columns()
+            .iter()
+            .filter(|t| !node.params.excluded.iter().any(|e| e == t.name()))
+            .map(|t| (t.name().to_string(), distinct_categories(t).len()))
+            .collect()
     }
 
     /// Le modèle affiché : celui choisi dans la comparaison, sinon le premier du graphe.
@@ -1075,11 +1134,22 @@ impl App {
                 }
             }
             Message::ToggleFeature(col, on) => {
-                let n_features = self.features().len();
-                if let Some(load) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
+                // variables réellement utilisées : colonnes numériques, plus les colonnes
+                // de texte qu'« Encoder le texte » transforme en colonnes 0 / 1 sur le
+                // chemin de la cible (voir `encoded_text_features`)
+                let load_id = self.load_node().map(|n| n.id);
+                let encoded_texts = self.load_node().map(|l| self.encoded_text_features(l)).unwrap_or_default();
+                let is_text = self.data().is_some_and(|d| d.dataset.text_column(&col).is_ok());
+                let n_features = self.features().len() + encoded_texts.len();
+                // une colonne de texte qui ne produit aucune variable (pas d'encodeur sur le
+                // chemin, constante, trop de valeurs…) peut toujours être exclue
+                let counts = !is_text || encoded_texts.contains(&col);
+                if let Some(load) = load_id.and_then(|l| self.graph.node_mut(l)) {
                     if on {
                         load.params.excluded.retain(|c| *c != col);
-                    } else if n_features > 1 {
+                    } else if load.params.excluded.contains(&col) {
+                        return Task::none();
+                    } else if !counts || n_features > 1 {
                         load.params.excluded.push(col);
                     } else {
                         self.notice = Some("Conservez au moins une variable.".into());
@@ -1437,3 +1507,283 @@ where
 }
 
 pub type El<'a> = Element<'a, Message>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml::pipelines::block::DATASET;
+
+    // ---------- text_is_encoded / ToggleFeature ----------
+
+    /// a numérique, ville et pays texte, y cible.
+    fn text_csv(name: &str) -> String {
+        let mut s = String::from("a,ville,pays,y\n");
+        for i in 0..12 {
+            let ville = ["Paris", "Lyon", "Nice"][i % 3];
+            let pays = ["France", "Italie"][i % 2];
+            s.push_str(&format!("{i},{ville},{pays},{}\n", 2 * i));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Une app avec la démo (« Charger CSV » → « Choisir la cible »), fichier chargé.
+    fn app(name: &str) -> App {
+        let path = text_csv(name);
+        let mut app = App::init();
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        app.graph = Graph::demo(path, "y".into());
+        app
+    }
+
+    fn load_id(app: &App) -> usize {
+        app.load_node().unwrap().id
+    }
+
+    /// Ajoute « Encoder le texte » entre « Charger CSV » et « Choisir la cible ».
+    fn wire_encoder(app: &mut App) -> usize {
+        let load = load_id(app);
+        let select = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select, DATASET).unwrap();
+        enc
+    }
+
+    fn excluded(app: &App) -> Vec<String> {
+        app.load_node().unwrap().params.excluded.clone()
+    }
+
+    #[test]
+    fn text_is_encoded_is_false_without_encoder() {
+        let app = app("forge_main_enc_none.csv");
+        assert!(!app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_ignores_an_unconnected_encoder() {
+        let mut app = app("forge_main_enc_loose.csv");
+        app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        assert!(!app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_is_true_when_wired_downstream() {
+        let mut app = app("forge_main_enc_wired.csv");
+        wire_encoder(&mut app);
+        assert!(app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_is_per_load_block() {
+        let mut app = app("forge_main_enc_other.csv");
+        let load = load_id(&app);
+        let other = app.graph.add(BlockType::LoadCsv, Point::new(0.0, 0.0));
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        let select = app.graph.add(BlockType::SelectTarget, Point::new(0.0, 0.0));
+        app.graph.connect(other, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+        assert!(app.text_is_encoded(other));
+    }
+
+    #[test]
+    fn toggle_text_without_encoder_is_always_allowed() {
+        let mut app = app("forge_main_toggle_noenc.csv");
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["ville", "pays"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn toggle_last_numeric_without_encoder_is_refused() {
+        // sans encodeur, les colonnes de texte ne comptent pas : « a » est la seule variable
+        let mut app = app("forge_main_toggle_last.csv");
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn toggle_numeric_with_encoder_counts_text_columns() {
+        let mut app = app("forge_main_toggle_enc.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn toggle_with_encoder_keeps_at_least_one_variable() {
+        let mut app = app("forge_main_toggle_guard.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        assert_eq!(excluded(&app), ["a", "ville"]);
+        // « pays » est la dernière variable
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["a", "ville"]);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn toggle_twice_does_not_duplicate_the_exclusion() {
+        let mut app = app("forge_main_toggle_dup.csv");
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        assert_eq!(excluded(&app), ["ville"]);
+
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["ville", "pays"]);
+    }
+
+    #[test]
+    fn toggle_text_back_on_removes_the_exclusion() {
+        let mut app = app("forge_main_toggle_on.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), true));
+        assert!(excluded(&app).is_empty());
+    }
+
+    #[test]
+    fn text_columns_for_counts_distinct_values_after_exclusion() {
+        let mut app = app("forge_main_text_for.csv");
+        let enc = wire_encoder(&mut app);
+        assert_eq!(app.text_columns_for(enc), [("ville".to_string(), 3), ("pays".to_string(), 2)]);
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(app.text_columns_for(enc), [("ville".to_string(), 3)]);
+    }
+
+    // ---------- encodeur à moitié branché, plusieurs cibles ----------
+
+    #[test]
+    fn half_wired_encoder_does_not_count() {
+        // Charger → Encoder, mais « Choisir la cible » reste relié directement au fichier
+        let mut app = app("forge_main_half_wired.csv");
+        let load = load_id(&app);
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+
+        // les colonnes de texte ne comptent pas : « a » reste la dernière variable
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn text_is_encoded_requires_every_target_to_go_through_an_encoder() {
+        let mut app = app("forge_main_two_selects.csv");
+        let load = load_id(&app);
+        // la démo garde Charger → Choisir la cible ; on ajoute Charger → Encoder → 2e cible
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        let select2 = app.graph.add(BlockType::SelectTarget, Point::new(0.0, 0.0));
+        app.graph.node_mut(select2).unwrap().params.target = "y".into();
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select2, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+
+        // la première cible passe aussi par un encodeur : maintenant oui
+        let select1 = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc1 = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc1, DATASET).unwrap();
+        app.graph.connect(enc1, DATASET, select1, DATASET).unwrap();
+        assert!(app.text_is_encoded(load));
+    }
+
+    // ---------- colonnes de texte qui ne produisent rien ----------
+
+    /// Écrit `content` dans un fichier temporaire, charge la démo dessus, branche l'encodeur.
+    fn encoded_app(name: &str, content: &str, target: &str) -> App {
+        let path = std::env::temp_dir().join(name).to_string_lossy().to_string();
+        std::fs::write(&path, content).unwrap();
+        let mut app = App::init();
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        app.graph = Graph::demo(path, target.into());
+        wire_encoder(&mut app);
+        app
+    }
+
+    fn rows(n: usize, line: impl Fn(usize) -> String) -> String {
+        (0..n).map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn constant_text_column_does_not_count_as_a_variable() {
+        let content = format!("a,pays,y\n{}", rows(12, |i| format!("{i},France,{}", 2 * i)));
+        let mut app = encoded_app("forge_main_const_text.csv", &content, "y");
+        assert!(app.text_is_encoded(load_id(&app)));
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        // la colonne constante elle-même peut toujours être retirée
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["pays"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn too_many_categories_column_does_not_count_as_a_variable() {
+        let content = format!("a,id,y\n{}", rows(60, |i| format!("{i},id{i},{}", 2 * i)));
+        let mut app = encoded_app("forge_main_many_text.csv", &content, "y");
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("id".into(), false));
+        assert_eq!(excluded(&app), ["id"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn all_empty_text_column_does_not_count_as_a_variable() {
+        // un fichier ne peut pas donner une colonne texte vide (elle serait numérique) :
+        // on remplace le dataset chargé
+        let content = format!("a,y\n{}", rows(3, |i| format!("{i},{}", 2 * i)));
+        let mut app = encoded_app("forge_main_empty_text.csv", &content, "y");
+        let path = app.load_node().unwrap().params.path.clone();
+        app.datasets.get_mut(&path).unwrap().dataset = Dataset::with_text_columns(
+            vec!["a".into(), "y".into()],
+            vec![vec![0.0, 0.0], vec![1.0, 2.0], vec![2.0, 4.0]],
+            vec![ml::input_treat::dataset::TextColumn::new("vide".into(), vec![String::new(); 3])],
+        )
+        .unwrap();
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("vide".into(), false));
+        assert_eq!(excluded(&app), ["vide"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn text_target_does_not_count_as_a_variable() {
+        // cible = « ville » (texte) : features numériques a et y, ville ne compte pas
+        let content = format!(
+            "a,ville,y\n{}",
+            rows(12, |i| format!("{i},{},{}", ["Paris", "Lyon", "Nice"][i % 3], 2 * i))
+        );
+        let mut app = encoded_app("forge_main_text_target.csv", &content, "ville");
+        assert!(app.text_is_encoded(load_id(&app)));
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        // « y » est la dernière variable : la cible texte ne la remplace pas
+        let _ = app.update(Message::ToggleFeature("y".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        assert!(app.notice.is_some());
+    }
+}

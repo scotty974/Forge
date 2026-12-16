@@ -766,6 +766,7 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
         BlockType::LoadCsv => vec![("Fichier", "à choisir".into())],
         BlockType::SelectTarget => vec![("Colonne à prédire", "dernière colonne".into())],
         BlockType::TrainTestSplit => vec![("Part mise de côté", format!("{} %", d.test_size * 100.0)), ("Mélange", "oui".into())],
+        BlockType::OneHotEncode => vec![("Encodage", "une colonne 0 / 1 par valeur".into())],
         BlockType::Impute => vec![("Remplacer par", d.fill.label().into())],
         BlockType::Normalisation => vec![("Méthode", "standard".into())],
         BlockType::SimpleRegression => vec![("Méthode", "calcul direct".into())],
@@ -825,6 +826,32 @@ fn training_sentence(m: &ModelOut) -> String {
     }
 }
 
+/// « 2 colonnes de texte transformées en 5 colonnes 0 / 1. 1 colonne constante retirée. »
+/// `columns` compte aussi les colonnes constantes (`skipped`), retirées sans colonne 0 / 1.
+pub(crate) fn one_hot_sentence(columns: usize, added: usize, skipped: usize) -> String {
+    let s = |n: usize| if n > 1 { "s" } else { "" };
+    let encoded = columns.saturating_sub(skipped);
+    let mut out = if encoded > 0 {
+        format!(
+            "{encoded} colonne{} de texte transformée{} en {added} colonne{} 0 / 1.",
+            s(encoded),
+            s(encoded),
+            s(added)
+        )
+    } else {
+        "Aucune colonne 0 / 1 créée.".to_string()
+    };
+    if skipped > 0 {
+        out.push_str(&format!(
+            " {skipped} colonne{} de texte constante{} (une seule valeur) retirée{}.",
+            s(skipped),
+            s(skipped),
+            s(skipped)
+        ));
+    }
+    out
+}
+
 /// « Le modèle explique 98,6 % des différences. »
 fn score_sentence(metrics: &Metrics) -> String {
     match *metrics {
@@ -864,7 +891,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 body = body
                     .push(gap(4.0))
                     .push(kv("Lignes", val(fmt::int(data.dataset.n_row()))))
-                    .push(kv("Colonnes", val(data.dataset.n_cols().to_string())))
+                    .push(kv("Colonnes", val((data.dataset.n_cols() + data.dataset.text_columns().len()).to_string())))
                     .push(kv("Séparateur", val(data.separator)));
             }
             // chargement en un clic, sans passer par le sélecteur Windows
@@ -891,6 +918,23 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 body.push(pick_list(headers, d.target.clone(), Message::DraftTarget).padding(10).width(Fill).style(style::select))
                     .push(muted("Les autres colonnes servent de base à la prédiction."))
             };
+        }
+        BlockType::OneHotEncode => {
+            let texts = app.text_columns_for(node.id);
+            body = body.push(field("Colonnes de texte du fichier"));
+            body = if texts.is_empty() {
+                body.push(muted("Aucune colonne de texte : les données passeront telles quelles."))
+            } else {
+                texts.iter().fold(body, |b, (name, n)| {
+                    b.push(row![text(pretty(name)).size(14).width(Fill), val(format!("{n} valeur{}", if *n > 1 { "s" } else { "" }))])
+                })
+            };
+            body = body.push(gap(4.0)).push(
+                container(text("Placez ce bloc juste après « Charger CSV » et avant « Choisir la cible ». Chaque valeur devient une colonne « nom_valeur » à 1 sur ses lignes, 0 ailleurs ; une case vide donne des 0 partout. Une colonne de texte ne peut pas être la cible.").size(13))
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(style::soft_card),
+            );
         }
         BlockType::Impute => {
             body = body
@@ -1025,6 +1069,8 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             NodeOutput::Model(m) => format!("{} Durée : {}.", training_sentence(m), fmt::duration_ms(m.duration)),
             NodeOutput::Eval(e) => score_sentence(&e.metrics),
             NodeOutput::Norm => "Colonnes mises à la même échelle.".into(),
+            NodeOutput::OneHot { columns: 0, .. } => "Aucune colonne de texte : les données passent telles quelles.".into(),
+            NodeOutput::OneHot { columns, added, skipped } => one_hot_sentence(*columns, *added, *skipped),
             NodeOutput::Impute { filled: 0 } => "Aucune case vide : les données passent telles quelles.".into(),
             NodeOutput::Impute { filled } => format!("{} cases vides complétées.", fmt::int(*filled)),
         };
@@ -1729,7 +1775,7 @@ fn data_page(app: &App) -> El<'_> {
     let headers = d.dataset.headers();
 
     let intro = column![
-        kicker(format!("{} · {} lignes · {} colonnes", d.name, fmt::int(d.dataset.n_row()), d.dataset.n_cols())),
+        kicker(format!("{} · {} lignes · {} colonnes", d.name, fmt::int(d.dataset.n_row()), d.dataset.n_cols() + d.dataset.text_columns().len())),
         row![
             column![h1("Vos données"), text("Vérifiez que le fichier est correctement lu, puis choisissez ce que vous voulez prédire.").size(16).color(style::MUTED)]
                 .spacing(8)
@@ -1865,7 +1911,80 @@ fn data_page(app: &App) -> El<'_> {
         );
         side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
     }
+    // colonnes de texte : hors aperçu et hors cartes, utilisables seulement après encodage.
+    // On peut les exclure (identifiants, dates…) comme les colonnes numériques.
+    let texts = d.dataset.text_columns();
+    if !texts.is_empty() {
+        side = side.push(gap(10.0)).push(section("Colonnes de texte")).push(gap(2.0));
+        for t in texts {
+            let on = !load.params.excluded.iter().any(|e| e == t.name());
+            let name = t.name().to_string();
+            side = side.push(
+                checkbox(on)
+                    .label(format!("{} · texte", pretty(t.name())))
+                    .size(18)
+                    .text_size(14)
+                    .spacing(10)
+                    .on_toggle(move |b| Message::ToggleFeature(name.clone(), b))
+                    .style(style::check),
+            );
+        }
+        let has_encoder = app.text_is_encoded(load.id);
+        let hint = if has_encoder {
+            "Le bloc « Encoder le texte » transforme les colonnes cochées en colonnes 0 / 1. Décochez les identifiants et les dates : une valeur différente par ligne n'aide pas à prédire."
+        } else {
+            "Elles sont ignorées : ajoutez « Encoder le texte » dans l'éditeur, entre « Charger CSV » et « Choisir la cible », pour les utiliser."
+        };
+        side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
+    }
     side = side.push(gap(12.0)).push(pill_wide("Retour à l'éditeur", Pill::Primary).on_press(Message::Nav(Page::Editeur)));
 
     page_frame(main, side.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_hot_sentence;
+
+    // ---------- one_hot_sentence ----------
+
+    #[test]
+    fn one_hot_sentence_singular() {
+        assert_eq!(one_hot_sentence(1, 1, 0), "1 colonne de texte transformée en 1 colonne 0 / 1.");
+    }
+
+    #[test]
+    fn one_hot_sentence_plural() {
+        assert_eq!(one_hot_sentence(2, 5, 0), "2 colonnes de texte transformées en 5 colonnes 0 / 1.");
+        assert_eq!(one_hot_sentence(1, 3, 0), "1 colonne de texte transformée en 3 colonnes 0 / 1.");
+    }
+
+    #[test]
+    fn one_hot_sentence_skipped_only() {
+        assert_eq!(
+            one_hot_sentence(1, 0, 1),
+            "Aucune colonne 0 / 1 créée. 1 colonne de texte constante (une seule valeur) retirée."
+        );
+        assert_eq!(
+            one_hot_sentence(2, 0, 2),
+            "Aucune colonne 0 / 1 créée. 2 colonnes de texte constantes (une seule valeur) retirées."
+        );
+    }
+
+    #[test]
+    fn one_hot_sentence_mixed() {
+        assert_eq!(
+            one_hot_sentence(2, 3, 1),
+            "1 colonne de texte transformée en 3 colonnes 0 / 1. 1 colonne de texte constante (une seule valeur) retirée."
+        );
+        assert_eq!(
+            one_hot_sentence(5, 4, 3),
+            "2 colonnes de texte transformées en 4 colonnes 0 / 1. 3 colonnes de texte constantes (une seule valeur) retirées."
+        );
+    }
+
+    #[test]
+    fn one_hot_sentence_zero_columns() {
+        assert_eq!(one_hot_sentence(0, 0, 0), "Aucune colonne 0 / 1 créée.");
+    }
 }
