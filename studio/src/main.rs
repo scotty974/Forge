@@ -151,6 +151,9 @@ pub struct Draft {
     pub tol: String,
     pub alpha: String,
     pub k: String,
+    pub max_depth: String,
+    pub deep: bool,
+    pub min_split: String,
     pub fill: Fill,
     pub test_size: f32,
     pub shuffle: bool,
@@ -161,6 +164,8 @@ pub struct Draft {
     pub grid_epochs: String,
     pub grid_alpha: String,
     pub grid_k: String,
+    pub grid_depth: String,
+    pub grid_split: String,
     // Optimiser les paramètres et Validation croisée
     pub n_splits: usize,
     pub split: SplitChoice,
@@ -176,6 +181,8 @@ pub struct GridDraft {
     pub epochs: Result<Vec<usize>, String>,
     pub alpha: Result<Vec<f32>, String>,
     pub k: Result<Vec<usize>, String>,
+    pub depth: Result<Vec<usize>, String>,
+    pub split: Result<Vec<usize>, String>,
 }
 
 /// Vérifie une liste : au moins une valeur, chacune acceptée par `ok`.
@@ -196,12 +203,15 @@ impl GridDraft {
         fn len<T>(r: &Result<Vec<T>, String>) -> Option<usize> {
             r.as_ref().map(Vec::len).ok()
         }
+        if model.is_tree() {
+            return Some(graph::combinations(model, 1, 1, 1, 1, (len(&self.depth)?, len(&self.split)?)));
+        }
         let (lr, epochs, alpha, k) = match model {
             SearchModel::Ridge => (len(&self.lr)?, len(&self.epochs)?, len(&self.alpha)?, 1),
             SearchModel::Logistic => (len(&self.lr)?, len(&self.epochs)?, 1, 1),
-            SearchModel::Knn => (1, 1, 1, len(&self.k)?),
+            _ => (1, 1, 1, len(&self.k)?),
         };
-        Some(graph::combinations(model, lr, epochs, alpha, k))
+        Some(graph::combinations(model, lr, epochs, alpha, k, (1, 1)))
     }
 }
 
@@ -213,6 +223,8 @@ impl Draft {
             epochs: check_list(fmt::parse_int_list(&self.grid_epochs), |v: usize| v > 0, fmt::int, "il faut au moins 1 passe"),
             alpha: check_list(fmt::parse_list(&self.grid_alpha), |v: f32| v >= 0.0, fmt::exact, "la pénalité doit être positive ou nulle"),
             k: check_list(fmt::parse_int_list(&self.grid_k), |v: usize| v > 0, fmt::int, "il faut au moins 1 voisin"),
+            depth: check_list(fmt::parse_int_list(&self.grid_depth), |v: usize| v > 0, fmt::int, "il faut au moins 1 niveau"),
+            split: check_list(fmt::parse_int_list(&self.grid_split), |v: usize| v > 1, fmt::int, "il faut au moins 2 lignes"),
         }
     }
 
@@ -241,6 +253,21 @@ impl Draft {
                 Ok(())
             }
             None => Err("Valeur attendue : un nombre entier de voisins supérieur à 0 (ex. 5).".into()),
+        }
+    }
+
+    /// Relit la profondeur et la taille minimale d'un groupe à découper.
+    fn apply_tree(&self, p: &mut graph::Params) -> Result<(), String> {
+        let read = |s: &str, min: usize| s.trim().parse::<usize>().ok().filter(|v| *v >= min);
+        // sans limite, le champ est masqué : on garde la valeur actuelle
+        let depth = if self.deep { Some(p.max_depth) } else { read(&self.max_depth, 1) };
+        match (depth, read(&self.min_split, 2)) {
+            (Some(d), Some(m)) => {
+                (p.max_depth, p.deep, p.min_split) = (d, self.deep, m);
+                Ok(())
+            }
+            (None, _) => Err("Valeur attendue : une profondeur entière supérieure à 0 (ex. 4).".into()),
+            (_, None) => Err("Valeur attendue : un nombre entier de lignes, au moins 2.".into()),
         }
     }
 
@@ -276,6 +303,10 @@ impl Draft {
         if model == SearchModel::Knn {
             p.grid_k = grid.k.unwrap_or_default();
         }
+        if model.is_tree() {
+            p.grid_depth = grid.depth.unwrap_or_default();
+            p.grid_split = grid.split.unwrap_or_default();
+        }
         Ok(())
     }
 
@@ -286,6 +317,9 @@ impl Draft {
         self.grid_epochs = fmt::int_list(&epochs);
         self.grid_alpha = fmt::list(&alpha);
         self.grid_k = fmt::int_list(&k);
+        let (depth, split) = preset.tree_values();
+        self.grid_depth = fmt::int_list(&depth);
+        self.grid_split = fmt::int_list(&split);
     }
 }
 
@@ -381,6 +415,9 @@ pub enum Message {
     DraftTol(String),
     DraftAlpha(String),
     DraftK(String),
+    DraftMaxDepth(String),
+    DraftDeep(bool),
+    DraftMinSplit(String),
     DraftFill(Fill),
     DraftTestSize(f32),
     DraftShuffle(bool),
@@ -390,6 +427,8 @@ pub enum Message {
     DraftGridEpochs(String),
     DraftGridAlpha(String),
     DraftGridK(String),
+    DraftGridDepth(String),
+    DraftGridSplit(String),
     DraftSplits(usize),
     DraftSplit(SplitChoice),
     DraftScoring(ScoreChoice),
@@ -877,6 +916,9 @@ impl App {
             tol: fmt::short(p.tol),
             alpha: fmt::short(p.alpha),
             k: p.k.to_string(),
+            max_depth: p.max_depth.to_string(),
+            deep: p.deep,
+            min_split: p.min_split.to_string(),
             fill: p.fill,
             test_size: p.test_size,
             shuffle: p.shuffle,
@@ -886,6 +928,8 @@ impl App {
             grid_epochs: fmt::int_list(&p.grid_epochs),
             grid_alpha: fmt::list(&p.grid_alpha),
             grid_k: fmt::int_list(&p.grid_k),
+            grid_depth: fmt::int_list(&p.grid_depth),
+            grid_split: fmt::int_list(&p.grid_split),
             n_splits: p.n_splits,
             split: p.split,
             scoring: p.scoring,
@@ -1274,6 +1318,9 @@ impl App {
             Message::DraftTol(s) => self.draft.tol = s,
             Message::DraftAlpha(s) => self.draft.alpha = s,
             Message::DraftK(s) => self.draft.k = s,
+            Message::DraftMaxDepth(s) => self.draft.max_depth = s,
+            Message::DraftDeep(b) => self.draft.deep = b,
+            Message::DraftMinSplit(s) => self.draft.min_split = s,
             Message::DraftFill(f) => self.draft.fill = f,
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
@@ -1288,6 +1335,9 @@ impl App {
                     self.draft.epochs = start.epochs.to_string();
                     self.draft.alpha = fmt::short(start.alpha);
                     self.draft.k = start.k.to_string();
+                    self.draft.max_depth = start.max_depth.to_string();
+                    self.draft.deep = start.deep;
+                    self.draft.min_split = start.min_split.to_string();
                     if !self.draft.scoring.fits(m.is_classifier()) {
                         self.draft.scoring = ScoreChoice::Auto;
                     }
@@ -1300,6 +1350,8 @@ impl App {
             Message::DraftGridEpochs(s) => self.draft.grid_epochs = s,
             Message::DraftGridAlpha(s) => self.draft.grid_alpha = s,
             Message::DraftGridK(s) => self.draft.grid_k = s,
+            Message::DraftGridDepth(s) => self.draft.grid_depth = s,
+            Message::DraftGridSplit(s) => self.draft.grid_split = s,
             Message::DraftSplits(n) => self.draft.n_splits = n.clamp(2, 10),
             Message::DraftSplit(s) => self.draft.split = s,
             Message::DraftScoring(c) => self.draft.scoring = c,
@@ -1320,9 +1372,11 @@ impl App {
                         d.apply_training(&mut p, node.kind == BlockType::RidgeRegression)
                     }
                     BlockType::KNearestNeighbors => d.apply_neighbors(&mut p),
+                    BlockType::RegressionTree | BlockType::ClassificationTree => d.apply_tree(&mut p),
                     BlockType::GridSearch => d.apply_grid(&mut p).and_then(|_| d.apply_folds(&mut p)),
                     BlockType::CrossValidate => match d.search_model {
                         SearchModel::Knn => d.apply_neighbors(&mut p),
+                        m if m.is_tree() => d.apply_tree(&mut p),
                         m => d.apply_training(&mut p, m == SearchModel::Ridge),
                     }
                     .and_then(|_| d.apply_folds(&mut p)),
@@ -1688,6 +1742,14 @@ impl App {
             "weights": m.weights,
             "bias": m.bias,
             "k": m.neighbors.as_ref().map(|n| n.k),
+            // racine en premier ; seuils dans l'espace d'entrée du modèle, comme les poids
+            "tree": m.tree.as_ref().map(|t| t.nodes().iter().map(|n| serde_json::json!({
+                "value": n.value,
+                "n_samples": n.n_samples,
+                "split": n.split.as_ref().map(|s| serde_json::json!({
+                    "feature": s.feature, "threshold": s.threshold, "left": s.left, "right": s.right,
+                })),
+            })).collect::<Vec<_>>()),
             "scaler": m.scaling.as_ref().map(|(mean, std)| serde_json::json!({ "mean": mean, "std": std })),
             "training": {
                 "epochs": m.epochs,
@@ -1826,6 +1888,8 @@ impl App {
                 n.k,
                 n.y.len()
             );
+        } else if let Some(t) = &m.tree {
+            s += &format!("\n## Arbre de décision\n\n{}\n\n{}", views::tree_sentence(t), views::tree_outline(m));
         } else {
             s += if m.is_classifier() {
                 "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
@@ -2210,6 +2274,8 @@ mod tests {
             (SearchModel::Logistic, Message::DraftGridLr, vec!["", "0"]),
             (SearchModel::Logistic, Message::DraftGridEpochs, vec!["", "0"]),
             (SearchModel::Knn, Message::DraftGridK, vec!["", "0", "1 ; 2,5", "-3", "trois"]),
+            (SearchModel::RegressionTree, Message::DraftGridDepth, vec!["", "0 ; 3", "2 ; 2,5"]),
+            (SearchModel::ClassificationTree, Message::DraftGridSplit, vec!["", "1 ; 2"]),
         ];
         for (model, field, texts) in cases {
             for text in texts {
@@ -2664,8 +2730,73 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_is_set_trained_reported_and_exported() {
+        let mut app = App::init();
+        app.graph = Graph::demo(line_csv("forge_main_tree.csv"), "y".into());
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        app.graph.node_mut(id).unwrap().kind = BlockType::RegressionTree;
+        send(&mut app, Message::Select(Some(id)));
+        for (msg, part) in [(Message::DraftMaxDepth("0".into()), "profondeur"), (Message::DraftMinSplit("1".into()), "au moins 2")] {
+            send(&mut app, msg);
+            send(&mut app, Message::ApplyDraft);
+            assert!(app.draft.error.as_ref().unwrap().contains(part), "{:?}", app.draft.error);
+            let _ = views::view(&app);
+            send(&mut app, Message::ResetDraft);
+        }
+        send(&mut app, Message::DraftMaxDepth("3".into()));
+        send(&mut app, Message::DraftMinSplit("6".into()));
+        send(&mut app, Message::ApplyDraft);
+        let p = app.graph.node(id).unwrap().params.clone();
+        assert_eq!((p.depth_limit(), p.min_split), (Some(3), 6));
+        launch_sync(&mut app);
+        assert_eq!(app.history.last().unwrap().settings, "profondeur 3 · découpe dès 6 lignes");
+
+        let md = app.report_markdown().unwrap();
+        assert!(md.contains("## Arbre de décision\n\nAu plus 3 questions") && md.contains("\n- a ≤ "), "{md}");
+        assert!(!md.contains("Poids appris"), "{md}");
+        let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
+        assert_eq!(json["model"], "regression_tree");
+        let t = app.model_out().unwrap().tree.as_ref().unwrap();
+        assert_eq!(json["tree"].as_array().unwrap().len(), t.nodes().len());
+
+        app.show_details = true;
+        for page in [Page::Resultats, Page::Editeur] {
+            app.page = page;
+            let _ = views::view(&app);
+        }
+        send(&mut app, Message::Select(Some(id)));
+        send(&mut app, Message::DraftDeep(true));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.graph.node(id).unwrap().params.depth_limit(), None);
+        let _ = views::view(&app);
+    }
+
+    #[test]
+    fn a_tree_can_be_searched_and_cross_validated_from_the_inspector() {
+        for kind in [BlockType::GridSearch, BlockType::CrossValidate] {
+            let mut app = App::init();
+            let id = app.graph.add(kind, Point::ORIGIN);
+            send(&mut app, Message::Select(Some(id)));
+            send(&mut app, Message::DraftSearchModel(SearchModel::ClassificationTree));
+            send(&mut app, Message::DraftGridDepth("3 ; 5".into()));
+            send(&mut app, Message::DraftGridSplit("4".into()));
+            send(&mut app, Message::DraftMaxDepth("7".into()));
+            let _ = views::view(&app);
+            send(&mut app, Message::ApplyDraft);
+            assert_eq!(app.draft.error, None);
+            let p = &app.graph.node(id).unwrap().params;
+            assert_eq!(p.search_model, SearchModel::ClassificationTree);
+            if kind == BlockType::GridSearch {
+                assert_eq!((p.grid_depth.clone(), p.grid_split.clone(), p.combinations()), (vec![3, 5], vec![4], 2));
+            } else {
+                assert_eq!((p.depth_limit(), p.min_split), (Some(7), 2));
+            }
+        }
+    }
+
+    #[test]
     fn explaining_a_test_row_gives_the_engine_prediction() {
-        for (kind, k) in [(BlockType::RidgeRegression, 5), (BlockType::LogisticRegression, 5), (BlockType::KNearestNeighbors, 4)] {
+        for (kind, k) in [(BlockType::RidgeRegression, 5), (BlockType::LogisticRegression, 5), (BlockType::KNearestNeighbors, 4), (BlockType::RegressionTree, 5), (BlockType::ClassificationTree, 5)] {
             let mut s = String::from("a,b,y\n");
             for i in 0..80 {
                 let (a, b) = ((i * 37) % 40, (i * 11) % 7);

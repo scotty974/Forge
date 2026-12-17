@@ -4,12 +4,15 @@ use crate::{
     linear::multiple_linear::MultipleLinearRegression,
     model::model::{Model, Task},
     model_selection::grid_search::{ParamGrid, Params},
+    tree::decision_tree::DecisionTree,
 };
 
 pub const LR: &str = "lr";
 pub const EPOCHS: &str = "epochs";
 pub const ALPHA: &str = "alpha";
 pub const K: &str = "k";
+pub const MAX_DEPTH: &str = "max_depth";
+pub const MIN_SAMPLES_SPLIT: &str = "min_samples_split";
 
 /// Grilles toutes prêtes pour les modèles de la crate : quel modèle, et quelles
 /// valeurs essayer pour chacun de ses hyperparamètres.
@@ -31,6 +34,13 @@ pub enum SearchSpace {
     KNearestNeighbors {
         k: Vec<usize>,
     },
+    /// Régression ou oui / non selon `task`. `max_depth: None` : profondeur sans
+    /// limite, qui n'est alors pas un réglage à chercher.
+    DecisionTree {
+        task: Task,
+        max_depth: Option<Vec<usize>>,
+        min_samples_split: Vec<usize>,
+    },
 }
 
 impl SearchSpace {
@@ -39,6 +49,7 @@ impl SearchSpace {
             SearchSpace::MultipleLinearRegression { .. } => "MultipleLinearRegression",
             SearchSpace::LogisticRegression { .. } => "LogisticRegression",
             SearchSpace::KNearestNeighbors { .. } => "KNearestNeighbors",
+            SearchSpace::DecisionTree { .. } => "DecisionTree",
         }
     }
 
@@ -46,6 +57,7 @@ impl SearchSpace {
         match self {
             SearchSpace::MultipleLinearRegression { .. } => Task::Regression,
             SearchSpace::LogisticRegression { .. } | SearchSpace::KNearestNeighbors { .. } => Task::Classification,
+            SearchSpace::DecisionTree { task, .. } => *task,
         }
     }
 
@@ -62,7 +74,8 @@ impl SearchSpace {
         Ok(candidates.remove(0))
     }
 
-    /// La grille correspondante (noms : `lr`, `epochs`, `alpha`, `k`).
+    /// La grille correspondante (noms : `lr`, `epochs`, `alpha`, `k`,
+    /// `max_depth`, `min_samples_split`).
     pub fn param_grid(&self) -> ParamGrid {
         match self {
             SearchSpace::MultipleLinearRegression { lr, epochs, alpha, .. } => ParamGrid::new()
@@ -73,11 +86,19 @@ impl SearchSpace {
                 ParamGrid::new().add_f32(LR, lr).add_usize(EPOCHS, epochs)
             }
             SearchSpace::KNearestNeighbors { k } => ParamGrid::new().add_usize(K, k),
+            SearchSpace::DecisionTree { max_depth, min_samples_split, .. } => {
+                let mut grid = ParamGrid::new();
+                if let Some(depths) = max_depth {
+                    grid = grid.add_usize(MAX_DEPTH, depths);
+                }
+                grid.add_usize(MIN_SAMPLES_SPLIT, min_samples_split)
+            }
         }
     }
 
     /// Construit un modèle neuf pour un candidat de `param_grid`.
-    /// Refuse lr <= 0, epochs = 0, alpha < 0, tol < 0 et k = 0 (valeurs non finies comprises).
+    /// Refuse lr <= 0, epochs = 0, alpha < 0, tol < 0, k = 0, max_depth = 0 et
+    /// min_samples_split < 2 (valeurs non finies comprises).
     pub fn build(&self, params: &Params) -> Result<Box<dyn Model>, ForgeError> {
         Ok(match self {
             SearchSpace::MultipleLinearRegression { tol, .. } => {
@@ -101,6 +122,21 @@ impl SearchSpace {
                     return Err(invalid(K, 0.0, "at least 1"));
                 }
                 Box::new(KNearestNeighbors::new(k))
+            }
+            SearchSpace::DecisionTree { task, max_depth, .. } => {
+                let min = params.get_usize(MIN_SAMPLES_SPLIT)?;
+                if min < 2 {
+                    return Err(invalid(MIN_SAMPLES_SPLIT, min as f32, "at least 2"));
+                }
+                let mut m = DecisionTree::new(*task).with_min_samples_split(min);
+                if max_depth.is_some() {
+                    let depth = params.get_usize(MAX_DEPTH)?;
+                    if depth == 0 {
+                        return Err(invalid(MAX_DEPTH, 0.0, "at least 1"));
+                    }
+                    m = m.with_max_depth(depth);
+                }
+                Box::new(m)
             }
         })
     }
@@ -310,6 +346,49 @@ mod tests {
             SearchSpace::KNearestNeighbors { k: vec![] }.build(&p),
             Err(ForgeError::InvalidParameter { name: "k", .. })
         ));
+    }
+
+    // ---------- arbre de décision ----------
+
+    #[test]
+    fn decision_tree_space_builds_both_tasks_and_applies_its_params() {
+        let x: Vec<Vec<f32>> = (0..8).map(|i| vec![i as f32]).collect();
+        let y = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        for task in [Task::Regression, Task::Classification] {
+            let space = SearchSpace::DecisionTree { task, max_depth: Some(vec![1, 2]), min_samples_split: vec![2, 5, 9] };
+            assert_eq!((space.model_name(), space.task()), ("DecisionTree", task));
+            assert_eq!(space.param_grid().candidates().unwrap().len(), 6);
+
+            // sans limite : la profondeur n'est pas un réglage, et l'arbre apprend tout
+            let free = SearchSpace::DecisionTree { task, max_depth: None, min_samples_split: vec![2] };
+            let mut m = free.build(&free.single().unwrap()).unwrap();
+            assert_eq!(m.task(), task);
+            m.fit(&x, &y).unwrap();
+            assert_eq!(m.predict(&x).unwrap(), y);
+
+            let fit = |depth, min| {
+                let p = params(&[(MAX_DEPTH, ParamValue::Usize(depth)), (MIN_SAMPLES_SPLIT, ParamValue::Usize(min))]);
+                let mut m = space.build(&p).unwrap();
+                m.fit(&x, &y).unwrap();
+                let mut direct = DecisionTree::new(task).with_max_depth(depth).with_min_samples_split(min);
+                direct.fit(&x, &y).unwrap();
+                assert_eq!(m.predict(&x).unwrap(), direct.predict(&x).unwrap());
+                direct.nodes().len()
+            };
+            assert!(fit(1, 2) < fit(3, 2));
+            // 8 lignes : un groupe d'au moins 9 lignes n'existe pas
+            assert_eq!(fit(3, 9), 1);
+        }
+    }
+
+    #[test]
+    fn decision_tree_space_rejects_bad_values() {
+        let space = SearchSpace::DecisionTree { task: Task::Regression, max_depth: Some(vec![1]), min_samples_split: vec![2] };
+        let build = |depth, min| space.build(&params(&[(MAX_DEPTH, ParamValue::Usize(depth)), (MIN_SAMPLES_SPLIT, ParamValue::Usize(min))]));
+        assert!(matches!(build(0, 2), Err(ForgeError::InvalidParameter { name: MAX_DEPTH, .. })));
+        assert!(matches!(build(1, 1), Err(ForgeError::InvalidParameter { name: MIN_SAMPLES_SPLIT, .. })));
+        // une profondeur attendue mais absente n'est pas « sans limite »
+        assert!(matches!(space.build(&params(&[(MIN_SAMPLES_SPLIT, ParamValue::Usize(2))])), Err(ForgeError::InvalidConfig { .. })));
     }
 
     // ---------- build : paramètres appliqués ----------

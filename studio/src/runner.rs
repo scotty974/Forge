@@ -35,7 +35,7 @@ use ml::{
         grid_search::{GridSearchReport, ParamValue},
         kfold::SplitKind,
         scoring::Scoring,
-        search_space::{ALPHA, EPOCHS, K, LR},
+        search_space::{ALPHA, EPOCHS, K, LR, MAX_DEPTH, MIN_SAMPLES_SPLIT},
     },
     pipelines::{
         block::{BlockKind, DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, X_RAW, Y, Y_TEST, Y_TRAIN},
@@ -44,6 +44,7 @@ use ml::{
         value::Value,
     },
     preprocessing::{one_hot::OneHotEncoder, prepared::PrepStep},
+    tree::decision_tree::{DecisionTree, Split},
 };
 
 use crate::graph::{BlockType, FoldPrep, Graph, Node, Params};
@@ -257,6 +258,8 @@ pub fn param_name(name: &str) -> &str {
         EPOCHS => "passes",
         ALPHA => "pénalité",
         K => "voisins",
+        MAX_DEPTH => "profondeur",
+        MIN_SAMPLES_SPLIT => "découpe dès",
         other => other,
     }
 }
@@ -269,7 +272,8 @@ fn params_label<'a>(params: impl Iterator<Item = (&'a str, ParamValue)>) -> Stri
                 ParamValue::F32(v) => crate::fmt::exact(v),
                 ParamValue::Usize(v) => crate::fmt::int(v),
             };
-            format!("{} {v}", param_name(name))
+            let unit = if name == MIN_SAMPLES_SPLIT { " lignes" } else { "" };
+            format!("{} {v}{unit}", param_name(name))
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -292,7 +296,14 @@ pub fn settings_label(node: &Node) -> String {
     if kind == BlockType::KNearestNeighbors {
         params.push((K, ParamValue::Usize(p.k)));
     }
+    if kind.is_tree() {
+        params.extend(p.depth_limit().map(|d| (MAX_DEPTH, ParamValue::Usize(d))));
+        params.push((MIN_SAMPLES_SPLIT, ParamValue::Usize(p.min_split)));
+    }
     let mut s = params_label(params.into_iter());
+    if kind.is_tree() && p.deep {
+        s.insert_str(0, "profondeur sans limite · ");
+    }
     if kind.is_iterative()
         && let Some(tol) = p.tol()
     {
@@ -389,6 +400,8 @@ pub struct ModelOut {
     pub n_train: usize,
     /// Plus proches voisins : les lignes mémorisées (pas de poids).
     pub neighbors: Option<Neighbors>,
+    /// Arbre de décision : ses questions, dans l'espace d'entrée du modèle (pas de poids).
+    pub tree: Option<DecisionTree>,
 }
 
 /// Ce que mémorise un modèle des plus proches voisins.
@@ -427,6 +440,29 @@ pub enum Why {
     Push(Explanation),
     /// Plus proches voisins : les lignes qui ont voté, la plus proche d'abord.
     Votes(Vec<Voter>),
+    /// Arbre de décision : les questions posées, de la racine à la feuille.
+    Path(TreePath),
+}
+
+/// Le trajet d'une ligne dans un arbre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreePath {
+    pub steps: Vec<TreeStep>,
+    /// Lignes d'apprentissage du groupe d'arrivée, et leur moyenne (part de « oui »).
+    pub rows: usize,
+    pub value: f32,
+}
+
+/// Une question posée à la ligne. Valeur et seuil en unités du fichier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeStep {
+    pub column: String,
+    pub value: f32,
+    pub threshold: f32,
+    /// La valeur est sous le seuil (ou égale).
+    pub below: bool,
+    /// Lignes d'apprentissage qui restent après la réponse.
+    pub rows: usize,
 }
 
 /// Une ligne d'apprentissage qui a voté.
@@ -477,6 +513,19 @@ impl ModelOut {
         }
     }
 
+    /// Le modèle a un poids par colonne (ni voisins, ni arbre).
+    pub fn has_weights(&self) -> bool {
+        self.neighbors.is_none() && self.tree.is_none()
+    }
+
+    /// Le seuil d'une question de l'arbre, en unités du fichier.
+    pub fn threshold(&self, split: &Split) -> f32 {
+        match &self.scaling {
+            Some((mean, std)) => split.threshold * std[split.feature] + mean[split.feature],
+            None => split.threshold,
+        }
+    }
+
     /// Pourquoi `predict` donne ce résultat. `None` si `raw` n'a pas une valeur par colonne.
     pub fn explain(&self, raw: &[f32]) -> Option<Why> {
         self.explain_row(&self.scaled(raw))
@@ -487,6 +536,22 @@ impl ModelOut {
         if let Some(n) = &self.neighbors {
             let voter = |(i, distance): (usize, f32)| Voter { yes: n.y[i] >= 0.5, distance, values: self.unscaled(&n.x[i]) };
             return Some(Why::Votes(n.nearest(row).into_iter().map(voter).collect()));
+        }
+        if let Some(tree) = &self.tree {
+            let path = tree.path(row).ok()?;
+            let raw = self.unscaled(row);
+            let steps = path.windows(2).filter_map(|w| {
+                let split = tree.nodes()[w[0]].split.as_ref()?;
+                Some(TreeStep {
+                    column: self.features.get(split.feature)?.clone(),
+                    value: raw[split.feature],
+                    threshold: self.threshold(split),
+                    below: w[1] == split.left,
+                    rows: tree.nodes()[w[1]].n_samples,
+                })
+            });
+            let leaf = &tree.nodes()[*path.last()?];
+            return Some(Why::Path(TreePath { steps: steps.collect(), rows: leaf.n_samples, value: leaf.value }));
         }
         let sum = explain_linear(&self.weights, self.bias, row, &self.center).ok()?;
         Some(if self.is_classifier() { Why::Push(sum) } else { Why::Sum(sum) })
@@ -502,6 +567,10 @@ impl ModelOut {
     pub fn predict_row(&self, row: &[f32]) -> f32 {
         if let Some(n) = &self.neighbors {
             return n.vote(row);
+        }
+        if let Some(tree) = &self.tree {
+            // part de « oui » ou moyenne du groupe d'arrivée ; NaN si la ligne n'est pas lisible
+            return tree.path(row).ok().and_then(|p| p.last().copied()).map_or(f32::NAN, |leaf| tree.nodes()[leaf].value);
         }
         let mut y = self.bias;
         for (&w, &x) in self.weights.iter().zip(row) {
@@ -577,14 +646,16 @@ pub struct EvalOut {
     pub x_test: Vec<Vec<f32>>,
     /// Plus proches voisins : taux de bonnes réponses selon le nombre de voisins.
     pub k_curve: Option<KCurve>,
+    /// Arbres : score (bonnes réponses ou R²) selon la profondeur maximale.
+    pub depth_curve: Option<KCurve>,
     /// Classifieurs : la courbe ROC sur les lignes de vérification.
     pub roc: Option<RocCurve>,
 }
 
-/// Taux de bonnes réponses pour k = 1, 2, … voisins (indice `i` ↔ `k = i + 1`).
+/// Score pour k = 1, 2, … voisins ou niveaux de questions (indice `i` ↔ `k = i + 1`).
 #[derive(Debug, Clone)]
 pub struct KCurve {
-    /// Le nombre de voisins retenu par le modèle.
+    /// La valeur du modèle entraîné.
     pub k: usize,
     pub train: Vec<f32>,
     pub test: Vec<f32>,
@@ -616,6 +687,47 @@ fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max
         n += 1;
     }
     hits.iter().map(|h| *h as f32 / n.max(1) as f32).collect()
+}
+
+/// Un arbre entraîné hors du moteur de blocs : `fit` est déterministe, on retrouve donc
+/// exactement celui du bloc avec les mêmes réglages.
+fn fit_tree(kind: BlockType, max_depth: Option<usize>, min_split: usize, x: &[Vec<f32>], y: &[f32]) -> Result<DecisionTree, String> {
+    let mut tree = DecisionTree::new(kind.task()).with_min_samples_split(min_split);
+    if let Some(d) = max_depth {
+        tree = tree.with_max_depth(d);
+    }
+    tree.fit(x, y).map_err(err)?;
+    Ok(tree)
+}
+
+/// La courbe va au moins jusqu'à cette profondeur, si les données le permettent.
+const DEPTH_CURVE: usize = 15;
+
+/// Score selon la profondeur maximale. Un seul arbre suffit : chaque question est choisie
+/// sans connaître la limite, donc un arbre limité à `d` est l'arbre profond coupé au niveau `d`.
+/// `None` si l'arbre n'a aucune question, ou si un score est indéfini.
+fn depth_curve(kind: BlockType, params: &Params, train: (&[Vec<f32>], &[f32]), test: (&[Vec<f32>], &[f32])) -> Result<Option<KCurve>, String> {
+    let limit = params.depth_limit().map(|d| d.max(DEPTH_CURVE));
+    let deep = fit_tree(kind, limit, params.min_split, train.0, train.1)?;
+    if deep.depth() == 0 {
+        return Ok(None);
+    }
+    let scores = |(x, y): (&[Vec<f32>], &[f32])| -> Option<Vec<f32>> {
+        let paths: Vec<Vec<usize>> = x.iter().map(|row| deep.path(row).ok()).collect::<Option<_>>()?;
+        (1..=deep.depth())
+            .map(|d| {
+                let pred: Vec<f32> = paths.iter().map(|p| deep.nodes()[p[d.min(p.len() - 1)]].value).collect();
+                if kind.is_classifier() {
+                    let hits = pred.iter().zip(y).filter(|(p, y)| (**p > 0.5) == (**y >= 0.5)).count();
+                    Some(hits as f32 / y.len().max(1) as f32)
+                } else {
+                    r2(y, &pred).ok()
+                }
+            })
+            .collect()
+    };
+    let k = params.depth_limit().map_or(deep.depth(), |d| d.min(deep.depth()));
+    Ok(scores(train).zip(scores(test)).map(|(train, test)| KCurve { k, train, test }))
 }
 
 impl EvalOut {
@@ -1060,7 +1172,9 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
             | BlockType::MultipleRegression
             | BlockType::RidgeRegression
             | BlockType::LogisticRegression
-            | BlockType::KNearestNeighbors => {
+            | BlockType::KNearestNeighbors
+            | BlockType::RegressionTree
+            | BlockType::ClassificationTree => {
                 let stop = if !node.kind.is_iterative() {
                     StopReason::Direct
                 } else if manual_stop.contains(&lib) {
@@ -1125,6 +1239,14 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
                     }
                     _ => None,
                 };
+                let depth_curve = match graph.node(model.from) {
+                    Some(m) if m.model_kind().is_tree() => {
+                        let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
+                        let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
+                        depth_curve(m.model_kind(), &ctx.effective_params(m.id)?, (x_train, y_train), (x_test, y_test))?
+                    }
+                    _ => None,
+                };
                 NodeOutput::Eval(EvalOut {
                     model: model.from,
                     metrics,
@@ -1132,6 +1254,7 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
                     y_pred: report.predictions().to_vec(),
                     x_test: x_test.to_vec(),
                     k_curve,
+                    depth_curve,
                     roc,
                 })
             }
@@ -1151,6 +1274,9 @@ fn err(e: ml::error::error::ForgeError) -> String {
         ForgeError::InvalidParameter { name: "class label", expected, .. } if expected == BINARY_LABEL_EXPECTED => {
             "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
                 .to_string()
+        }
+        ForgeError::InvalidParameter { name: "feature value", .. } => {
+            "Une colonne contient une case vide ou un nombre illisible. Ajoutez « Compléter les manques » après « Choisir la cible », ou excluez la colonne dans l'onglet Données.".to_string()
         }
         ForgeError::Cancelled { context: "GridSearch::fit" } => "Recherche arrêtée avant qu'une seule combinaison ait été évaluée sur tous ses plis : aucun réglage à garder. Relancez-la et laissez-la avancer davantage.".to_string(),
         ForgeError::Cancelled { context: "cross_validate" } => "Validation croisée arrêtée trop tôt : il faut au moins 2 plis notés pour donner une moyenne et un écart. Relancez-la et laissez-la avancer davantage.".to_string(),
@@ -1296,6 +1422,12 @@ impl Extract<'_> {
             if let Ok(v) = best.get_usize(K) {
                 params.k = v;
             }
+            if let Ok(v) = best.get_usize(MAX_DEPTH) {
+                (params.max_depth, params.deep) = (v, false);
+            }
+            if let Ok(v) = best.get_usize(MIN_SAMPLES_SPLIT) {
+                params.min_split = v;
+            }
             params.early_stop = false;
         }
         Ok(params)
@@ -1322,8 +1454,12 @@ impl Extract<'_> {
             check_binary_labels("Studio::model", y_train).map_err(err)?;
         }
 
-        let (weights, bias) = if kind == BlockType::KNearestNeighbors {
-            // pas de poids : le modèle compare aux lignes mémorisées
+        let tree = match kind.is_tree() {
+            true => Some(fit_tree(kind, params.depth_limit(), params.min_split, x_train, y_train)?),
+            false => None,
+        };
+        let (weights, bias) = if kind == BlockType::KNearestNeighbors || tree.is_some() {
+            // pas de poids : des lignes mémorisées, ou des questions
             (Vec::new(), 0.0)
         } else if kind.is_classifier() {
             // la sortie est seuillée (0 ou 1) : les sondes ne donnent pas les poids.
@@ -1393,6 +1529,7 @@ impl Extract<'_> {
                 x: x_train.to_vec(),
                 y: y_train.to_vec(),
             }),
+            tree,
         })
     }
 }
@@ -1676,6 +1813,49 @@ mod tests {
         assert!(m.weights.iter().all(|w| *w > 0.0), "{:?}", m.weights);
         assert!(m.predict(&[35.0, 5.0]) > 0.9);
         assert!(m.predict(&[2.0, 1.0]) < 0.1);
+    }
+
+    #[test]
+    fn trees_give_a_path_and_a_depth_curve_that_match_the_engine() {
+        for (kind, file) in [(BlockType::RegressionTree, csv("forge_studio_tree_reg.csv")), (BlockType::ClassificationTree, binary_csv("forge_studio_tree_cls.csv"))] {
+            for (max_depth, deep) in [(2, false), (4, true)] {
+                let mut g = Graph::demo(file.clone(), "y".into());
+                let id = g.first(BlockType::is_model).unwrap();
+                let n = g.node_mut(id).unwrap();
+                n.kind = kind;
+                (n.params.max_depth, n.params.deep) = (max_depth, deep);
+                let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+                let r = run_sync(g).unwrap();
+                let (m, e) = (r.model(id).unwrap(), r.eval(eval).unwrap());
+                assert!(m.weights.is_empty() && !m.has_weights() && m.stop == StopReason::Direct);
+                let depth = m.tree.as_ref().unwrap().depth();
+                if deep {
+                    assert!((m.train_score - 1.0).abs() < 1e-6, "{kind:?} : {}", m.train_score);
+                } else {
+                    assert!(depth <= max_depth);
+                }
+
+                // la courbe, tirée d'un seul arbre profond, retrouve les scores du modèle
+                let c = e.depth_curve.as_ref().unwrap();
+                assert_eq!((c.k, c.train.len()), (depth, c.test.len()));
+                assert!((c.test[depth - 1] - e.metrics.score()).abs() < 1e-5, "{kind:?} {} != {}", c.test[depth - 1], e.metrics.score());
+                assert!((c.train[depth - 1] - m.train_score).abs() < 1e-5);
+
+                for (row, pred) in e.x_test.iter().zip(&e.y_pred) {
+                    let p = m.predict_row(row);
+                    let got = if kind.is_classifier() { f32::from(u8::from(p > 0.5)) } else { p };
+                    assert_eq!(got, *pred);
+                    let Some(Why::Path(path)) = m.explain_row(row) else { panic!("trajet attendu") };
+                    assert_eq!(path.value, p);
+                    assert!(!path.steps.is_empty() && path.steps.len() <= depth);
+                    assert_eq!(path.steps.last().unwrap().rows, path.rows);
+                    // valeurs et seuils sont remis en unités du fichier : le sens reste vrai
+                    // (pile sur le seuil, l'arrondi de « Normaliser » décide)
+                    let fits = |s: &TreeStep| (s.value - s.threshold).abs() < 1e-3 || (s.value < s.threshold) == s.below;
+                    assert!(path.steps.iter().all(fits), "{path:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2256,6 +2436,58 @@ mod tests {
     }
 
     #[test]
+    fn grid_search_finds_the_settings_of_a_tree_for_both_tasks() {
+        use crate::graph::SearchModel;
+        for (model, file) in [
+            (SearchModel::RegressionTree, csv("forge_studio_search_tree_reg.csv")),
+            (SearchModel::ClassificationTree, binary_csv("forge_studio_search_tree_cls.csv")),
+        ] {
+            let (mut g, gs, eval) = search_demo(file, model);
+            // le réglage du bloc ne doit pas se mélanger à celui trouvé
+            g.node_mut(gs).unwrap().params.deep = true;
+            assert_eq!(g.node(gs).unwrap().params.combinations(), 3);
+            let r = run_sync(g).unwrap();
+            let s = r.search(gs).unwrap();
+            let best = &s.report.best_params;
+            let (depth, min) = (best.get_usize(MAX_DEPTH).unwrap(), best.get_usize(MIN_SAMPLES_SPLIT).unwrap());
+            assert_eq!(s.best_params(), format!("profondeur {depth} · découpe dès {min} lignes"));
+
+            let (m, e) = (r.model(gs).unwrap(), r.eval(eval).unwrap());
+            let t = m.tree.as_ref().unwrap();
+            assert_eq!(m.kind, model.kind());
+            assert!(t.depth() <= depth && t.nodes().iter().all(|n| n.split.is_none() || n.n_samples >= min));
+            // l'arbre rejoué pour l'affichage est bien celui noté par « Évaluer »
+            for (row, pred) in e.x_test.iter().zip(&e.y_pred) {
+                let p = m.predict_row(row);
+                assert_eq!(if m.is_classifier() { f32::from(u8::from(p > 0.5)) } else { p }, *pred);
+            }
+            let c = e.depth_curve.as_ref().unwrap();
+            assert_eq!(c.k, t.depth());
+            assert!((c.test[c.k - 1] - e.metrics.score()).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn cross_validation_scores_a_tree_with_or_without_a_depth_limit() {
+        use crate::graph::SearchModel;
+        let score = |max_depth, deep| {
+            let (mut g, cv) = validation_demo(csv("forge_studio_cv_tree.csv"), SearchModel::RegressionTree);
+            let p = &mut g.node_mut(cv).unwrap().params;
+            (p.max_depth, p.deep) = (max_depth, deep);
+            let r = run_sync(g).unwrap();
+            let v = r.validation(cv).unwrap();
+            (v.report.mean, v.settings.clone())
+        };
+        let (short, label) = score(1, false);
+        assert_eq!(label, "profondeur 1 · découpe dès 2 lignes");
+        let (free, label) = score(1, true);
+        assert_eq!(label, "profondeur sans limite · découpe dès 2 lignes");
+        assert!(free > short, "{free} <= {short}");
+        // assez profond pour ne rien couper : même score que sans limite
+        assert_eq!(score(40, false).0, free);
+    }
+
+    #[test]
     fn grid_search_logistic_replays_the_best_weights() {
         let (g, gs, _) = search_demo(binary_csv("forge_studio_search_logit.csv"), crate::graph::SearchModel::Logistic);
         let r = run_sync(g).unwrap();
@@ -2424,6 +2656,7 @@ mod tests {
             train_score: 0.0,
             n_train: 0,
             neighbors: None,
+            tree: None,
         };
         SearchOut::new(model, report)
     }
@@ -2733,6 +2966,7 @@ mod tests {
             p.grid_epochs = vec![400];
             p.grid_alpha = vec![0.1];
             p.grid_k = vec![3];
+            (p.grid_depth, p.grid_split) = (vec![p.max_depth], vec![p.min_split]);
             (p.lr, p.epochs, p.alpha, p.k, p.early_stop) = (0.05, 400, 0.1, 3, false);
             let mut plain = g.clone();
             plain.node_mut(id).unwrap().kind = model.kind();

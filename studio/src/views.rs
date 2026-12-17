@@ -14,7 +14,9 @@ use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
 use ml::model::explain::Explanation;
 
-use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart, TreeBox, TreeChart, tree_height};
+use crate::runner::{KCurve, TreePath};
+use ml::tree::decision_tree::DecisionTree;
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
 use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Voter, Why, score_pm, score_text, scoring_label, split_text};
@@ -865,6 +867,10 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Pénalité", fmt::short(d.alpha)),
         ],
         BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
+        BlockType::RegressionTree | BlockType::ClassificationTree => vec![
+            ("Profondeur maximale", d.max_depth.to_string()),
+            ("Découpe un groupe dès", format!("{} lignes", d.min_split)),
+        ],
         BlockType::GridSearch => vec![
             ("Modèle", d.search_model.to_string()),
             ("Combinaisons", fmt::int(d.combinations())),
@@ -911,13 +917,14 @@ fn training_sentence(m: &ModelOut) -> String {
             format!("Terminé après les {} passes prévues. Le modèle aurait peut-être pu progresser encore.", fmt::int(m.epochs))
         }
         crate::runner::StopReason::Manual => format!("Arrêté manuellement après {} passes.", fmt::int(m.epochs)),
-        crate::runner::StopReason::Direct => match &m.neighbors {
-            Some(n) => format!(
+        crate::runner::StopReason::Direct => match (&m.neighbors, &m.tree) {
+            (_, Some(t)) => format!("Construit sans passes. {}", tree_sentence(t)),
+            (Some(n), _) => format!(
                 "{} lignes mémorisées, sans passes : chaque prédiction suit le vote des {} plus proches.",
                 fmt::int(n.y.len()),
                 n.k
             ),
-            None => "Calcul direct, sans passes.".into(),
+            _ => "Calcul direct, sans passes.".into(),
         },
     }
 }
@@ -1084,6 +1091,15 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
+        BlockType::RegressionTree | BlockType::ClassificationTree => {
+            body = tree_settings(d, body);
+            let hint = if node.kind.is_classifier() {
+                "Un arbre compare chaque colonne à un seuil : « Normaliser » n'y change rien. La colonne à prédire doit valoir 0 ou 1."
+            } else {
+                "Un arbre compare chaque colonne à un seuil : « Normaliser » n'y change rien. Il ne prédit jamais au-delà des valeurs vues à l'apprentissage."
+            };
+            body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
+        }
         BlockType::GridSearch => body = grid_search_settings(app, node, body),
         BlockType::CrossValidate => body = cross_validation_settings(app, node, body),
         _ => {}
@@ -1232,6 +1248,28 @@ fn neighbors_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Messa
     body
 }
 
+/// Réglages d'un arbre de décision.
+fn tree_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    body = body.push(field("Réglages"));
+    if !d.deep {
+        let depth = d.max_depth.trim().parse::<usize>().unwrap_or(4).clamp(1, 15);
+        body = body
+            .push(text("Profondeur maximale").size(13).color(style::MUTED))
+            .push(text_input("4", &d.max_depth).on_input(Message::DraftMaxDepth).padding(10).size(14).style(style::input))
+            .push(slider(1.0..=15.0, depth as f32, |v| Message::DraftMaxDepth((v.round() as usize).to_string())).step(1.0_f32).style(style::range));
+    }
+    body.push(row![text("Sans limite de profondeur").size(14), fill_x(), toggler(d.deep).on_toggle(Message::DraftDeep).size(20).style(style::switch)])
+        .push(
+            text("Le nombre de questions posées avant de répondre. Trop : l'arbre apprend par cœur les lignes d'apprentissage ; trop peu : il reste grossier.")
+                .size(12)
+                .color(style::MUTED),
+        )
+        .push(gap(6.0))
+        .push(text("Lignes minimum pour découper un groupe").size(13).color(style::MUTED))
+        .push(text_input("2", &d.min_split).on_input(Message::DraftMinSplit).padding(10).size(14).style(style::input))
+        .push(text("Plus ce nombre est grand, moins l'arbre s'attache aux cas particuliers.").size(12).color(style::MUTED))
+}
+
 fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a> {
     let model = app.fresh_result().and_then(|r| r.model(e.model));
     let (big, caption) = match e.metrics {
@@ -1251,9 +1289,10 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
         body = body.push(kv(metric_label(name), val(value)));
     }
     if let Some(m) = model {
-        body = match &m.neighbors {
-            Some(n) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
-            None => body.push(kv("Passes", val(fmt::int(m.epochs)))),
+        body = match (&m.neighbors, &m.tree) {
+            (Some(n), _) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
+            (_, Some(t)) => body.push(kv("Profondeur de l'arbre", val(t.depth().to_string()))),
+            _ => body.push(kv("Passes", val(fmt::int(m.epochs)))),
         };
     }
     if let Some(sr) = app.fresh_result().and_then(|r| r.search(e.model)) {
@@ -1264,7 +1303,7 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
             .push(text(format!("{} en validation croisée : {}", scoring_label(sr.report.scoring), score_text(sr.report.scoring, sr.report.best_score))).size(12).color(style::MUTED));
     }
     body = body.push(gap(10.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 200.0));
-    if let Some(m) = model.filter(|m| m.neighbors.is_none()) {
+    if let Some(m) = model.filter(|m| m.has_weights()) {
         body = body.push(gap(10.0)).push(field("Ce qui compte le plus")).push(weight_bars(m, false));
         let note = if m.scaling.is_some() { "Poids calculés sur des colonnes mises à la même échelle." } else { "Poids calculés sur les colonnes brutes." };
         body = body.push(text(note).size(12).color(style::MUTED));
@@ -1543,6 +1582,160 @@ fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     )
 }
 
+/// Nombre de groupes finaux d'un arbre.
+fn leaves(t: &DecisionTree) -> usize {
+    t.nodes().iter().filter(|n| n.split.is_none()).count()
+}
+
+/// « Au plus 4 questions mènent chaque ligne vers l'un des 12 groupes de l'arbre. »
+pub fn tree_sentence(t: &DecisionTree) -> String {
+    match t.depth() {
+        0 => "L'arbre ne pose aucune question : il répond la même chose pour toutes les lignes.".into(),
+        1 => "Une seule question répartit les lignes en 2 groupes.".into(),
+        d => format!("Au plus {d} questions mènent chaque ligne vers l'un des {} groupes de l'arbre.", fmt::int(leaves(t))),
+    }
+}
+
+/// Réponse d'un groupe : « 62 % de oui » ou « ≈ 210,4 ».
+fn group_answer(value: f32, classifier: bool) -> String {
+    if classifier { format!("{} % de oui", fmt::num(value * 100.0, 0)) } else { format!("≈ {}", fmt::compact(value, 1)) }
+}
+
+/// Assez de décimales pour distinguer la valeur du seuil. Égaux à l'arrondi de
+/// « Normaliser » près, ils s'écrivent pareil, avec 2 décimales au plus.
+fn value_and_threshold(value: f32, threshold: f32) -> (String, String) {
+    let write = |v: f32, d: usize| {
+        let s = if d == 2 { fmt::compact(v, d) } else { fmt::num(v, d) };
+        if s.contains(',') && !s.contains('e') { s.trim_end_matches('0').trim_end_matches(',').to_string() } else { s }
+    };
+    let same = (value - threshold).abs() <= 1e-5 * value.abs().max(threshold.abs());
+    let digits = (2..=6).find(|&d| same || write(value, d) != write(threshold, d)).unwrap_or(6);
+    (write(value, digits), write(threshold, digits))
+}
+
+/// Un seuil seul : jusqu'à quatre décimales s'il est petit.
+fn threshold_text(t: f32) -> String {
+    if t != 0.0 && t.abs() < 0.1 { fmt::short((t * 1e4).round() / 1e4) } else { value_and_threshold(t, t).1 }
+}
+
+/// Niveaux de questions dessinés : au-delà, les cases seraient illisibles.
+const TREE_LEVELS: usize = 3;
+
+/// Les cases du haut de l'arbre, la racine en premier. Les groupes du bas sont répartis à
+/// intervalles réguliers, et chaque question est centrée au-dessus de ses deux réponses.
+fn tree_boxes(m: &ModelOut, levels: usize) -> Vec<TreeBox> {
+    let Some(tree) = &m.tree else { return Vec::new() };
+    // nœud et niveau de chaque case ; un enfant vient toujours après son parent
+    let (mut drawn, mut boxes) = (vec![(0, 0)], Vec::<TreeBox>::new());
+    while let Some(&(id, level)) = drawn.get(boxes.len()) {
+        let node = &tree.nodes()[id];
+        let children = node.split.as_ref().filter(|_| level < levels).map(|s| {
+            drawn.extend([(s.left, level + 1), (s.right, level + 1)]);
+            (drawn.len() - 2, drawn.len() - 1)
+        });
+        boxes.push(TreeBox {
+            x: 0.0,
+            level,
+            question: node.split.as_ref().map(|s| (m.features.get(s.feature).cloned().unwrap_or_default(), threshold_text(m.threshold(s)))),
+            answer: group_answer(node.value, m.is_classifier()),
+            rows: fmt::count(node.n_samples, "ligne"),
+            children,
+        });
+    }
+    let bottom = boxes.iter().filter(|b| b.children.is_none()).count() as f32;
+    // les cases du bas, de gauche à droite
+    let (mut todo, mut slot) = (vec![0], 0.0);
+    while let Some(i) = todo.pop() {
+        match boxes[i].children {
+            Some((left, right)) => todo.extend([right, left]),
+            None => {
+                boxes[i].x = (slot + 0.5) / bottom;
+                slot += 1.0;
+            }
+        }
+    }
+    for i in (0..boxes.len()).rev() {
+        if let Some((left, right)) = boxes[i].children {
+            boxes[i].x = (boxes[left].x + boxes[right].x) / 2.0;
+        }
+    }
+    boxes
+}
+
+/// Le haut de l'arbre en liste à puces, pour le rapport.
+pub fn tree_outline(m: &ModelOut) -> String {
+    let boxes = tree_boxes(m, TREE_LEVELS);
+    let mut s = String::new();
+    let mut todo = vec![(0, String::new())];
+    while let Some((i, answer)) = todo.pop() {
+        let Some(b) = boxes.get(i) else { break };
+        if !answer.is_empty() {
+            let more = if b.question.is_some() && b.children.is_none() { " …" } else { "" };
+            s += &format!("{}- {answer} : {} ({}){more}\n", "  ".repeat(b.level - 1), b.answer, b.rows);
+        }
+        if let (Some((name, t)), Some((left, right))) = (&b.question, b.children) {
+            todo.extend([(right, format!("{name} > {t}")), (left, format!("{name} ≤ {t}"))]);
+        }
+    }
+    s
+}
+
+/// Le schéma de l'arbre, sur toute la largeur.
+fn tree_card<'a>(m: &ModelOut) -> Option<El<'a>> {
+    let depth = m.tree.as_ref()?.depth();
+    if depth == 0 {
+        return None;
+    }
+    let mut boxes = tree_boxes(m, TREE_LEVELS);
+    for (name, _) in boxes.iter_mut().filter_map(|b| b.question.as_mut()) {
+        *name = pretty(name);
+    }
+    let mut note = "À gauche, les lignes sous le seuil (≤) ; à droite, celles au-dessus (>). En cuivre, les groupes qui donnent la réponse.".to_string();
+    if depth > TREE_LEVELS {
+        note += &format!(" Seuls les {TREE_LEVELS} premiers niveaux de questions sur {depth} sont dessinés.");
+    }
+    let height = tree_height(&boxes);
+    Some(card(
+        column![
+            column![section("L'arbre de décision"), text(note).size(12).color(style::MUTED)].spacing(2),
+            canvas(TreeChart { boxes }).width(Fill).height(height),
+        ]
+        .spacing(18),
+    ).into())
+}
+
+/// Score selon la profondeur : montre quand l'arbre se met à apprendre par cœur.
+fn depth_curve(e: &EvalOut, classifier: bool) -> Option<El<'_>> {
+    let c = e.depth_curve.as_ref()?;
+    let title = if classifier { "Bonnes réponses selon la profondeur" } else { "Part expliquée selon la profondeur" };
+    Some(
+        column![
+            text(title).size(13).font(BOLD),
+            muted("trait plein : vérification · pointillé : apprentissage").size(12),
+            canvas(KCurveChart { train: &c.train, test: &c.test, k: c.k }).width(Fill).height(200),
+            text(depth_advice(c)).size(13).color(style::MUTED),
+        ]
+        .spacing(8)
+        .into(),
+    )
+}
+
+fn depth_advice(c: &KCurve) -> String {
+    let pct = |v: f32| format!("{}\u{a0}%", (v * 100.0).round());
+    // à score égal, l'arbre le plus court
+    let best = c.test.iter().enumerate().fold(0, |b, (i, v)| if *v > c.test[b] { i } else { b });
+    let Some(&now) = c.test.get(c.k.saturating_sub(1)) else { return String::new() };
+    if c.test[best] - now < 0.01 {
+        return format!("À la profondeur {}, l'arbre est au mieux (à 1 point près) de ce que permettent ces données.", c.k);
+    }
+    let gain = format!("À la profondeur {}, l'arbre atteindrait {} en vérification, contre {} aujourd'hui", best + 1, pct(c.test[best]), pct(now));
+    if best + 1 < c.k {
+        format!("{gain} : au-delà, il apprend par cœur les lignes d'apprentissage.")
+    } else {
+        format!("{gain} : il lui manque des questions.")
+    }
+}
+
 /// Courbe ROC d'un classifieur et ce que veut dire son aire.
 fn roc_card(e: &EvalOut) -> Option<El<'_>> {
     let roc = e.roc.as_ref()?;
@@ -1636,6 +1829,11 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
     if model == SearchModel::Knn {
         body = body.push(list_field("Nombres de voisins", "1 ; 3 ; 5", &d.grid_k, Message::DraftGridK, ints(&grid.k)));
     }
+    if model.is_tree() {
+        body = body
+            .push(list_field("Profondeurs maximales", "2 ; 4 ; 8", &d.grid_depth, Message::DraftGridDepth, ints(&grid.depth)))
+            .push(list_field("Lignes minimum pour découper un groupe", "2 ; 10", &d.grid_split, Message::DraftGridSplit, ints(&grid.split)));
+    }
     body = body.push(
         text("Séparez les valeurs par des points-virgules, avec la virgule décimale (0,01 ; 0,1 ; 1), ou par des virgules avec le point décimal (0.01, 0.1, 1). Chaque combinaison de valeurs est essayée.")
             .size(12)
@@ -1688,6 +1886,14 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
 fn folds_note(app: &App, id: usize) -> &'static str {
     let prep = app.graph.fold_prep(id).is_some();
     let normalized = app.graph.normalizer_of(id, ml::pipelines::block::X).is_some();
+    // un arbre compare chaque colonne à un seuil : lui conseiller « Normaliser » serait inutile
+    if app.draft.search_model.is_tree() && !normalized {
+        return if prep {
+            " « Compléter les manques » est recalculé dans chaque pli, sur ses lignes d'apprentissage seulement."
+        } else {
+            ""
+        };
+    }
     match (prep, normalized) {
         (true, true) => " « Normaliser » et « Compléter les manques » sont recalculés dans chaque pli, sur ses lignes d'apprentissage seulement : le pli noté n'influence pas la préparation.",
         (true, false) => " « Compléter les manques » est recalculé dans chaque pli, sur ses lignes d'apprentissage seulement. Ajoutez « Normaliser » en amont pour des résultats plus stables.",
@@ -1742,6 +1948,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
         .push(gap(6.0));
     body = match model {
         SearchModel::Knn => neighbors_settings(d, body),
+        m if m.is_tree() => tree_settings(d, body),
         _ => training_settings(d, model == SearchModel::Ridge, body),
     };
     body = fold_settings(
@@ -2025,6 +2232,8 @@ pub fn model_label(app: &App, id: usize) -> String {
         format!("{} · paramètres optimisés", trained.title())
     } else if n.kind == BlockType::KNearestNeighbors {
         format!("{title} · k = {}", n.params.k)
+    } else if n.kind.is_tree() {
+        format!("{title} · profondeur {}", n.params.depth_limit().map_or("sans limite".into(), |d| d.to_string()))
     } else if n.kind.is_iterative() {
         format!("{title} · vitesse {}", fmt::short(n.params.lr))
     } else {
@@ -2217,8 +2426,17 @@ fn results_page(app: &App) -> El<'_> {
     }
 
     // ce qui compte le plus, et quelques prédictions
-    let weights = match &m.neighbors {
-        Some(n) => card(
+    let weights = match (&m.neighbors, &m.tree) {
+        (_, Some(t)) => card(
+            column![
+                column![section(format!("Comment le modèle décide {target}")), text("Par une suite de questions sur les colonnes").size(12).color(style::MUTED)]
+                    .spacing(2),
+                text(tree_sentence(t)).size(14),
+                depth_curve(e, classifier).unwrap_or_else(|| Space::new().into()),
+            ]
+            .spacing(18),
+        ),
+        (Some(n), _) => card(
             column![
                 column![section(format!("Comment le modèle décide {target}")), text("Par comparaison avec les lignes d'apprentissage").size(12).color(style::MUTED)]
                     .spacing(2),
@@ -2238,7 +2456,7 @@ fn results_page(app: &App) -> El<'_> {
             ]
             .spacing(18),
         ),
-        None => card(
+        _ => card(
             column![
                 column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
                     .spacing(2),
@@ -2298,9 +2516,10 @@ fn results_page(app: &App) -> El<'_> {
     } else {
         m.stop.label().into()
     };
-    let first_stat = match &m.neighbors {
-        Some(n) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
-        None => stat_card("Passes", fmt::int(m.epochs), passes_sub),
+    let first_stat = match (&m.neighbors, &m.tree) {
+        (Some(n), _) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
+        (_, Some(t)) => stat_card("Profondeur", t.depth().to_string(), format!("{} au bout des questions", fmt::count(leaves(t), "groupe"))),
+        _ => stat_card("Passes", fmt::int(m.epochs), passes_sub),
     };
     let stats = row![
         first_stat,
@@ -2355,10 +2574,10 @@ fn results_page(app: &App) -> El<'_> {
             column![row![section(prediction_title(e)), fill_x(), muted(hint).size(12)].align_y(Alignment::Center), prediction_chart(e, unit, 240.0)]
                 .spacing(12),
         );
-        details = match &m.neighbors {
+        details = match m.has_weights() {
             // pas de passes ni de poids : la courbe d'erreur et les poids n'ont pas de sens
-            Some(_) => details.push(row![scatter, card(measures)].spacing(16)),
-            None => {
+            false => details.push(row![scatter, card(measures)].spacing(16)),
+            true => {
                 let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
                 details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16))
             }
@@ -2378,7 +2597,11 @@ fn results_page(app: &App) -> El<'_> {
     for (_, v) in app.validations() {
         main = main.push(validation_card(v));
     }
-    let main = main.push(row![weights, predictions].spacing(16)).push(stats).push(details).push(history_block(app, classifier));
+    main = main.push(row![weights, predictions].spacing(16));
+    if let Some(c) = tree_card(m) {
+        main = main.push(c);
+    }
+    let main = main.push(stats).push(details).push(history_block(app, classifier));
 
     // essayer une prédiction
     let target_title = app.target_name().map_or("Valeur".into(), |t| pretty(&t));
@@ -2435,6 +2658,7 @@ fn why_card<'a>(m: &ModelOut, why: &Why) -> El<'a> {
         Why::Sum(e) => explanation_card(&m.features, e),
         Why::Push(e) => push_card(&m.features, e),
         Why::Votes(voters) => voters_card(&m.features, voters, m.scaling.is_some()),
+        Why::Path(p) => path_card(p, m.is_classifier()),
     }
 }
 
@@ -2691,6 +2915,59 @@ fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a
     col.push(hline()).push(text(note).size(12).color(style::MUTED)).into()
 }
 
+/// Au plus ce nombre de questions listées sous une prédiction.
+const STEPS_SHOWN: usize = 8;
+
+/// « 3 questions mènent à un groupe de 12 lignes d'apprentissage, dont 92 % de « oui ». »
+fn path_sentence(p: &TreePath, classifier: bool) -> String {
+    let group = match p.rows {
+        1 => "une seule ligne d'apprentissage".to_string(),
+        n => format!("un groupe de {} lignes d'apprentissage", fmt::int(n)),
+    };
+    let start = match p.steps.len() {
+        0 => return "L'arbre ne pose aucune question : il répond la même chose pour toutes les lignes.".into(),
+        1 => format!("1 question mène à {group}"),
+        n => format!("{n} questions mènent à {group}"),
+    };
+    if p.rows == 1 {
+        let answer = if classifier { format!("« {} »", if p.value > 0.5 { "oui" } else { "non" }) } else { fmt::compact(p.value, 1) };
+        format!("{start}, dont la réponse est {answer} : l'arbre la répète.")
+    } else if classifier {
+        format!("{start}, dont {} % de « oui ».", fmt::num(p.value * 100.0, 0))
+    } else {
+        format!("{start} : la prédiction est leur moyenne.")
+    }
+}
+
+/// Sous la prédiction d'un arbre : les questions posées, de la première à la dernière.
+fn path_card<'a>(p: &TreePath, classifier: bool) -> El<'a> {
+    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&path_sentence(p, classifier))).size(14)].spacing(8);
+    if !p.steps.is_empty() {
+        col = col.push(row![
+            text("Réponses de cette ligne").size(12).color(style::MUTED).width(Fill),
+            text("Lignes restantes").size(12).color(style::MUTED),
+        ]);
+    }
+    for s in p.steps.iter().take(STEPS_SHOWN) {
+        let (value, threshold) = value_and_threshold(s.value, s.threshold);
+        // pile sur le seuil, l'arrondi peut faire passer la valeur au-dessus : « 20 > 20 » serait faux
+        let sign = if s.below { "≤" } else if value == threshold { "≥" } else { ">" };
+        col = col.push(hline()).push(
+            row![
+                text(format!("{} : {value} {sign} {threshold}", pretty(&s.column))).size(13).width(Fill),
+                text(fmt::int(s.rows)).size(13),
+            ]
+            .spacing(10),
+        );
+    }
+    match p.steps.len().saturating_sub(STEPS_SHOWN) {
+        0 => {}
+        1 => col = col.push(hline()).push(text("Et 1 autre question.").size(12).color(style::MUTED)),
+        n => col = col.push(hline()).push(text(format!("Et {n} autres questions.")).size(12).color(style::MUTED)),
+    }
+    col.into()
+}
+
 // ---------- page Données ----------
 
 fn data_page(app: &App) -> El<'_> {
@@ -2881,6 +3158,7 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{KCurve, TreePath, depth_advice, path_sentence, threshold_text, value_and_threshold};
     use super::{Explanation, explanation_sentence, one_hot_sentence, push_sentence, ranked_contributions, row_values, signed, stability_note, validation_sentence, vote_confidence, vote_sentence};
     use crate::graph::BlockType;
     use crate::runner::{ValidationOut, Voter};
@@ -3021,6 +3299,33 @@ mod tests {
             push_sentence(&items[..1], true).unwrap(),
             "Une ligne moyenne donnerait déjà « oui » ; « Distance » pousse vers « non », mais pas assez pour changer la réponse."
         );
+    }
+
+    #[test]
+    fn depth_advice_names_the_kind_of_problem() {
+        let curve = |k, test: &[f32]| KCurve { k, train: vec![1.0; test.len()], test: test.to_vec() };
+        let s = depth_advice(&curve(4, &[0.7, 0.84, 0.84, 0.78]));
+        assert!(s.starts_with("À la profondeur 2, l'arbre atteindrait 84\u{a0}%") && s.contains("contre 78\u{a0}%") && s.contains("par cœur"), "{s}");
+        assert!(depth_advice(&curve(1, &[0.7, 0.84, 0.84])).ends_with("il lui manque des questions."));
+        assert!(depth_advice(&curve(3, &[0.7, 0.845, 0.84])).contains("au mieux"));
+    }
+
+    #[test]
+    fn a_path_shows_values_apart_from_their_threshold() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(value_and_threshold(120.0, 82.5), pair("120", "82,5"));
+        assert_eq!(value_and_threshold(0.0124, 0.0121), pair("0,0124", "0,0121"));
+        assert_eq!(value_and_threshold(3.0, 3.0), pair("3", "3"));
+        assert_eq!(value_and_threshold(20.000002, 20.0), pair("20", "20"));
+        assert_eq!(threshold_text(100.0), "100");
+        assert_eq!(threshold_text(0.0123), "0,0123");
+        let step = crate::runner::TreeStep { column: "a".into(), value: 1.0, threshold: 2.0, below: true, rows: 12 };
+        let path = |n: usize| TreePath { steps: vec![step.clone(); n], rows: 12, value: 0.92 };
+        assert_eq!(path_sentence(&path(3), true), "3 questions mènent à un groupe de 12 lignes d'apprentissage, dont 92 % de « oui ».");
+        assert_eq!(path_sentence(&path(1), false), "1 question mène à un groupe de 12 lignes d'apprentissage : la prédiction est leur moyenne.");
+        assert!(path_sentence(&path(0), true).contains("aucune question"));
+        let alone = TreePath { rows: 1, value: 0.0, ..path(7) };
+        assert_eq!(path_sentence(&alone, true), "7 questions mènent à une seule ligne d'apprentissage, dont la réponse est « non » : l'arbre la répète.");
     }
 
     fn voters(answers: &[u8]) -> Vec<Voter> {

@@ -105,6 +105,18 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
                 frame.stroke(&Path::circle(p(x, y), 1.1 * k), near);
             }
         }
+        BlockType::RegressionTree | BlockType::ClassificationTree => {
+            // une question, puis deux groupes
+            for x in [-4.5, 4.5] {
+                frame.stroke(&Path::line(p(0.0, -4.0), p(x, 4.0)), s);
+            }
+            frame.fill(&Path::circle(p(0.0, -4.5), 2.2 * k), color);
+            for x in [-4.5, 4.5] {
+                let cell = Path::rounded_rectangle(p(x - 2.0, 2.5), Size::new(4.0 * k, 4.0 * k), border::Radius::from(1.0 * k));
+                frame.fill(&cell, tile);
+                frame.stroke(&cell, s);
+            }
+        }
         BlockType::GridSearch => {
             // grille de 3 × 3 réglages essayés, le meilleur allumé
             for (i, y) in [-6.0, -1.5, 3.0].into_iter().enumerate() {
@@ -475,10 +487,11 @@ impl<Message> canvas::Program<Message> for RocChart<'_> {
     }
 }
 
-// ---------- plus proches voisins : bonnes réponses selon k ----------
+// ---------- score selon un réglage (voisins, profondeur) ----------
 
-/// Taux de bonnes réponses selon le nombre de voisins consultés : vérification en
-/// encre, apprentissage en pointillé discret, le k retenu marqué en cuivre.
+/// Score (entre 0 et 1) selon un réglage k = 1, 2, … : le nombre de voisins ou la
+/// profondeur d'un arbre. Vérification en encre, apprentissage en pointillé discret,
+/// la valeur retenue marquée en cuivre. Un R² négatif est posé sur le bas du cadre.
 pub struct KCurveChart<'a> {
     pub train: &'a [f32],
     pub test: &'a [f32],
@@ -498,9 +511,9 @@ impl<Message> canvas::Program<Message> for KCurveChart<'_> {
 
         // axe y : pourcentages, par pas de 10 %, qui encadrent les deux courbes
         let all = self.test[..n].iter().chain(&self.train[..n]);
-        let lo = (all.fold(1.0_f32, |a, v| a.min(*v)) * 10.0).floor().min(9.0) / 10.0;
+        let lo = (all.fold(1.0_f32, |a, v| a.min(*v)) * 10.0).floor().clamp(0.0, 9.0) / 10.0;
         let hi = 1.0_f32;
-        let to_y = |v: f32| plot.y + (1.0 - (v - lo) / (hi - lo)) * plot.height;
+        let to_y = |v: f32| plot.y + (1.0 - (v.max(lo) - lo) / (hi - lo)) * plot.height;
         // axe x : k = 1 à gauche, k = n à droite
         let to_x = |k: usize| plot.x + if n > 1 { (k - 1) as f32 / (n - 1) as f32 * plot.width } else { plot.width / 2.0 };
 
@@ -545,6 +558,99 @@ impl<Message> canvas::Program<Message> for KCurveChart<'_> {
             let p = Point::new(to_x(self.k), to_y(self.test[self.k - 1]));
             frame.fill(&Path::circle(p, 9.0), style::COPPER_SOFT);
             frame.fill(&Path::circle(p, 5.0), style::COPPER);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------- arbre de décision ----------
+
+/// Une case du schéma d'un arbre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeBox {
+    /// Centre de la case, de 0 (bord gauche) à 1 (bord droit).
+    pub x: f32,
+    pub level: usize,
+    /// Colonne et seuil de la question ; `None` pour un groupe final.
+    pub question: Option<(String, String)>,
+    /// Ce que l'arbre répondrait en s'arrêtant là.
+    pub answer: String,
+    pub rows: String,
+    /// Cases du dessous (≤, >). Absentes sous une question : la suite n'est pas dessinée.
+    pub children: Option<(usize, usize)>,
+}
+
+const TREE_BOX_H: f32 = 72.0;
+const TREE_LEVEL_H: f32 = 114.0;
+
+/// Hauteur du schéma, avec la place des « … » sous le dernier niveau.
+pub fn tree_height(boxes: &[TreeBox]) -> f32 {
+    let levels = boxes.iter().map(|b| b.level).max().unwrap_or(0);
+    levels as f32 * TREE_LEVEL_H + TREE_BOX_H + 24.0
+}
+
+pub struct TreeChart {
+    pub boxes: Vec<TreeBox>,
+}
+
+impl<Message> canvas::Program<Message> for TreeChart {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let bottom = self.boxes.iter().filter(|b| b.children.is_none()).count().max(1);
+        let w = (bounds.width / bottom as f32 - 10.0).clamp(40.0, 170.0);
+        let top = |b: &TreeBox| Point::new(b.x * bounds.width, b.level as f32 * TREE_LEVEL_H + 1.0);
+        // environ 6 px par caractère à cette taille
+        let chars = ((w - 10.0) / 6.0) as usize;
+        let cut = |s: &str, max: usize| {
+            if s.chars().count() <= max { s.to_string() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" }
+        };
+        let line = Stroke::default().with_color(Color { a: 0.35, ..style::INK }).with_width(1.2);
+        for b in &self.boxes {
+            let Some((left, right)) = b.children else { continue };
+            let from = top(b) + Vector::new(0.0, TREE_BOX_H);
+            for (child, sign, side) in [(left, "≤", -8.0), (right, ">", 8.0)] {
+                let to = top(&self.boxes[child]);
+                let mid = from.y + (to.y - from.y) / 2.0;
+                let elbow = Path::new(|p| {
+                    p.move_to(from);
+                    p.line_to(Point::new(from.x, mid));
+                    p.line_to(Point::new(to.x, mid));
+                    p.line_to(to);
+                });
+                frame.stroke(&elbow, line);
+                frame.fill_text(small(sign.into(), Point::new(to.x + side, mid + 11.0), alignment::Horizontal::Center));
+            }
+        }
+        for b in &self.boxes {
+            let at = top(b);
+            let shape = Path::rounded_rectangle(at - Vector::new(w / 2.0, 0.0), Size::new(w, TREE_BOX_H), border::Radius::from(8.0));
+            frame.fill(&shape, if b.question.is_some() { style::SURFACE } else { style::COPPER_SOFT });
+            let mut write = |s: String, y: f32, bold: bool| {
+                let mut t = small(s, at + Vector::new(0.0, y), alignment::Horizontal::Center);
+                t.size = 11.5.into();
+                if bold {
+                    (t.font, t.color) = (style::BOLD, style::INK);
+                }
+                frame.fill_text(t);
+            };
+            match &b.question {
+                Some((name, threshold)) => {
+                    // le nom a sa propre ligne : coupé, il pourrait désigner deux colonnes
+                    write(cut(name, chars), 13.0, true);
+                    write(format!("≤ {threshold} ?"), 28.0, true);
+                    write(b.answer.clone(), 44.0, false);
+                    write(b.rows.clone(), 59.0, false);
+                }
+                None => {
+                    write(b.answer.clone(), 28.0, true);
+                    write(b.rows.clone(), 46.0, false);
+                }
+            }
+            if b.question.is_some() && b.children.is_none() {
+                write("…".into(), TREE_BOX_H + 10.0, true);
+            }
         }
         vec![frame.into_geometry()]
     }

@@ -422,6 +422,10 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             rows
         }
         BlockType::KNearestNeighbors => vec![("voisins".into(), p.k.to_string()), ("décision".into(), "vote".into())],
+        BlockType::RegressionTree | BlockType::ClassificationTree => vec![
+            ("profondeur".into(), p.depth_limit().map_or("sans limite".into(), |d| format!("{d} max"))),
+            ("découpe".into(), format!("dès {} lignes", fmt::int(p.min_split))),
+        ],
         BlockType::GridSearch => vec![
             ("modèle".into(), p.search_model.short().into()),
             ("essais".into(), format!("{} × {} plis", fmt::int(p.combinations()), p.n_splits)),

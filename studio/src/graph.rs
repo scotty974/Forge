@@ -4,6 +4,7 @@
 //! l'atelier montre exactement ce que le moteur exécute.
 
 use iced::{Point, Rectangle, Size};
+use ml::model::model::Task;
 use ml::model_selection::{kfold::SplitKind, scoring::Scoring, search_space::SearchSpace};
 use ml::pipelines::{block::BlockKind, value::ValueType};
 use ml::preprocessing::imputer::ImputerStrategy;
@@ -51,6 +52,8 @@ pub enum BlockType {
     RidgeRegression,
     LogisticRegression,
     KNearestNeighbors,
+    RegressionTree,
+    ClassificationTree,
     GridSearch,
     CrossValidate,
     Evaluate,
@@ -63,7 +66,7 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 14] = [
+    pub const ALL: [BlockType; 16] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
         BlockType::OneHotEncode,
@@ -75,6 +78,8 @@ impl BlockType {
         BlockType::RidgeRegression,
         BlockType::LogisticRegression,
         BlockType::KNearestNeighbors,
+        BlockType::RegressionTree,
+        BlockType::ClassificationTree,
         BlockType::GridSearch,
         BlockType::CrossValidate,
         BlockType::Evaluate,
@@ -94,6 +99,8 @@ impl BlockType {
             BlockType::RidgeRegression => "ridge_regression",
             BlockType::LogisticRegression => "logistic_regression",
             BlockType::KNearestNeighbors => "k_nearest_neighbors",
+            BlockType::RegressionTree => "regression_tree",
+            BlockType::ClassificationTree => "classification_tree",
             BlockType::GridSearch => "grid_search",
             BlockType::CrossValidate => "cross_validate",
             BlockType::Evaluate => "evaluate",
@@ -117,6 +124,8 @@ impl BlockType {
             BlockType::RidgeRegression => "Régression ridge",
             BlockType::LogisticRegression => "Régression logistique",
             BlockType::KNearestNeighbors => "Plus proches voisins",
+            BlockType::RegressionTree => "Arbre numérique",
+            BlockType::ClassificationTree => "Arbre oui / non",
             BlockType::GridSearch => "Optimiser les paramètres",
             BlockType::CrossValidate => "Validation croisée",
             BlockType::Evaluate => "Évaluer",
@@ -136,6 +145,8 @@ impl BlockType {
             BlockType::RidgeRegression => "Comme la régression multiple, mais retient les poids trop grands pour éviter de coller aux données d'apprentissage. À placer après « Normaliser ».",
             BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
             BlockType::KNearestNeighbors => "Prédit une réponse oui ou non (colonne à 0 ou 1) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
+            BlockType::RegressionTree => "Prédit une valeur numérique par une suite de questions simples (« surface ≤ 80 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
+            BlockType::ClassificationTree => "Prédit une réponse oui ou non (colonne à 0 ou 1) par une suite de questions simples (« panier ≤ 40 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
             BlockType::GridSearch => "Essaie plusieurs réglages d'un modèle et garde le meilleur, choisi par validation croisée sur les lignes d'apprentissage. À placer après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ».",
             BlockType::CrossValidate => "Estime le score d'un modèle sans dépendre d'un seul découpage : les lignes sont partagées en plis, et chaque pli est noté par un modèle entraîné sur les autres. Donne un score moyen et son écart, pas un modèle à évaluer.",
             BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
@@ -151,6 +162,8 @@ impl BlockType {
             | BlockType::RidgeRegression
             | BlockType::LogisticRegression
             | BlockType::KNearestNeighbors
+            | BlockType::RegressionTree
+            | BlockType::ClassificationTree
             | BlockType::GridSearch => Category::Model,
             BlockType::CrossValidate | BlockType::Evaluate => Category::Eval,
         }
@@ -174,7 +187,17 @@ impl BlockType {
     /// (« Optimiser les paramètres » et « Validation croisée » dépendent du modèle
     /// choisi : voir `Node::model_kind`.)
     pub fn is_classifier(self) -> bool {
-        matches!(self, BlockType::LogisticRegression | BlockType::KNearestNeighbors)
+        matches!(self, BlockType::LogisticRegression | BlockType::KNearestNeighbors | BlockType::ClassificationTree)
+    }
+
+    /// La tâche du moteur, pour un bloc modèle.
+    pub fn task(self) -> Task {
+        if self.is_classifier() { Task::Classification } else { Task::Regression }
+    }
+
+    /// Arbre de décision : un bloc par tâche, un seul bloc moteur.
+    pub fn is_tree(self) -> bool {
+        matches!(self, BlockType::RegressionTree | BlockType::ClassificationTree)
     }
 
     /// Le bloc moteur correspondant, avec des réglages quelconques (pour lire ses ports).
@@ -240,10 +263,13 @@ pub enum SearchModel {
     Ridge,
     Logistic,
     Knn,
+    RegressionTree,
+    ClassificationTree,
 }
 
 impl SearchModel {
-    pub const ALL: [SearchModel; 3] = [SearchModel::Ridge, SearchModel::Logistic, SearchModel::Knn];
+    pub const ALL: [SearchModel; 5] =
+        [SearchModel::Ridge, SearchModel::Logistic, SearchModel::Knn, SearchModel::RegressionTree, SearchModel::ClassificationTree];
 
     /// Le bloc modèle équivalent (titre, type de prédiction, vues du résultat).
     pub fn kind(self) -> BlockType {
@@ -251,6 +277,8 @@ impl SearchModel {
             SearchModel::Ridge => BlockType::RidgeRegression,
             SearchModel::Logistic => BlockType::LogisticRegression,
             SearchModel::Knn => BlockType::KNearestNeighbors,
+            SearchModel::RegressionTree => BlockType::RegressionTree,
+            SearchModel::ClassificationTree => BlockType::ClassificationTree,
         }
     }
 
@@ -260,7 +288,12 @@ impl SearchModel {
             SearchModel::Ridge => "ridge",
             SearchModel::Logistic => "logistique",
             SearchModel::Knn => "voisins",
+            SearchModel::RegressionTree | SearchModel::ClassificationTree => "arbre",
         }
+    }
+
+    pub fn is_tree(self) -> bool {
+        self.kind().is_tree()
     }
 
     pub fn is_classifier(self) -> bool {
@@ -474,16 +507,28 @@ impl Preset {
             (SearchModel::Knn, Preset::Quick) => (vec![0.01], vec![1_000], vec![0.0], vec![1, 5, 9]),
             (SearchModel::Knn, Preset::Standard) => (vec![0.01], vec![1_000], vec![0.0], k_std),
             (SearchModel::Knn, Preset::Wide) => (vec![0.01], vec![1_000], vec![0.0], (1..=25).step_by(2).collect()),
+            (SearchModel::RegressionTree | SearchModel::ClassificationTree, _) => (vec![0.01], vec![1_000], vec![0.0], k_std),
+        }
+    }
+
+    /// Valeurs à essayer pour un arbre : (profondeurs, lignes minimum pour découper).
+    /// À score égal la première combinaison gagne : l'arbre le plus court.
+    pub fn tree_values(self) -> (Vec<usize>, Vec<usize>) {
+        match self {
+            Preset::Quick => (vec![2, 4, 8], vec![2]),
+            Preset::Standard => (vec![2, 3, 4, 6, 8, 12], vec![2, 10]),
+            Preset::Wide => (vec![1, 2, 3, 4, 5, 6, 8, 10, 12, 15], vec![2, 5, 10, 20]),
         }
     }
 }
 
 /// Nombre de combinaisons essayées pour ce modèle avec ces listes.
-pub fn combinations(model: SearchModel, lr: usize, epochs: usize, alpha: usize, k: usize) -> usize {
+pub fn combinations(model: SearchModel, lr: usize, epochs: usize, alpha: usize, k: usize, (depth, split): (usize, usize)) -> usize {
     match model {
         SearchModel::Ridge => lr * epochs * alpha,
         SearchModel::Logistic => lr * epochs,
         SearchModel::Knn => k,
+        SearchModel::RegressionTree | SearchModel::ClassificationTree => depth * split,
     }
 }
 
@@ -515,13 +560,20 @@ pub struct Params {
     pub alpha: f32,
     // Plus proches voisins
     pub k: usize,
+    // Arbres de décision : `deep` ignore la profondeur maximale
+    pub max_depth: usize,
+    pub deep: bool,
+    pub min_split: usize,
     // Optimiser les paramètres : modèle, valeurs à essayer, plis, découpage, mesure.
-    // Validation croisée : les mêmes, sauf les valeurs à essayer (lr, epochs, alpha, k).
+    // Validation croisée : les mêmes, sauf les valeurs à essayer (lr, epochs, alpha, k,
+    // max_depth, deep, min_split).
     pub search_model: SearchModel,
     pub grid_lr: Vec<f32>,
     pub grid_epochs: Vec<usize>,
     pub grid_alpha: Vec<f32>,
     pub grid_k: Vec<usize>,
+    pub grid_depth: Vec<usize>,
+    pub grid_split: Vec<usize>,
     pub n_splits: usize,
     pub split: SplitChoice,
     pub scoring: ScoreChoice,
@@ -542,11 +594,16 @@ impl Default for Params {
             tol: 1e-6,
             alpha: 1.0,
             k: 5,
+            max_depth: 4,
+            deep: false,
+            min_split: 2,
             search_model: SearchModel::Ridge,
             grid_lr: Vec::new(),
             grid_epochs: Vec::new(),
             grid_alpha: Vec::new(),
             grid_k: Vec::new(),
+            grid_depth: Vec::new(),
+            grid_split: Vec::new(),
             n_splits: 5,
             split: SplitChoice::Auto,
             scoring: ScoreChoice::Auto,
@@ -573,12 +630,14 @@ impl Params {
         self.grid_epochs = epochs;
         self.grid_alpha = alpha;
         self.grid_k = k;
+        (self.grid_depth, self.grid_split) = preset.tree_values();
         self
     }
 
     /// Nombre de combinaisons essayées par « Optimiser les paramètres ».
     pub fn combinations(&self) -> usize {
-        combinations(self.search_model, self.grid_lr.len(), self.grid_epochs.len(), self.grid_alpha.len(), self.grid_k.len())
+        let tree = (self.grid_depth.len(), self.grid_split.len());
+        combinations(self.search_model, self.grid_lr.len(), self.grid_epochs.len(), self.grid_alpha.len(), self.grid_k.len(), tree)
     }
 
     /// L'espace de recherche du moteur.
@@ -596,6 +655,11 @@ impl Params {
                 tol: None,
             },
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: self.grid_k.clone() },
+            m @ (SearchModel::RegressionTree | SearchModel::ClassificationTree) => SearchSpace::DecisionTree {
+                task: m.kind().task(),
+                max_depth: Some(self.grid_depth.clone()),
+                min_samples_split: self.grid_split.clone(),
+            },
         }
     }
 
@@ -613,7 +677,17 @@ impl Params {
                 SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], tol: self.tol() }
             }
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: vec![self.k] },
+            m @ (SearchModel::RegressionTree | SearchModel::ClassificationTree) => SearchSpace::DecisionTree {
+                task: m.kind().task(),
+                max_depth: self.depth_limit().map(|d| vec![d]),
+                min_samples_split: vec![self.min_split],
+            },
         }
+    }
+
+    /// Profondeur maximale d'un arbre, `None` si elle est sans limite.
+    pub fn depth_limit(&self) -> Option<usize> {
+        (!self.deep).then_some(self.max_depth)
     }
 
     pub fn tol(&self) -> Option<f32> {
@@ -651,6 +725,11 @@ impl Params {
                 tol: self.tol(),
             },
             BlockType::KNearestNeighbors => BlockKind::KNearestNeighbors { k: self.k },
+            BlockType::RegressionTree | BlockType::ClassificationTree => BlockKind::DecisionTree {
+                task: kind.task(),
+                max_depth: self.depth_limit(),
+                min_samples_split: self.min_split,
+            },
             BlockType::GridSearch => BlockKind::GridSearch {
                 space: self.search_space(),
                 split: self.split.engine(),
@@ -695,7 +774,7 @@ pub struct Node {
 /// Nombre de lignes du pied de bloc (réglages affichés).
 pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
-        BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors => 2,
+        BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors | BlockType::RegressionTree | BlockType::ClassificationTree => 2,
         BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::GridSearch | BlockType::CrossValidate => 3,
         BlockType::RidgeRegression => 4,
         _ => 1,

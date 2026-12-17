@@ -33,6 +33,7 @@ pub struct Node {
 ///
 /// À égalité, la première colonne puis le plus petit seuil gagnent
 /// (scikit-learn départage les colonnes au hasard).
+#[derive(Debug, Clone)]
 pub struct DecisionTree {
     task: Task,
     max_depth: Option<usize>,

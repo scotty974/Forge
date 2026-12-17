@@ -86,7 +86,7 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | Page | What it does |
 |---|---|
 | 🧩 **Éditeur** | Infinite canvas with pan, zoom, fit-to-view and a minimap. A searchable block library on the left, and an inspector on the right for the selected block's settings. |
-| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
+| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For a decision tree you get the drawing and the score by depth. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
 | 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and choose which features to use. |
 
 ### Blocks
@@ -101,6 +101,7 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping) |
 | **Régression logistique** | Model | `x`, `y` → `model` (0/1 target; learning rate, epochs, optional early stopping) |
 | **Plus proches voisins** | Model | `x`, `y` → `model` (0/1 target; number of neighbours *k*) |
+| **Arbre numérique** / **Arbre oui / non** (decision tree) | Model | `x`, `y` → `model` (a number / a 0/1 target; maximum depth or no limit, minimum rows to split) |
 | **Optimiser les paramètres** (grid search) | Model | `x`, `y` → `model`, `search` (model to tune, values to try, folds, split, metric) |
 | **Validation croisée** (cross-validation) | Result | `x`, `y` → `validation` (one model with fixed settings, scored fold by fold; no model output) |
 | **Évaluer** | Result | `model`, `x`, `y` → `report` |
@@ -145,7 +146,9 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
 4. **Read the results** and try a prediction on your own inputs. For a regression, the panel then
    shows how much each column pushed the result above or below that of an average row. For a
    classifier this gives the probability of *yes*: logistic regression shows which columns push
-   towards *yes* or *no*, and *k*-nearest neighbours lists the training rows that voted.
+   towards *yes* or *no*, and *k*-nearest neighbours lists the training rows that voted,
+   and a decision tree lists the questions the row went through. A tree is also drawn (its first three
+   levels), with the score by depth on training and test rows, to show where it starts to overfit.
    **Expliquer** gives the same explanation for a test row, next to its real answer; **Plus grandes
    erreurs** lists the rows the model got most wrong.
 5. **Save the project** (`Ctrl S`) as a `.forge` file: blocks, settings, positions and wires, as
@@ -489,7 +492,7 @@ flowchart LR
     A[📂 Charger CSV] -->|dataset| B[Choisir la cible]
     B -->|x, y| C[Séparer]
     C -->|x_train, x_test| D[Normaliser]
-    D -->|x_train| E[Modèle: régression,<br/>logistique ou kNN]
+    D -->|x_train| E[Modèle: régression,<br/>logistique, kNN ou arbre]
     C -->|y_train| E
     E -->|model| F[Évaluer]
     D -->|x_test| F
@@ -536,7 +539,7 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)
 - [ ] k-Means clustering
-- [ ] Decision trees (library and pipeline block done, not in Forge Lab yet)
+- [x] Decision trees
 - [ ] Parallel training with `rayon`
 
 ## 🤝 Contributing
