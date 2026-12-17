@@ -24,7 +24,11 @@ use ml::{
         },
         error::r2::r2,
     },
-    model::{callback::Control, model::Model},
+    model::{
+        callback::Control,
+        explain::{Explanation, explain_linear},
+        model::Model,
+    },
     model_selection::{
         cross_validation::CrossValidationReport,
         grid_search::{GridSearchReport, ParamValue},
@@ -377,6 +381,8 @@ pub struct ModelOut {
     pub bias: f32,
     /// Moyenne et écart-type de chaque variable, si les données ont été normalisées.
     pub scaling: Option<(Vec<f32>, Vec<f32>)>,
+    /// La ligne moyenne, dans l'espace d'entrée du modèle : point de départ des explications.
+    pub center: Vec<f32>,
     /// Score sur le train : R² pour une régression, accuracy pour une classification.
     pub train_score: f32,
     pub n_train: usize,
@@ -427,17 +433,30 @@ impl ModelOut {
         loss_name(self.kind)
     }
 
-    /// Prédiction à partir de valeurs brutes (non normalisées).
-    /// Pour un classifieur : probabilité de la classe 1.
-    pub fn predict(&self, raw: &[f32]) -> f32 {
-        let scaled: Vec<f32> = raw
-            .iter()
+    /// Valeurs brutes ramenées dans l'espace d'entrée du modèle.
+    fn scaled(&self, raw: &[f32]) -> Vec<f32> {
+        raw.iter()
             .enumerate()
             .map(|(i, &v)| match &self.scaling {
                 Some((mean, std)) => (v - mean[i]) / std[i],
                 None => v,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Ce que chaque colonne ajoute ou retire à la prédiction d'une ligne moyenne.
+    /// `None` pour les classifieurs : leur sortie n'est pas une somme de contributions.
+    pub fn explain(&self, raw: &[f32]) -> Option<Explanation> {
+        if self.is_classifier() {
+            return None;
+        }
+        explain_linear(&self.weights, self.bias, &self.scaled(raw), &self.center).ok()
+    }
+
+    /// Prédiction à partir de valeurs brutes (non normalisées).
+    /// Pour un classifieur : probabilité de la classe 1.
+    pub fn predict(&self, raw: &[f32]) -> f32 {
+        let scaled = self.scaled(raw);
         if let Some(n) = &self.neighbors {
             return n.vote(&scaled);
         }
@@ -1279,6 +1298,12 @@ impl Extract<'_> {
             None => None,
         };
 
+        // normalisées, les colonnes ont déjà une moyenne nulle
+        let center = match scaling {
+            Some(_) => vec![0.0; n_features],
+            None => mean_std(x_train).0,
+        };
+
         let pred = model.predict(x_train).map_err(err)?;
         let features = self.feature_names(gui, n_features);
 
@@ -1297,6 +1322,7 @@ impl Extract<'_> {
             weights,
             bias,
             scaling,
+            center,
             train_score: if kind.is_classifier() {
                 let hits = pred.iter().zip(y_train).filter(|(p, y)| (**p >= 0.5) == (**y >= 0.5)).count();
                 hits as f32 / y_train.len().max(1) as f32
@@ -1371,6 +1397,37 @@ mod tests {
         // la prédiction depuis les valeurs brutes retrouve y = 3a - 2b + 5
         let y = m.predict(&[10.0, 3.0]);
         assert!((y - 29.0).abs() < 0.5, "prédit {y}");
+    }
+
+    #[test]
+    fn explanations_start_from_the_average_row_with_or_without_scaling() {
+        let explain = |scaled: bool| {
+            let mut g = demo(if scaled { "forge_studio_explain_scaled.csv" } else { "forge_studio_explain_raw.csv" });
+            let reg = g.first(BlockType::is_model).unwrap();
+            // les mêmes lignes pour la moyenne : toutes, ou celles d'apprentissage
+            if !scaled {
+                let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
+                let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+                let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+                g.remove(norm);
+                g.connect(select, X, split, X).unwrap();
+                let p = &mut g.node_mut(reg).unwrap().params;
+                (p.lr, p.epochs) = (0.001, 50_000);
+            }
+            let r = run_sync(g).unwrap();
+            let m = r.model(reg).unwrap();
+            assert_eq!(m.scaling.is_some(), scaled);
+            let e = m.explain(&[30.0, 1.0]).unwrap();
+            assert!((e.total() - m.predict(&[30.0, 1.0])).abs() < 1e-2, "{e:?}");
+            e
+        };
+        // y = 3a − 2b + 5, moyennes proches de 19,5 et 2,9
+        for scaled in [true, false] {
+            let e = explain(scaled);
+            assert!((e.base - 57.8).abs() < 8.0, "{scaled} : {e:?}");
+            assert!((e.contributions[0] - 31.5).abs() < 8.0, "{scaled} : {e:?}");
+            assert!((e.contributions[1] - 3.8).abs() < 2.0, "{scaled} : {e:?}");
+        }
     }
 
     #[test]
@@ -2257,6 +2314,7 @@ mod tests {
             weights: vec![],
             bias: 0.0,
             scaling: None,
+            center: vec![],
             train_score: 0.0,
             n_train: 0,
             neighbors: None,
