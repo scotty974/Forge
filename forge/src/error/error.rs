@@ -24,7 +24,9 @@ pub enum ForgeError {
     UnknowPort { context: &'static str, node : usize, port: String },
     InputAlreadyConnected { context: &'static str, node : usize, port: String },
     Cycle { context: &'static str },
-    Cancelled { context: &'static str }
+    Cancelled { context: &'static str },
+    // configuration invalide qui ne tient pas dans un seul nombre (grille vide, métrique incompatible...)
+    InvalidConfig { context: &'static str, reason: String }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -41,7 +43,7 @@ impl fmt::Display for ForgeError{
             ForgeError::Io(e) => write!(f, "file error : {e}"),
             ForgeError::Json(e) => write!(f, "JSON error : {e}"),
             ForgeError::ZeroEcart { context } => write!(f, "{context}"),
-            ForgeError::ConstantTarget { context } => write!(f, "{context}"),
+            ForgeError::ConstantTarget { context } => write!(f, "{context} : the target is constant in the scored data (test set or cross-validation test fold), R² is undefined (use more test rows, fewer folds or another metric such as MAE)"),
             ForgeError::Csv(e) => write!(f, "CSV error : {e}"),
             ForgeError::Plot(e) => write!(f, "plot error : {e}"),
             ForgeError::InvalidParameter { context, name, value, expected } => write!(f, "{context} : invalid {name} ({value}), expected {expected}"),
@@ -54,7 +56,8 @@ impl fmt::Display for ForgeError{
             ForgeError::UnknowPort { context, node, port } => write!(f, "{context} : {node}-{port}"),
             ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}"),
             ForgeError::Cycle { context } => write!(f, "{context}"),
-            ForgeError::Cancelled { context } => write!(f, "{context}")
+            ForgeError::Cancelled { context } => write!(f, "{context}"),
+            ForgeError::InvalidConfig { context, reason } => write!(f, "{context} : {reason}")
         }
     }
 }
@@ -82,5 +85,25 @@ impl From<csv::Error> for ForgeError {
 impl<E: std::error::Error + Send + Sync> From<plotters::drawing::DrawingAreaErrorKind<E>> for ForgeError {
     fn from(e: plotters::drawing::DrawingAreaErrorKind<E>) -> Self {
         ForgeError::Plot(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- Display ----------
+
+    #[test]
+    fn constant_target_display_explains_the_problem() {
+        let text = ForgeError::ConstantTarget { context: "r2" }.to_string();
+        assert!(text.contains("r2 : the target is constant"), "{text}");
+        assert!(text.contains("R² is undefined"), "{text}");
+    }
+
+    #[test]
+    fn invalid_config_display() {
+        let e = ForgeError::InvalidConfig { context: "GridSearch::fit", reason: "boom".to_string() };
+        assert_eq!(e.to_string(), "GridSearch::fit : boom");
     }
 }

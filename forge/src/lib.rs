@@ -9,3 +9,4 @@ pub mod model;
 pub mod input_treat;
 pub mod pipelines;
 pub mod classification;
+pub mod model_selection;
