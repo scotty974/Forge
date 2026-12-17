@@ -1542,7 +1542,6 @@ fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     )
 }
 
-<<<<<<< HEAD
 /// Courbe ROC d'un classifieur et ce que veut dire son aire.
 fn roc_card(e: &EvalOut) -> Option<El<'_>> {
     let roc = e.roc.as_ref()?;
@@ -1585,7 +1584,8 @@ fn roc_card(e: &EvalOut) -> Option<El<'_>> {
         )
         .into(),
     )
-=======
+}
+
 // ---------- optimiser les paramètres ----------
 
 /// Réglages d'« Optimiser les paramètres » dans l'inspecteur : modèle, valeurs à
@@ -1988,7 +1988,6 @@ fn search_card<'a>(sr: &'a SearchOut, held_out: bool) -> El<'a> {
     // au-delà, la page deviendrait lente à afficher
     col = col.push(search_table(sr, 50, "toutes dans le rapport exporté")).push(text(note).size(12).color(style::MUTED));
     card(col).into()
->>>>>>> origin/dev
 }
 
 /// Nom d'un modèle dans la comparaison, avec le réglage qui le distingue.
