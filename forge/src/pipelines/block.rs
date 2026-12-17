@@ -2,8 +2,8 @@ use crate::{
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, error::error::ForgeError, input_treat::loader::load_csv, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, model::{
         callback::{Control, EpochInfo},
         evaluate::evaluate,
-        model::Model,
-    }, model_selection::{cross_validation::cross_validate_detailed, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, prepared::{PrepStep, Prepared}, scaler::StandardScaler}, utils::split::train_test_split,
+        model::{Model, Task},
+    }, model_selection::{cross_validation::cross_validate_detailed, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, prepared::{PrepStep, Prepared}, scaler::StandardScaler}, tree::decision_tree::DecisionTree, utils::split::train_test_split,
 };
 use std::collections::HashMap;
 
@@ -45,6 +45,12 @@ pub enum BlockKind {
         lr: f32,
         epochs: usize,
         tol: Option<f32>,
+    },
+    // Régression ou oui / non selon `task`. max_depth None : illimitée
+    DecisionTree {
+        task: Task,
+        max_depth: Option<usize>,
+        min_samples_split: usize,
     },
     MultipleLinearRegression {
         lr: f32,
@@ -117,6 +123,7 @@ impl BlockKind {
             BlockKind::SimpleLinearRegression => "LinearRegression",
             BlockKind::MultipleLinearRegression { .. } => "MultipleLinearRegression",
             BlockKind::KNearestNeighbors { .. } => "KNearestNeighbors",
+            BlockKind::DecisionTree { .. } => "DecisionTree",
             BlockKind::LogisticRegression { .. } => "LogisticRegression",
             BlockKind::GridSearch { .. } => "GridSearch",
             BlockKind::CrossValidate { .. } => "CrossValidate",
@@ -167,6 +174,7 @@ impl BlockKind {
             | BlockKind::MultipleLinearRegression { .. }
             | BlockKind::LogisticRegression { .. }
             | BlockKind::KNearestNeighbors { .. }
+            | BlockKind::DecisionTree { .. }
             | BlockKind::GridSearch { .. }
             | BlockKind::CrossValidate { .. } => vec![
                 Port {
@@ -237,6 +245,7 @@ impl BlockKind {
             | BlockKind::MultipleLinearRegression { .. }
             | BlockKind::LogisticRegression { .. }
                 |BlockKind::KNearestNeighbors { .. }
+                | BlockKind::DecisionTree { .. }
              => {
                 vec![Port {
                     name: MODEL,
@@ -390,6 +399,19 @@ impl BlockKind {
                 let y = input(inputs, Y)?.as_target()?;
 
                 let mut model = KNearestNeighbors::new(*k);
+                model.fit(x, y)?;
+
+                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+            }
+
+            BlockKind::DecisionTree { task, max_depth, min_samples_split } => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                let mut model = DecisionTree::new(*task).with_min_samples_split(*min_samples_split);
+                if let Some(d) = max_depth {
+                    model = model.with_max_depth(*d);
+                }
                 model.fit(x, y)?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
@@ -570,6 +592,7 @@ mod tests {
             BlockKind::Impute { strategy: ImputerStrategy::Mean },
             BlockKind::OneHotEncode,
             BlockKind::KNearestNeighbors { k: 3 },
+            BlockKind::DecisionTree { task: Task::Regression, max_depth: Some(3), min_samples_split: 2 },
             BlockKind::GridSearch { fold_prep: vec![],
                 space: SearchSpace::MultipleLinearRegression {
                     lr: vec![0.01],
@@ -1814,6 +1837,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(progress, 0);
+    }
+
+    #[test]
+    fn decision_tree_block_feeds_evaluate_for_both_tasks() {
+        let x = Value::Features((0..20).map(|i| vec![i as f32]).collect());
+        for (task, y) in [
+            (Task::Regression, (0..20).map(|i| if i < 10 { 5.0 } else { 9.0 }).collect::<Vec<f32>>()),
+            (Task::Classification, (0..20).map(|i| if i < 10 { 0.0 } else { 1.0 }).collect()),
+        ] {
+            let y = Value::Target(y);
+            let kind = BlockKind::DecisionTree { task, max_depth: Some(1), min_samples_split: 2 };
+            let out = run(&kind, &HashMap::from([(X, &x), (Y, &y)])).unwrap();
+            let report = run(&BlockKind::Evaluate, &HashMap::from([(MODEL, &out[MODEL]), (X, &x), (Y, &y)])).unwrap();
+            assert_eq!(report[REPORT].as_report().unwrap().predictions(), y.as_target().unwrap());
+        }
     }
 
     #[test]

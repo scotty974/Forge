@@ -60,6 +60,7 @@ machine learning?**
 |---|---|
 | 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
 | 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
+| 🌳 **`tree`** | `DecisionTree` (CART) for regression or a 0/1 target: maximum depth, minimum rows to split, class probabilities, and the path a row follows from the root to its leaf |
 | 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
@@ -446,6 +447,7 @@ Forge/
 │       ├── main.rs           demo: real estate pipeline built from blocks
 │       ├── linear/           simple & multiple linear regression
 │       ├── classification/   logistic regression, k-nearest neighbors
+│       ├── tree/             decision tree (regression & binary)
 │       ├── model/            Model trait, callbacks, evaluation
 │       ├── pipelines/        blocks, values, graph, validation, executor
 │       ├── model_selection/  k-fold, cross-validation, grid search, scoring
@@ -534,7 +536,7 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)
 - [ ] k-Means clustering
-- [ ] Decision trees
+- [ ] Decision trees (library and pipeline block done, not in Forge Lab yet)
 - [ ] Parallel training with `rayon`
 
 ## 🤝 Contributing
