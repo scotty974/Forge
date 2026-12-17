@@ -47,7 +47,7 @@ fn main() -> Result<(), ForgeError> {
                 }
                 losses.push(info.loss);
             }
-            ExecEvent::BlockFinished { .. } => {}
+            ExecEvent::Progress { .. } | ExecEvent::BlockFinished { .. } => {}
         }
         Control::Continue
     })?;

@@ -1,12 +1,17 @@
 use crate::{
     error::error::ForgeError,
     metrics::classification::confusion_matrix::check_binary_labels,
-    model::model::{Model, Task},
+    model::{
+        callback::Control,
+        model::{Model, Task},
+    },
     model_selection::{
-        kfold::{Cv, Fold},
+        kfold::{Cv, Fold, SplitKind},
         scoring::Scoring,
     },
 };
+
+const CONTEXT: &str = "cross_validate";
 
 /// Résultat d'une validation croisée.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +31,35 @@ impl CvReport {
         let var = fold_scores.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
         CvReport { scoring, fold_scores, mean, std: var.sqrt() }
     }
+}
+
+/// Un pli terminé : son score et ce qu'il contenait.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldReport {
+    pub score: f32,
+    /// Lignes d'entraînement / de test du pli.
+    pub n_train: usize,
+    pub n_test: usize,
+    /// Classification : part de la classe 1 dans les lignes de test (0 à 1).
+    pub positive_share: Option<f32>,
+}
+
+/// Résultat détaillé d'une validation croisée, pli par pli
+/// (`cross_validate_detailed`, bloc `CrossValidate`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrossValidationReport {
+    pub scoring: Scoring,
+    /// Le découpage utilisé : jamais `SplitKind::Auto`.
+    pub split: SplitKind,
+    /// Nombre de plis prévus (voir `folds` pour ceux qui sont terminés).
+    pub n_splits: usize,
+    /// Les plis terminés, dans l'ordre.
+    pub folds: Vec<FoldReport>,
+    /// Moyenne et écart-type de population des plis terminés.
+    pub mean: f32,
+    pub std: f32,
+    /// Arrêtée (`Control::Stop`) avant le dernier pli.
+    pub stopped_early: bool,
 }
 
 // Copie les lignes choisies
@@ -53,7 +87,64 @@ pub fn cross_validate<F>(
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
-    const CONTEXT: &str = "cross_validate";
+    let (_, scoring, folds) = prepare(&factory, x, y, cv, scoring)?;
+    cross_validate_folds(factory, x, y, &folds, scoring, &mut || Control::Continue)
+}
+
+/// Comme `cross_validate`, avec le détail de chaque pli et la possibilité de
+/// s'arrêter en route.
+///
+/// `before_fold(done, total)` est appelé avant chaque pli. `Control::Stop`
+/// garde les plis terminés s'il y en a au moins 2 (`stopped_early`) : en
+/// dessous, un écart-type n'a pas de sens, et l'erreur est `Cancelled`.
+pub fn cross_validate_detailed<F>(
+    factory: F,
+    x: &[Vec<f32>],
+    y: &[f32],
+    cv: &Cv,
+    scoring: Option<Scoring>,
+    before_fold: &mut dyn FnMut(usize, usize) -> Control,
+) -> Result<CrossValidationReport, ForgeError>
+where
+    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+{
+    let (task, scoring, folds) = prepare(&factory, x, y, cv, scoring)?;
+    let mut done = 0;
+    let (scores, stopped_early) = score_folds(factory, x, y, &folds, scoring, &mut || {
+        let answer = before_fold(done, folds.len());
+        done += 1;
+        answer
+    })?;
+    if stopped_early && scores.len() < 2 {
+        return Err(ForgeError::Cancelled { context: CONTEXT });
+    }
+
+    let CvReport { fold_scores, mean, std, .. } = CvReport::from_scores(scoring, scores);
+    let folds = fold_scores
+        .into_iter()
+        .zip(&folds)
+        .map(|(score, (train, test))| FoldReport {
+            score,
+            n_train: train.len(),
+            n_test: test.len(),
+            positive_share: (task == Task::Classification)
+                .then(|| test.iter().filter(|&&i| y[i] == 1.0).count() as f32 / test.len() as f32),
+        })
+        .collect();
+    Ok(CrossValidationReport { scoring, split: cv.resolve(task), n_splits: cv.n_splits(), folds, mean, std, stopped_early })
+}
+
+// Vérifie les entrées et les réglages, puis calcule les plis : rien n'est entraîné
+fn prepare<F>(
+    factory: &F,
+    x: &[Vec<f32>],
+    y: &[f32],
+    cv: &Cv,
+    scoring: Option<Scoring>,
+) -> Result<(Task, Scoring, Vec<Fold>), ForgeError>
+where
+    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+{
     if x.is_empty() {
         return Err(ForgeError::EmptyData { context: CONTEXT });
     }
@@ -66,8 +157,7 @@ where
     let scoring = scoring.unwrap_or_else(|| Scoring::default_for(task));
     check_setup(CONTEXT, task, scoring, y)?;
 
-    let folds = cv.split(y, task)?;
-    cross_validate_folds(factory, x, y, &folds, scoring)
+    Ok((task, scoring, cv.split(y, task)?))
 }
 
 /// Vérifications communes à tous les plis (et à tous les candidats d'une
@@ -86,21 +176,47 @@ pub(crate) fn check_setup(
     Ok(())
 }
 
-/// Cœur de la validation croisée, sur des plis déjà calculés (et une
-/// métrique déjà vérifiée) : un modèle neuf par pli. Les entrées sont
-/// supposées valides (`cross_validate` / `GridSearch` les vérifient).
+/// Validation croisée sur des plis déjà calculés (voir `score_folds`).
+/// `Control::Stop` interrompt la validation : `Cancelled`, rien n'est gardé.
 pub(crate) fn cross_validate_folds<F>(
     factory: F,
     x: &[Vec<f32>],
     y: &[f32],
     folds: &[Fold],
     scoring: Scoring,
+    before_fold: &mut dyn FnMut() -> Control,
 ) -> Result<CvReport, ForgeError>
+where
+    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+{
+    let (scores, stopped) = score_folds(factory, x, y, folds, scoring, before_fold)?;
+    if stopped {
+        return Err(ForgeError::Cancelled { context: CONTEXT });
+    }
+    Ok(CvReport::from_scores(scoring, scores))
+}
+
+/// Cœur de la validation croisée, sur des plis déjà calculés (et une
+/// métrique déjà vérifiée) : un modèle neuf par pli. Les entrées sont
+/// supposées valides (`prepare` / `GridSearch` les vérifient).
+/// `before_fold` est appelé avant chaque pli. Renvoie les scores des plis
+/// terminés, et `true` si `Control::Stop` a interrompu la suite.
+fn score_folds<F>(
+    factory: F,
+    x: &[Vec<f32>],
+    y: &[f32],
+    folds: &[Fold],
+    scoring: Scoring,
+    before_fold: &mut dyn FnMut() -> Control,
+) -> Result<(Vec<f32>, bool), ForgeError>
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
     let mut scores = Vec::with_capacity(folds.len());
     for (train_idx, test_idx) in folds {
+        if matches!(before_fold(), Control::Stop) {
+            return Ok((scores, true));
+        }
         let x_train = take_rows(x, train_idx);
         let y_train = take_rows(y, train_idx);
         let x_test = take_rows(x, test_idx);
@@ -112,7 +228,7 @@ where
         scores.push(scoring.score(&y_test, &y_pred)?);
     }
 
-    Ok(CvReport::from_scores(scoring, scores))
+    Ok((scores, false))
 }
 
 #[cfg(test)]
@@ -254,6 +370,70 @@ mod tests {
         assert_eq!(r.scoring, Scoring::R2);
         assert_eq!(r.fold_scores.len(), 5);
         assert!(r.mean > 0.99, "{r:?}");
+    }
+
+    // ---------- détail par pli ----------
+
+    // 3 plis consécutifs ; prédit toujours 1
+    fn detailed(
+        y: &[f32],
+        task: Task,
+        scoring: Scoring,
+        before: &mut dyn FnMut(usize, usize) -> Control,
+    ) -> Result<CrossValidationReport, ForgeError> {
+        let x: Vec<Vec<f32>> = (0..y.len()).map(|i| vec![i as f32]).collect();
+        cross_validate_detailed(|| constant(1.0, task), &x, y, &Cv::KFold(KFold::new(3)), Some(scoring), before)
+    }
+
+    #[test]
+    fn detailed_report_describes_every_fold() {
+        let y = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut calls = Vec::new();
+        let r = detailed(&y, Task::Classification, Scoring::Accuracy, &mut |done, total| {
+            calls.push((done, total));
+            Control::Continue
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(0, 3), (1, 3), (2, 3)]);
+        assert_eq!((r.split, r.n_splits, r.stopped_early), (SplitKind::KFold, 3, false));
+        // plis de test : {1, 1, 1}, {0, 0}, {0, 1}
+        let sizes: Vec<_> = r.folds.iter().map(|f| (f.n_train, f.n_test)).collect();
+        assert_eq!(sizes, vec![(4, 3), (5, 2), (5, 2)]);
+        let shares: Vec<_> = r.folds.iter().map(|f| f.positive_share.unwrap()).collect();
+        assert_eq!(shares, vec![1.0, 0.0, 0.5]);
+        assert_eq!(r.folds.iter().map(|f| f.score).collect::<Vec<_>>(), vec![1.0, 0.0, 0.5]);
+        assert!((r.mean - 0.5).abs() < EPS);
+        assert!((r.std - (1.0f32 / 6.0).sqrt()).abs() < EPS);
+    }
+
+    #[test]
+    fn detailed_regression_has_no_class_share_and_matches_cross_validate() {
+        let y = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
+        let x: Vec<Vec<f32>> = (0..6).map(|i| vec![i as f32]).collect();
+        let r = detailed(&y, Task::Regression, Scoring::Mae, &mut |_, _| Control::Continue).unwrap();
+        let plain =
+            cross_validate(|| constant(1.0, Task::Regression), &x, &y, &Cv::KFold(KFold::new(3)), Some(Scoring::Mae)).unwrap();
+        assert!(r.folds.iter().all(|f| f.positive_share.is_none()));
+        assert_eq!(r.folds.iter().map(|f| f.score).collect::<Vec<_>>(), plain.fold_scores);
+        assert_eq!((r.mean, r.std), (plain.mean, plain.std));
+    }
+
+    #[test]
+    fn stop_keeps_at_least_two_folds_or_cancels() {
+        let y = [1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
+        let stop_at = |n: usize| {
+            detailed(&y, Task::Regression, Scoring::Mae, &mut |done, _| {
+                if done == n { Control::Stop } else { Control::Continue }
+            })
+        };
+        for n in [0, 1] {
+            assert!(matches!(stop_at(n), Err(ForgeError::Cancelled { context: "cross_validate" })), "{n}");
+        }
+        let r = stop_at(2).unwrap();
+        assert!(r.stopped_early);
+        assert_eq!((r.folds.len(), r.n_splits), (2, 3));
+        // |1 - 1|, |2 - 1| puis |3 - 1|, |5 - 1| : moyenne de 0.5 et 3
+        assert!((r.mean - 1.75).abs() < EPS);
     }
 
     // ---------- erreurs ----------

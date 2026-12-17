@@ -8,7 +8,7 @@ use crate::{
     },
     model_selection::{
         cross_validation::{CvReport, check_setup, cross_validate_folds},
-        kfold::Cv,
+        kfold::{Cv, SplitKind},
         scoring::{Scoring, task_name},
     },
 };
@@ -201,13 +201,39 @@ impl CandidateResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridSearchReport {
     pub scoring: Scoring,
+    /// Le découpage utilisé : jamais `SplitKind::Auto`.
+    pub split: SplitKind,
     pub n_splits: usize,
-    /// Tous les candidats, dans l'ordre de `ParamGrid::candidates`.
+    /// Les candidats évalués, dans l'ordre de `ParamGrid::candidates` : tous,
+    /// sauf si la recherche a été arrêtée (`stopped_early`), auquel cas seuls
+    /// ceux dont la validation croisée est allée au bout y figurent.
     pub candidates: Vec<CandidateResult>,
+    /// Nombre de candidats de la grille (évalués ou non).
+    pub n_candidates: usize,
+    /// La recherche a été arrêtée (`Control::Stop` sur un `SearchEvent::Training`)
+    /// avant d'avoir évalué tous les candidats.
+    pub stopped_early: bool,
     pub best_index: usize,
     pub best_params: Params,
     /// Score moyen (valeur brute) du meilleur candidat.
     pub best_score: f32,
+}
+
+/// Ce que la recherche raconte pendant qu'elle travaille (`fit_with_events`).
+pub enum SearchEvent {
+    /// Un entraînement de validation croisée (un candidat, un pli) va
+    /// commencer : `done` entraînements sur `total` (candidats × plis) sont
+    /// déjà faits ou sautés. Répondre `Control::Stop` arrête la recherche :
+    /// seuls les candidats déjà évalués sur tous leurs plis sont gardés, et
+    /// le meilleur d'entre eux est ré-entraîné. S'il n'y en a aucun : `Cancelled`,
+    /// ou l'erreur du premier candidat en échec s'il y en a déjà eu un.
+    ///
+    /// Un dernier événement `done == total` est envoyé juste avant le
+    /// ré-entraînement final ; sa réponse est ignorée.
+    Training { done: usize, total: usize },
+    /// Une epoch du ré-entraînement final (pas celles des plis). `Stop`
+    /// arrête seulement ce ré-entraînement, comme pour un bloc modèle.
+    Epoch(EpochInfo),
 }
 
 pub struct GridSearchResult {
@@ -276,6 +302,22 @@ where
         y: &[f32],
         callback: &mut dyn FnMut(EpochInfo) -> Control,
     ) -> Result<GridSearchResult, ForgeError> {
+        self.fit_with_events(x, y, &mut |event| match event {
+            SearchEvent::Epoch(info) => callback(info),
+            SearchEvent::Training { .. } => Control::Continue,
+        })
+    }
+
+    /// Comme `fit`, en racontant la progression (voir `SearchEvent`) : un
+    /// événement avant chaque entraînement de pli, puis les epochs du
+    /// ré-entraînement final. Permet d'afficher « entraînement 12 / 45 » et
+    /// d'arrêter la recherche entre deux entraînements.
+    pub fn fit_with_events(
+        &self,
+        x: &[Vec<f32>],
+        y: &[f32],
+        on_event: &mut dyn FnMut(SearchEvent) -> Control,
+    ) -> Result<GridSearchResult, ForgeError> {
         const CONTEXT: &str = "GridSearch::fit";
         if x.is_empty() {
             return Err(ForgeError::EmptyData { context: CONTEXT });
@@ -316,7 +358,12 @@ where
         check_setup(CONTEXT, task, scoring, y)?;
         let folds = self.cv.split(y, task)?;
 
-        let mut results = Vec::with_capacity(candidates.len());
+        let n_candidates = candidates.len();
+        let total = n_candidates * folds.len();
+        let mut done = 0;
+        let mut stopped_early = false;
+
+        let mut results = Vec::with_capacity(n_candidates);
         let mut best: Option<(usize, f32)> = None;
         // erreur du premier candidat en échec, renvoyée si aucun ne réussit
         let mut first_error: Option<ForgeError> = None;
@@ -336,7 +383,22 @@ where
                 }
                 Ok(model)
             };
-            let result = match cross_validate_folds(build, x, y, &folds, scoring) {
+            // un événement avant chaque pli ; Stop arrête la recherche
+            let cv = cross_validate_folds(build, x, y, &folds, scoring, &mut || {
+                let answer = on_event(SearchEvent::Training { done, total });
+                done += 1;
+                if matches!(answer, Control::Stop) {
+                    stopped_early = true;
+                }
+                answer
+            });
+            // un candidat en échec saute ses plis restants : ils comptent comme faits
+            done = (i + 1) * folds.len();
+            if stopped_early {
+                // candidat interrompu en cours de route : il n'est pas gardé
+                break;
+            }
+            let result = match cv {
                 Ok(report) => {
                     let error = report.mean.is_nan().then(|| "mean score is NaN".to_string());
                     CandidateResult { params, report: Some(report), error }
@@ -357,6 +419,10 @@ where
         }
 
         let Some((best_index, best_score)) = best else {
+            // arrêtée avant qu'un candidat soit allé au bout : rien à garder
+            if stopped_early && first_error.is_none() {
+                return Err(ForgeError::Cancelled { context: CONTEXT });
+            }
             // tous en échec : l'erreur d'origine du premier ; s'il n'y en a
             // aucune, c'est que tous les scores moyens sont NaN
             return Err(first_error.unwrap_or_else(|| ForgeError::InvalidConfig {
@@ -366,9 +432,12 @@ where
         };
         let best_params = results[best_index].params.clone();
 
+        // fin des plis : le ré-entraînement commence (réponse ignorée)
+        on_event(SearchEvent::Training { done: total, total });
+
         let best_model = if self.refit {
             let mut model = (self.factory)(&best_params)?;
-            model.fit_with_callback(x, y, callback)?;
+            model.fit_with_callback(x, y, &mut |info| on_event(SearchEvent::Epoch(info)))?;
             Some(model)
         } else {
             None
@@ -377,8 +446,11 @@ where
         Ok(GridSearchResult {
             report: GridSearchReport {
                 scoring,
+                split: self.cv.resolve(task),
                 n_splits: self.cv.n_splits(),
                 candidates: results,
+                n_candidates,
+                stopped_early,
                 best_index,
                 best_params,
                 best_score,
@@ -1264,5 +1336,151 @@ mod tests {
         assert_eq!(result.report.scoring, Scoring::R2);
         // sonde : 2 essais ; candidats : 1 (échec immédiat) + 3 plis
         assert_eq!(calls.get(), 2 + 1 + 3);
+    }
+
+    // ---------- progression et arrêt (fit_with_events) ----------
+
+    // Lance la recherche en notant les événements Training ; `stop_at` :
+    // répondre Stop quand `done` vaut cette valeur.
+    fn search_with_events(
+        grid: ParamGrid,
+        stop_at: Option<usize>,
+    ) -> (Result<GridSearchResult, ForgeError>, Vec<(usize, usize)>, usize) {
+        let (x, y) = identity();
+        let mut trainings = Vec::new();
+        let mut epochs = 0;
+        let result = GridSearch::new(grid, shifted).with_cv(three_folds()).fit_with_events(&x, &y, &mut |e| {
+            match e {
+                SearchEvent::Training { done, total } => {
+                    trainings.push((done, total));
+                    if Some(done) == stop_at {
+                        return Control::Stop;
+                    }
+                }
+                SearchEvent::Epoch(_) => epochs += 1,
+            }
+            Control::Continue
+        });
+        (result, trainings, epochs)
+    }
+
+    #[test]
+    fn progress_counts_every_fold_then_the_refit() {
+        let grid = offsets(&[3.0, 1.0, 2.0]).add_usize("epochs", &[7]);
+        let (result, trainings, epochs) = search_with_events(grid, None);
+        let result = result.unwrap();
+
+        // 3 candidats x 3 plis : done = 0..8 avant chaque pli, puis 9 / 9 avant le refit
+        let expected: Vec<(usize, usize)> = (0..=9).map(|d| (d, 9)).collect();
+        assert_eq!(trainings, expected);
+        // seules les epochs du refit sont envoyées
+        assert_eq!(epochs, 7);
+        assert!(!result.report.stopped_early);
+        assert_eq!(result.report.n_candidates, 3);
+        assert_eq!(result.report.candidates.len(), 3);
+    }
+
+    #[test]
+    fn progress_skips_the_remaining_folds_of_a_failing_candidate() {
+        // candidat 0 : échec au premier pli, ses 2 autres plis sont sautés
+        let grid = offsets(&[1.0]).add_usize("fail", &[1, 0]);
+        let (result, trainings, _) = search_with_events(grid, None);
+        assert!(result.is_ok());
+        let dones: Vec<usize> = trainings.iter().map(|t| t.0).collect();
+        assert_eq!(dones, vec![0, 3, 4, 5, 6]);
+        assert!(trainings.iter().all(|t| t.1 == 6));
+    }
+
+    #[test]
+    fn stop_keeps_only_fully_evaluated_candidates_and_refits_the_best() {
+        // offsets 3, 1, 2 : on arrête au 2e pli du 3e candidat (done = 7)
+        let grid = offsets(&[3.0, 1.0, 2.0]).add_usize("epochs", &[4]);
+        let (result, trainings, epochs) = search_with_events(grid, Some(7));
+        let result = result.unwrap();
+
+        // aucun pli après l'arrêt ; l'événement de refit est quand même envoyé
+        let dones: Vec<usize> = trainings.iter().map(|t| t.0).collect();
+        assert_eq!(dones, vec![0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        assert!(result.report.stopped_early);
+        assert_eq!(result.report.n_candidates, 3);
+        // le 3e candidat, interrompu, n'est pas gardé
+        assert_eq!(result.report.candidates.len(), 2);
+        assert_eq!(result.report.best_index, 1);
+        assert_eq!(result.report.best_params.get_f32("offset").unwrap(), 1.0);
+        // le meilleur est ré-entraîné (ses epochs sont envoyées)
+        assert_eq!(epochs, 4);
+        assert!(result.best_model.is_some());
+    }
+
+    #[test]
+    fn stop_before_any_candidate_finishes_is_cancelled() {
+        let (result, trainings, epochs) = search_with_events(offsets(&[1.0, 2.0]), Some(2));
+        assert!(matches!(result, Err(ForgeError::Cancelled { context: "GridSearch::fit" })));
+        assert_eq!(trainings.len(), 3);
+        assert_eq!(epochs, 0);
+    }
+
+    #[test]
+    fn stop_on_the_first_training_is_cancelled() {
+        let (result, trainings, _) = search_with_events(offsets(&[1.0]), Some(0));
+        assert!(matches!(result, Err(ForgeError::Cancelled { .. })));
+        assert_eq!(trainings, vec![(0, 3)]);
+    }
+
+    #[test]
+    fn stop_after_only_failures_returns_the_original_error() {
+        // candidat 0 en échec, arrêt pendant le candidat 1 : l'erreur du 0 est renvoyée
+        let grid = offsets(&[1.0]).add_usize("fail", &[1, 0]);
+        let (result, _, _) = search_with_events(grid, Some(4));
+        assert!(matches!(result, Err(ForgeError::Diverged { .. })));
+    }
+
+    #[test]
+    fn fit_with_callback_ignores_progress() {
+        let (x, y) = identity();
+        let grid = offsets(&[3.0, 1.0]).add_usize("epochs", &[5]);
+        let mut count = 0;
+        let result = GridSearch::new(grid, shifted)
+            .with_cv(three_folds())
+            .fit_with_callback(&x, &y, &mut |_| {
+                count += 1;
+                Control::Continue
+            })
+            .unwrap();
+        assert_eq!(count, 5);
+        assert!(!result.report.stopped_early);
+    }
+
+    #[test]
+    fn stop_with_a_lower_is_better_metric_keeps_the_smallest_error() {
+        // offsets 3, 1, 2, 0 : MAE 3, 1, 2 ; le 4e (parfait) n'est pas évalué
+        let (x, y) = identity();
+        for scoring in [Scoring::Mae, Scoring::Mse, Scoring::Rmse] {
+            let report = GridSearch::new(offsets(&[3.0, 1.0, 2.0, 0.0]), shifted)
+                .with_cv(three_folds())
+                .with_scoring(scoring)
+                .fit_with_events(&x, &y, &mut |e| match e {
+                    SearchEvent::Training { done: 9, .. } => Control::Stop,
+                    _ => Control::Continue,
+                })
+                .unwrap()
+                .report;
+            assert!(report.stopped_early);
+            assert_eq!(report.candidates.len(), 3, "{}", scoring.name());
+            assert_eq!(report.best_index, 1, "{}", scoring.name());
+            assert_eq!(report.candidates[1].mean(), Some(report.best_score));
+            assert!((report.best_score - 1.0).abs() < 1e-6, "{}", report.best_score);
+        }
+    }
+
+    #[test]
+    fn stop_on_the_refit_announcement_is_ignored() {
+        // Stop sur done == total : la recherche est finie, rien n'est perdu
+        let grid = offsets(&[3.0, 1.0]).add_usize("epochs", &[4]);
+        let (result, _, epochs) = search_with_events(grid, Some(6));
+        let result = result.unwrap();
+        assert!(!result.report.stopped_early);
+        assert_eq!(result.report.candidates.len(), 2);
+        assert_eq!(epochs, 4);
     }
 }

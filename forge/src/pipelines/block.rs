@@ -3,7 +3,7 @@ use crate::{
         callback::{Control, EpochInfo},
         evaluate::evaluate,
         model::Model,
-    }, model_selection::{grid_search::GridSearch, kfold::{Cv, KFold}, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, scaler::StandardScaler}, utils::split::train_test_split,
+    }, model_selection::{cross_validation::cross_validate_detailed, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, scaler::StandardScaler}, utils::split::train_test_split,
 };
 use std::collections::HashMap;
 
@@ -17,6 +17,7 @@ pub const Y_TEST: &str = "y_test";
 pub const MODEL: &str = "model";
 pub const REPORT: &str = "report";
 pub const SEARCH: &str = "search";
+pub const VALIDATION: &str = "validation";
 
 pub enum BlockKind {
     LoadCsv {
@@ -49,19 +50,45 @@ pub enum BlockKind {
         tol: Option<f32>,
         alpha:f32
     },
-    // Recherche sur grille + validation croisée (k-fold mélangé, stratifié
-    // pour la classification). À brancher sur x_train / y_train : le test
+    // Recherche sur grille + validation croisée (plis mélangés ; `split` :
+    // k-fold, stratifié, ou automatique selon la tâche). À brancher sur x_train / y_train : le test
     // reste pour l'évaluation finale. Sort le meilleur modèle ré-entraîné
     // sur tout le train (même sortie `model` que les autres blocs modèle)
     // et le bilan de la recherche (`search`).
     GridSearch {
         space: SearchSpace,
+        split: SplitKind,
         n_splits: usize,
         // None : R² pour la régression, accuracy pour la classification
         scoring: Option<Scoring>,
         seed: u64,
     },
+    // Validation croisée d'UN modèle aux réglages fixes : `space` ne contient
+    // qu'une valeur par réglage. Estime un score (sortie `validation`), sans
+    // produire de modèle à évaluer.
+    CrossValidate {
+        space: SearchSpace,
+        split: SplitKind,
+        n_splits: usize,
+        scoring: Option<Scoring>,
+        seed: u64,
+    },
     Evaluate,
+}
+
+/// Ce qu'un bloc raconte pendant qu'il tourne (`BlockKind::run_with_events`).
+pub enum BlockEvent {
+    /// Une epoch d'entraînement (blocs modèle, ré-entraînement final de GridSearch).
+    /// `Control::Stop` arrête cet entraînement ; le bloc rend le modèle tel quel.
+    Epoch(EpochInfo),
+    /// Progression d'un bloc qui enchaîne plusieurs entraînements (GridSearch,
+    /// CrossValidate) : `done` sur `total` sont faits, le suivant va commencer.
+    /// - GridSearch : quand `done == total`, il ne reste que le ré-entraînement
+    ///   final (réponse ignorée). `Control::Stop` arrête la recherche et garde le
+    ///   meilleur candidat déjà évalué (voir `SearchEvent::Training`).
+    /// - CrossValidate : un événement avant chaque pli, aucun après le dernier.
+    ///   `Control::Stop` garde les plis terminés (voir `cross_validate_detailed`).
+    Progress { done: usize, total: usize },
 }
 
 pub struct Port {
@@ -83,6 +110,7 @@ impl BlockKind {
             BlockKind::KNearestNeighbors { .. } => "KNearestNeighbors",
             BlockKind::LogisticRegression { .. } => "LogisticRegression",
             BlockKind::GridSearch { .. } => "GridSearch",
+            BlockKind::CrossValidate { .. } => "CrossValidate",
             BlockKind::Evaluate => "Evaluate",
         }
     }
@@ -116,7 +144,8 @@ impl BlockKind {
             | BlockKind::MultipleLinearRegression { .. }
             | BlockKind::LogisticRegression { .. }
             | BlockKind::KNearestNeighbors { .. }
-            | BlockKind::GridSearch { .. } => vec![
+            | BlockKind::GridSearch { .. }
+            | BlockKind::CrossValidate { .. } => vec![
                 Port {
                     name: X,
                     value_type: ValueType::Features,
@@ -201,6 +230,10 @@ impl BlockKind {
                     value_type: ValueType::Search,
                 },
             ],
+            BlockKind::CrossValidate { .. } => vec![Port {
+                name: VALIDATION,
+                value_type: ValueType::Validation,
+            }],
             BlockKind::Evaluate => vec![Port {
                 name: REPORT,
                 value_type: ValueType::Report,
@@ -208,10 +241,24 @@ impl BlockKind {
         }
     }
 
+    /// Exécute le bloc ; `on_epoch` reçoit les epochs d'entraînement (la
+    /// progression de GridSearch et CrossValidate est ignorée : voir `run_with_events`).
     pub fn run(
         &self,
         inputs: &HashMap<&'static str, &Value>,
         on_epoch: &mut dyn FnMut(EpochInfo) -> Control,
+    ) -> Result<HashMap<&'static str, Value>, ForgeError> {
+        self.run_with_events(inputs, &mut |event| match event {
+            BlockEvent::Epoch(info) => on_epoch(info),
+            BlockEvent::Progress { .. } => Control::Continue,
+        })
+    }
+
+    /// Exécute le bloc en racontant ses epochs et sa progression.
+    pub fn run_with_events(
+        &self,
+        inputs: &HashMap<&'static str, &Value>,
+        on_event: &mut dyn FnMut(BlockEvent) -> Control,
     ) -> Result<HashMap<&'static str, Value>, ForgeError> {
         match self {
             BlockKind::LoadCsv { path } => {
@@ -284,7 +331,7 @@ impl BlockKind {
                 let y = input(inputs, Y)?.as_target()?;
 
                 let mut model = LinearRegression::new();
-                model.fit_with_callback(x, y, on_epoch)?;
+                model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
@@ -297,7 +344,7 @@ impl BlockKind {
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t);
                 }
-                model.fit_with_callback(x, y, on_epoch)?;
+                model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
@@ -310,7 +357,7 @@ impl BlockKind {
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t)
                 }
-                model.fit_with_callback(x, y, on_epoch)?;
+                model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
 
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
@@ -325,17 +372,21 @@ impl BlockKind {
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
 
-            BlockKind::GridSearch { space, n_splits, scoring, seed } => {
+            BlockKind::GridSearch { space, split, n_splits, scoring, seed } => {
                 let x = input(inputs, X)?.as_features()?;
                 let y = input(inputs, Y)?.as_target()?;
 
-                let mut search = GridSearch::new(space.param_grid(), |p| space.build(p))
-                    .with_cv(Cv::Auto(KFold::new(*n_splits).with_shuffle(*seed)));
+                split.check_task(space.task())?;
+                let mut search = GridSearch::new(space.param_grid(), |p| space.build(p)).with_cv(split.cv(*n_splits, *seed));
                 if let Some(s) = scoring {
                     search = search.with_scoring(*s);
                 }
-                // les epochs envoyées sont celles du ré-entraînement final
-                let result = search.fit_with_callback(x, y, on_epoch)?;
+                // progression avant chaque entraînement de pli, puis les epochs
+                // du ré-entraînement final
+                let result = search.fit_with_events(x, y, &mut |event| match event {
+                    SearchEvent::Training { done, total } => on_event(BlockEvent::Progress { done, total }),
+                    SearchEvent::Epoch(info) => on_event(BlockEvent::Epoch(info)),
+                })?;
                 // le bloc garde refit activé (défaut de GridSearch) : best_model
                 // est toujours Some ; NotFitted ne sert que de garde-fou
                 let model = result.best_model.ok_or(ForgeError::NotFitted)?;
@@ -344,6 +395,24 @@ impl BlockKind {
                     (MODEL, Value::Model(model)),
                     (SEARCH, Value::Search(result.report)),
                 ]))
+            }
+
+            BlockKind::CrossValidate { space, split, n_splits, scoring, seed } => {
+                let x = input(inputs, X)?.as_features()?;
+                let y = input(inputs, Y)?.as_target()?;
+
+                split.check_task(space.task())?;
+                let params = space.single()?;
+                let report = cross_validate_detailed(
+                    || space.build(&params),
+                    x,
+                    y,
+                    &split.cv(*n_splits, *seed),
+                    *scoring,
+                    &mut |done, total| on_event(BlockEvent::Progress { done, total }),
+                )?;
+
+                Ok(HashMap::from([(VALIDATION, Value::Validation(report))]))
             }
 
             BlockKind::Evaluate => {
@@ -379,7 +448,7 @@ mod tests {
     use crate::input_treat::dataset::{Dataset, TextColumn};
     use crate::input_treat::loader::parse_csv;
     use crate::model::evaluate::EvaluationReport;
-    use crate::model_selection::grid_search::{GridSearchReport, Params};
+    use crate::model_selection::{cross_validation::{CrossValidationReport, cross_validate}, grid_search::{GridSearchReport, Params}};
 
     // Lance un bloc sans s'occuper des epochs
     fn run(
@@ -420,10 +489,22 @@ mod tests {
                 mae: 0.0,
                 predictions: vec![],
             }),
+            ValueType::Validation => Value::Validation(CrossValidationReport {
+                scoring: Scoring::R2,
+                split: SplitKind::KFold,
+                n_splits: 3,
+                folds: vec![],
+                mean: 1.0,
+                std: 0.0,
+                stopped_early: false,
+            }),
             ValueType::Search => Value::Search(GridSearchReport {
                 scoring: Scoring::R2,
+                split: SplitKind::KFold,
                 n_splits: 3,
                 candidates: vec![],
+                n_candidates: 0,
+                stopped_early: false,
                 best_index: 0,
                 best_params: Params::new(),
                 best_score: 1.0,
@@ -464,12 +545,117 @@ mod tests {
                     alpha: vec![0.0, 0.1],
                     tol: None,
                 },
+                split: SplitKind::Auto,
                 n_splits: 3,
                 scoring: None,
                 seed: 42,
             },
+            cross_validate_ridge(SplitKind::Auto),
             BlockKind::Evaluate,
         ]
+    }
+
+    // ---------- validation croisée ----------
+
+    fn cross_validate_ridge(split: SplitKind) -> BlockKind {
+        BlockKind::CrossValidate {
+            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![500], alpha: vec![0.0], tol: None },
+            split,
+            n_splits: 3,
+            scoring: Some(Scoring::Mae),
+            seed: 42,
+        }
+    }
+
+    fn cross_validate_knn(split: SplitKind, k: Vec<usize>) -> BlockKind {
+        BlockKind::CrossValidate { space: SearchSpace::KNearestNeighbors { k }, split, n_splits: 5, scoring: None, seed: 42 }
+    }
+
+    // 30 lignes, 10 de classe 1 (x >= 20)
+    fn rare_ones() -> (Value, Value) {
+        let x = (0..30).map(|i| vec![i as f32]).collect();
+        let y = (0..30).map(|i| if i >= 20 { 1.0 } else { 0.0 }).collect();
+        (Value::Features(x), Value::Target(y))
+    }
+
+    #[test]
+    fn cross_validate_block_matches_the_function_and_sends_one_progress_per_fold() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let mut progress = Vec::new();
+        let out = cross_validate_ridge(SplitKind::Auto)
+            .run_with_events(&HashMap::from([(X, &x), (Y, &y)]), &mut |e| {
+                match e {
+                    BlockEvent::Progress { done, total } => progress.push((done, total)),
+                    BlockEvent::Epoch(_) => panic!("les passes des plis ne sont pas envoyées"),
+                }
+                Control::Continue
+            })
+            .unwrap();
+        assert_eq!(progress, vec![(0, 3), (1, 3), (2, 3)]);
+
+        let report = out[VALIDATION].as_validation().unwrap();
+        assert_eq!(report.split, SplitKind::KFold);
+        let by_hand = cross_validate(
+            || Ok(Box::new(MultipleLinearRegression::new(0.01, 500)) as Box<dyn Model>),
+            &xs(),
+            &ys(),
+            &SplitKind::KFold.cv(3, 42),
+            Some(Scoring::Mae),
+        )
+        .unwrap();
+        assert_eq!(report.folds.iter().map(|f| f.score).collect::<Vec<_>>(), by_hand.fold_scores);
+        assert_eq!((report.mean, report.std), (by_hand.mean, by_hand.std));
+    }
+
+    #[test]
+    fn cross_validate_block_split_choice_changes_the_class_shares() {
+        let (x, y) = rare_ones();
+        let shares = |split| {
+            let out = run(&cross_validate_knn(split, vec![3]), &HashMap::from([(X, &x), (Y, &y)])).unwrap();
+            let report = out[VALIDATION].as_validation().unwrap();
+            (report.split, report.folds.iter().map(|f| f.positive_share.unwrap()).collect::<Vec<f32>>())
+        };
+        // stratifié : 2 lignes de classe 1 sur 6 dans chaque pli
+        let (split, stratified) = shares(SplitKind::Stratified);
+        assert_eq!(split, SplitKind::Stratified);
+        assert!(stratified.iter().all(|s| (s - 1.0 / 3.0).abs() < 1e-6), "{stratified:?}");
+        assert_eq!(shares(SplitKind::Auto), (SplitKind::Stratified, stratified));
+        // k-fold : les parts varient d'un pli à l'autre
+        let (split, kfold) = shares(SplitKind::KFold);
+        assert_eq!(split, SplitKind::KFold);
+        assert!(kfold.iter().any(|s| (s - kfold[0]).abs() > 1e-6), "{kfold:?}");
+    }
+
+    #[test]
+    fn cross_validate_block_rejects_a_grid_and_a_stratified_regression() {
+        let (x, y) = rare_ones();
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        for k in [vec![], vec![1, 3]] {
+            assert!(matches!(run(&cross_validate_knn(SplitKind::Auto, k), &inputs), Err(ForgeError::InvalidConfig { .. })));
+        }
+        assert!(matches!(
+            run(&cross_validate_ridge(SplitKind::Stratified), &inputs),
+            Err(ForgeError::InvalidConfig { context: "SplitKind::check_task", .. })
+        ));
+    }
+
+    #[test]
+    fn grid_search_block_uses_the_chosen_split() {
+        let (x, y) = rare_ones();
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let report = |split| {
+            let space = SearchSpace::KNearestNeighbors { k: vec![1, 3] };
+            let kind = BlockKind::GridSearch { space, split, n_splits: 5, scoring: None, seed: 42 };
+            run(&kind, &inputs).unwrap()[SEARCH].as_search().unwrap().clone()
+        };
+        assert_eq!(report(SplitKind::KFold).split, SplitKind::KFold);
+        // automatique = stratifié pour un classifieur, comme avant l'ajout du choix
+        assert_eq!(report(SplitKind::Auto), report(SplitKind::Stratified));
+
+        let space = SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], tol: None };
+        let kind = BlockKind::GridSearch { space, split: SplitKind::Stratified, n_splits: 5, scoring: None, seed: 42 };
+        assert!(matches!(run(&kind, &inputs), Err(ForgeError::InvalidConfig { .. })));
     }
 
     // ---------- cohérence entre ports et run ----------
@@ -1182,6 +1368,7 @@ mod tests {
     fn grid_search_block_name_and_ports() {
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![1] },
+            split: SplitKind::Auto,
             n_splits: 3,
             scoring: None,
             seed: 0,
@@ -1202,6 +1389,7 @@ mod tests {
                 alpha: vec![1.0, 0.0, 0.1],
                 tol: None,
             },
+            split: SplitKind::Auto,
             n_splits: 3,
             scoring: None,
             seed: 42,
@@ -1231,6 +1419,7 @@ mod tests {
                 alpha: vec![1.0, 0.0],
                 tol: None,
             },
+            split: SplitKind::Auto,
             n_splits: 4,
             scoring: Some(Scoring::Mae),
             seed: 1,
@@ -1246,6 +1435,7 @@ mod tests {
     fn grid_search_pipeline_classification_knn() {
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![1, 3, 5] },
+            split: SplitKind::Auto,
             n_splits: 3,
             scoring: None,
             seed: 42,
@@ -1273,6 +1463,7 @@ mod tests {
                 alpha: vec![0.0, 0.5],
                 tol: None,
             },
+            split: SplitKind::Auto,
             n_splits: 3,
             scoring: None,
             seed: 9,
@@ -1294,6 +1485,7 @@ mod tests {
                 alpha: vec![0.0],
                 tol: None,
             },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
@@ -1318,6 +1510,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![50, 100] },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
@@ -1342,6 +1535,7 @@ mod tests {
                 alpha: vec![0.0],
                 tol: None,
             },
+            split: SplitKind::Auto,
             n_splits: 1,
             scoring: None,
             seed: 0,
@@ -1358,6 +1552,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![1] },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: Some(Scoring::R2),
             seed: 0,
@@ -1372,6 +1567,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![1] },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
@@ -1390,6 +1586,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::KNearestNeighbors { k: vec![1, 3] },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
@@ -1411,6 +1608,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![20, 40], tol: None },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
@@ -1470,7 +1668,7 @@ mod tests {
             SearchSpace::KNearestNeighbors { k: vec![1, 3] },
             SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![10], tol: None },
         ] {
-            let kind = BlockKind::GridSearch { space, n_splits: 2, scoring: None, seed: 0 };
+            let kind = BlockKind::GridSearch { space, split: SplitKind::Auto, n_splits: 2, scoring: None, seed: 0 };
             assert!(matches!(
                 run(&kind, &inputs),
                 Err(ForgeError::InvalidParameter { name: "class label", value, .. }) if value == 2.0
@@ -1485,6 +1683,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![200], alpha: vec![0.0], tol: Some(0.0) },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: Some(Scoring::Mae),
             seed: 0,
@@ -1499,10 +1698,88 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch {
             space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![10], alpha: vec![0.0], tol: Some(-1.0) },
+            split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
             seed: 0,
         };
         assert!(matches!(run(&kind, &inputs), Err(ForgeError::InvalidParameter { name: "tol", .. })));
+    }
+
+    #[test]
+    fn grid_search_block_reports_progress_before_each_fold() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::GridSearch {
+            space: SearchSpace::MultipleLinearRegression {
+                lr: vec![0.01, 0.02],
+                epochs: vec![30],
+                alpha: vec![0.0],
+                tol: None,
+            },
+            split: SplitKind::Auto,
+            n_splits: 2,
+            scoring: None,
+            seed: 0,
+        };
+
+        let mut progress = Vec::new();
+        let mut epochs = 0;
+        kind.run_with_events(&inputs, &mut |e| {
+            match e {
+                BlockEvent::Progress { done, total } => progress.push((done, total)),
+                BlockEvent::Epoch(_) => epochs += 1,
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        assert_eq!(progress, vec![(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
+        assert_eq!(epochs, 30);
+    }
+
+    #[test]
+    fn grid_search_block_stop_on_progress_keeps_the_evaluated_candidates() {
+        let x = sample(ValueType::Features);
+        let y = Value::Target(binary_ys());
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        // 3 candidats x 2 plis : arrêt avant le 1er pli du 2e candidat
+        let kind = BlockKind::GridSearch {
+            space: SearchSpace::KNearestNeighbors { k: vec![1, 2, 3] },
+            split: SplitKind::Auto,
+            n_splits: 2,
+            scoring: None,
+            seed: 0,
+        };
+
+        let out = kind
+            .run_with_events(&inputs, &mut |e| match e {
+                BlockEvent::Progress { done: 2, .. } => Control::Stop,
+                _ => Control::Continue,
+            })
+            .unwrap();
+        let report = out.get(SEARCH).unwrap().as_search().unwrap();
+        assert!(report.stopped_early);
+        assert_eq!(report.n_candidates, 3);
+        assert_eq!(report.candidates.len(), 1);
+        assert!(out.contains_key(MODEL));
+    }
+
+    #[test]
+    fn non_search_blocks_never_send_progress() {
+        let x = sample(ValueType::Features);
+        let y = sample(ValueType::Target);
+        let inputs = HashMap::from([(X, &x), (Y, &y)]);
+        let kind = BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 10, tol: None, alpha: 0.0 };
+        let mut progress = 0;
+        kind.run_with_events(&inputs, &mut |e| {
+            if let BlockEvent::Progress { .. } = e {
+                progress += 1;
+            }
+            Control::Continue
+        })
+        .unwrap();
+        assert_eq!(progress, 0);
     }
 }

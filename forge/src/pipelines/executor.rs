@@ -4,6 +4,7 @@ use crate::{
     error::error::ForgeError,
     model::callback::{Control, EpochInfo},
     pipelines::{
+        block::BlockEvent,
         graph::{NodeId, Pipeline},
         validate::{topological_order, validate},
         value::Value,
@@ -14,6 +15,10 @@ use crate::{
 pub enum ExecEvent {
     BlockStarted { node: NodeId },
     Epoch { node: NodeId, info: EpochInfo },
+    /// Progression d'un bloc à plusieurs entraînements (GridSearch, CrossValidate) :
+    /// `done` entraînements sur `total` sont faits, le suivant commence
+    /// (`done == total`, GridSearch seulement : il reste le ré-entraînement final).
+    Progress { node: NodeId, done: usize, total: usize },
     BlockFinished { node: NodeId },
 }
 
@@ -25,6 +30,11 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
 // Exécute le pipeline en envoyant un événement à chaque étape.
 // Répondre Stop sur un BlockStarted annule l'exécution (Cancelled).
 // Répondre Stop sur un Epoch arrête seulement l'entraînement en cours.
+// Répondre Stop sur un Progress arrête la recherche sur grille : le bloc garde
+// le meilleur candidat déjà évalué et la suite du pipeline s'exécute
+// (si aucun candidat n'est allé au bout : Cancelled, ou l'erreur du premier
+// candidat en échec s'il y en a déjà eu un). Pour CrossValidate, il garde les
+// plis terminés s'il y en a au moins 2, sinon : Cancelled.
 pub fn execute_with_events(
     pipeline: &Pipeline,
     on_event: &mut dyn FnMut(ExecEvent) -> Control,
@@ -67,9 +77,11 @@ pub fn execute_with_events(
                 inputs.insert(port.name, value);
             }
 
-            // chaque epoch du bloc devient un événement, avec le numéro du bloc
-            bloc.kind
-                .run(&inputs, &mut |info| on_event(ExecEvent::Epoch { node: id, info }))?
+            // chaque epoch / progression du bloc devient un événement, avec le numéro du bloc
+            bloc.kind.run_with_events(&inputs, &mut |event| match event {
+                BlockEvent::Epoch(info) => on_event(ExecEvent::Epoch { node: id, info }),
+                BlockEvent::Progress { done, total } => on_event(ExecEvent::Progress { node: id, done, total }),
+            })?
         };
 
         // ranger les sorties dans le magasin
@@ -274,6 +286,7 @@ mod tests {
             match event {
                 ExecEvent::BlockStarted { node } => events.push(("started", node)),
                 ExecEvent::Epoch { node, .. } => events.push(("epoch", node)),
+                ExecEvent::Progress { node, .. } => events.push(("progress", node)),
                 ExecEvent::BlockFinished { node } => events.push(("finished", node)),
             }
             Control::Continue
@@ -418,5 +431,96 @@ mod tests {
         let result = execute(&p);
 
         assert!(matches!(result, Err(ForgeError::UnknowColumn { .. })));
+    }
+
+    // ---------- progression (GridSearch) ----------
+
+    fn grid_search() -> BlockKind {
+        use crate::model_selection::{kfold::SplitKind, search_space::SearchSpace};
+        BlockKind::GridSearch {
+            space: SearchSpace::MultipleLinearRegression {
+                lr: vec![0.01, 0.05],
+                epochs: vec![50],
+                alpha: vec![0.0],
+                tol: None,
+            },
+            split: SplitKind::Auto,
+            n_splits: 3,
+            scoring: None,
+            seed: 1,
+        }
+    }
+
+    #[test]
+    fn progress_events_carry_the_grid_search_node() {
+        let path = write_csv("forge_exec_events_progress.csv");
+        let (p, gs, _) = build(path, grid_search());
+
+        let mut progress: Vec<(NodeId, usize, usize)> = Vec::new();
+        execute_with_events(&p, &mut |event| {
+            if let ExecEvent::Progress { node, done, total } = event {
+                progress.push((node, done, total));
+            }
+            Control::Continue
+        })
+        .unwrap();
+
+        let expected: Vec<(NodeId, usize, usize)> = (0..=6).map(|d| (gs, d, 6)).collect();
+        assert_eq!(progress, expected);
+    }
+
+    #[test]
+    fn stop_on_progress_stops_the_search_but_finishes_the_pipeline() {
+        let path = write_csv("forge_exec_events_progress_stop.csv");
+        let (p, gs, eval) = build(path, grid_search());
+
+        // 2 candidats x 3 plis : arrêt avant le 1er pli du 2e candidat
+        let shop = execute_with_events(&p, &mut |event| match event {
+            ExecEvent::Progress { done: 3, .. } => Control::Stop,
+            _ => Control::Continue,
+        })
+        .unwrap();
+
+        let report = shop.get(&(gs, crate::pipelines::block::SEARCH.to_string())).unwrap().as_search().unwrap();
+        assert!(report.stopped_early);
+        assert_eq!(report.candidates.len(), 1);
+        assert!(shop.contains_key(&(eval, REPORT.to_string())));
+    }
+
+    #[test]
+    fn stop_on_first_progress_cancels_with_an_error() {
+        let path = write_csv("forge_exec_events_progress_cancel.csv");
+        let (p, _, _) = build(path, grid_search());
+
+        let result = execute_with_events(&p, &mut |event| match event {
+            ExecEvent::Progress { .. } => Control::Stop,
+            _ => Control::Continue,
+        });
+
+        assert!(matches!(result, Err(ForgeError::Cancelled { context: "GridSearch::fit" })));
+    }
+
+    #[test]
+    fn stop_on_an_epoch_of_the_refit_keeps_the_whole_search_and_finishes_the_pipeline() {
+        let path = write_csv("forge_exec_events_refit_stop.csv");
+        let (p, gs, eval) = build(path, grid_search());
+
+        // arrêt à la 5e passe du ré-entraînement (50 prévues)
+        let mut epochs = 0;
+        let shop = execute_with_events(&p, &mut |event| match event {
+            ExecEvent::Epoch { node, .. } => {
+                assert_eq!(node, gs);
+                epochs += 1;
+                if epochs == 5 { Control::Stop } else { Control::Continue }
+            }
+            _ => Control::Continue,
+        })
+        .unwrap();
+
+        assert_eq!(epochs, 5);
+        let report = shop.get(&(gs, crate::pipelines::block::SEARCH.to_string())).unwrap().as_search().unwrap();
+        assert!(!report.stopped_early);
+        assert_eq!(report.candidates.len(), 2);
+        assert!(shop.contains_key(&(eval, REPORT.to_string())));
     }
 }

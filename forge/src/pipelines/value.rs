@@ -2,7 +2,7 @@ use crate::{
     error::error::ForgeError,
     input_treat::dataset::Dataset,
     model::{evaluate::EvaluationReport, model::Model},
-    model_selection::grid_search::GridSearchReport,
+    model_selection::{cross_validation::CrossValidationReport, grid_search::GridSearchReport},
 };
 
 pub enum Value {
@@ -13,6 +13,8 @@ pub enum Value {
     Report(EvaluationReport),
     // bilan d'une recherche sur grille (candidats, meilleurs paramètres)
     Search(GridSearchReport),
+    // détail d'une validation croisée, pli par pli
+    Validation(CrossValidationReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub enum ValueType {
     Model,
     Report,
     Search,
+    Validation,
 }
 
 impl ValueType {
@@ -34,6 +37,7 @@ impl ValueType {
             ValueType::Model => "Model",
             ValueType::Report => "Report",
             ValueType::Search => "Search",
+            ValueType::Validation => "Validation",
         }
     }
 }
@@ -47,6 +51,7 @@ impl Value {
             Value::Model(_) => ValueType::Model,
             Value::Report(_) => ValueType::Report,
             Value::Search(_) => ValueType::Search,
+            Value::Validation(_) => ValueType::Validation,
         }
     }
 
@@ -106,6 +111,16 @@ impl Value {
             other => Err(ForgeError::TypeMissMatch {
                 context: "Value::as_search",
                 expected: "Search".to_string(),
+                found: other.value_type().name(),
+            }),
+        }
+    }
+    pub fn as_validation(&self) -> Result<&CrossValidationReport, ForgeError> {
+        match self {
+            Value::Validation(r) => Ok(r),
+            other => Err(ForgeError::TypeMissMatch {
+                context: "Value::as_validation",
+                expected: "Validation".to_string(),
                 found: other.value_type().name(),
             }),
         }
@@ -277,11 +292,14 @@ mod tests {
     // ---------- Search ----------
 
     fn search_value() -> Value {
-        use crate::model_selection::{grid_search::{GridSearchReport, Params}, scoring::Scoring};
+        use crate::model_selection::{grid_search::{GridSearchReport, Params}, kfold::SplitKind, scoring::Scoring};
         Value::Search(GridSearchReport {
             scoring: Scoring::Mae,
+            split: SplitKind::KFold,
             n_splits: 4,
             candidates: vec![],
+            n_candidates: 0,
+            stopped_early: false,
             best_index: 0,
             best_params: Params::new(),
             best_score: 0.5,

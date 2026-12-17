@@ -2,7 +2,7 @@ use crate::{
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression},
     error::error::ForgeError,
     linear::multiple_linear::MultipleLinearRegression,
-    model::model::Model,
+    model::model::{Model, Task},
     model_selection::grid_search::{ParamGrid, Params},
 };
 
@@ -40,6 +40,26 @@ impl SearchSpace {
             SearchSpace::LogisticRegression { .. } => "LogisticRegression",
             SearchSpace::KNearestNeighbors { .. } => "KNearestNeighbors",
         }
+    }
+
+    pub fn task(&self) -> Task {
+        match self {
+            SearchSpace::MultipleLinearRegression { .. } => Task::Regression,
+            SearchSpace::LogisticRegression { .. } | SearchSpace::KNearestNeighbors { .. } => Task::Classification,
+        }
+    }
+
+    /// Les réglages d'un espace réduit à une seule combinaison (un modèle aux
+    /// réglages fixes) ; erreur s'il y en a plusieurs ou aucune.
+    pub fn single(&self) -> Result<Params, ForgeError> {
+        let mut candidates = self.param_grid().candidates()?;
+        if candidates.len() != 1 {
+            return Err(ForgeError::InvalidConfig {
+                context: "SearchSpace::single",
+                reason: format!("expected a single combination of parameters, found {}", candidates.len()),
+            });
+        }
+        Ok(candidates.remove(0))
     }
 
     /// La grille correspondante (noms : `lr`, `epochs`, `alpha`, `k`).
@@ -127,7 +147,7 @@ fn tolerance(t: f32) -> Result<f32, ForgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::model::Task, model_selection::grid_search::ParamValue};
+    use crate::model_selection::grid_search::ParamValue;
 
     fn linear_space(tol: Option<f32>) -> SearchSpace {
         SearchSpace::MultipleLinearRegression {
@@ -161,6 +181,26 @@ mod tests {
     }
 
     // ---------- noms et grilles ----------
+
+    #[test]
+    fn task_matches_the_built_model() {
+        let spaces = [
+            SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![5], alpha: vec![0.0], tol: None },
+            SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![5], tol: None },
+            SearchSpace::KNearestNeighbors { k: vec![3] },
+        ];
+        for s in spaces {
+            let p = s.single().unwrap();
+            assert_eq!(s.build(&p).unwrap().task(), s.task(), "{}", s.model_name());
+        }
+    }
+
+    #[test]
+    fn single_refuses_several_or_no_values() {
+        for k in [vec![], vec![1, 3]] {
+            assert!(matches!(SearchSpace::KNearestNeighbors { k }.single(), Err(ForgeError::InvalidConfig { .. })));
+        }
+    }
 
     #[test]
     fn model_names() {

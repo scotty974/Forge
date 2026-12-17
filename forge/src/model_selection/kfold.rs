@@ -29,6 +29,39 @@ pub struct StratifiedKFold {
     pub seed: u64,
 }
 
+/// Le choix du découpage, sans ses paramètres (blocs `GridSearch` et `CrossValidate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitKind {
+    /// Stratifié pour la classification, k-fold pour la régression.
+    #[default]
+    Auto,
+    KFold,
+    Stratified,
+}
+
+impl SplitKind {
+    /// Le découpage correspondant en `n_splits` plis, toujours mélangé avec `seed`.
+    pub fn cv(self, n_splits: usize, seed: u64) -> Cv {
+        match self {
+            SplitKind::Auto => Cv::Auto(KFold::new(n_splits).with_shuffle(seed)),
+            SplitKind::KFold => Cv::KFold(KFold::new(n_splits).with_shuffle(seed)),
+            SplitKind::Stratified => Cv::Stratified(StratifiedKFold::new(n_splits).with_shuffle(seed)),
+        }
+    }
+
+    /// Erreur si le découpage n'a pas de sens pour la tâche : une cible
+    /// numérique n'a pas de classes à répartir entre les plis.
+    pub fn check_task(self, task: Task) -> Result<(), ForgeError> {
+        if self == SplitKind::Stratified && task == Task::Regression {
+            return Err(ForgeError::InvalidConfig {
+                context: "SplitKind::check_task",
+                reason: "a stratified split needs a classification model".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Stratégie de découpage utilisée par la validation croisée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cv {
@@ -61,6 +94,14 @@ impl Cv {
                 }
                 .split(y),
             },
+        }
+    }
+
+    /// Le découpage réellement utilisé pour cette tâche (jamais `SplitKind::Auto`).
+    pub fn resolve(&self, task: Task) -> SplitKind {
+        match (self, task) {
+            (Cv::KFold(_), _) | (Cv::Auto(_), Task::Regression) => SplitKind::KFold,
+            (Cv::Stratified(_), _) | (Cv::Auto(_), Task::Classification) => SplitKind::Stratified,
         }
     }
 
@@ -213,6 +254,37 @@ impl StratifiedKFold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- SplitKind ----------
+
+    #[test]
+    fn split_kind_gives_the_matching_shuffled_cv() {
+        let y: Vec<f32> = (0..20).map(|i| (i % 2) as f32).collect();
+        for (kind, cv) in [
+            (SplitKind::Auto, Cv::Auto(KFold::new(4).with_shuffle(7))),
+            (SplitKind::KFold, Cv::KFold(KFold::new(4).with_shuffle(7))),
+            (SplitKind::Stratified, Cv::Stratified(StratifiedKFold::new(4).with_shuffle(7))),
+        ] {
+            assert_eq!(kind.cv(4, 7), cv);
+        }
+        // Auto donne les mêmes plis que le découpage vers lequel il se résout
+        for task in [Task::Regression, Task::Classification] {
+            let auto = SplitKind::Auto.cv(4, 7);
+            let resolved = auto.resolve(task);
+            assert_ne!(resolved, SplitKind::Auto);
+            assert_eq!(auto.split(&y, task).unwrap(), resolved.cv(4, 7).split(&y, task).unwrap());
+        }
+        assert_eq!(SplitKind::default(), SplitKind::Auto);
+    }
+
+    #[test]
+    fn stratified_is_refused_for_a_regression_only() {
+        assert!(matches!(SplitKind::Stratified.check_task(Task::Regression), Err(ForgeError::InvalidConfig { .. })));
+        assert!(SplitKind::Stratified.check_task(Task::Classification).is_ok());
+        for kind in [SplitKind::Auto, SplitKind::KFold] {
+            assert!(kind.check_task(Task::Regression).is_ok() && kind.check_task(Task::Classification).is_ok());
+        }
+    }
 
     #[test]
     fn kfold_sizes_differ_by_at_most_one() {
