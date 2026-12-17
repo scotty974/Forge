@@ -4,6 +4,7 @@
 //! l'atelier montre exactement ce que le moteur exécute.
 
 use iced::{Point, Rectangle, Size};
+use ml::model_selection::{kfold::SplitKind, scoring::Scoring, search_space::SearchSpace};
 use ml::pipelines::{block::BlockKind, value::ValueType};
 use ml::preprocessing::imputer::ImputerStrategy;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub enum BlockType {
     RidgeRegression,
     LogisticRegression,
     KNearestNeighbors,
+    GridSearch,
+    CrossValidate,
     Evaluate,
 }
 
@@ -60,7 +63,7 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 12] = [
+    pub const ALL: [BlockType; 14] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
         BlockType::OneHotEncode,
@@ -72,6 +75,8 @@ impl BlockType {
         BlockType::RidgeRegression,
         BlockType::LogisticRegression,
         BlockType::KNearestNeighbors,
+        BlockType::GridSearch,
+        BlockType::CrossValidate,
         BlockType::Evaluate,
     ];
 
@@ -89,6 +94,8 @@ impl BlockType {
             BlockType::RidgeRegression => "ridge_regression",
             BlockType::LogisticRegression => "logistic_regression",
             BlockType::KNearestNeighbors => "k_nearest_neighbors",
+            BlockType::GridSearch => "grid_search",
+            BlockType::CrossValidate => "cross_validate",
             BlockType::Evaluate => "evaluate",
         }
     }
@@ -110,6 +117,8 @@ impl BlockType {
             BlockType::RidgeRegression => "Régression ridge",
             BlockType::LogisticRegression => "Régression logistique",
             BlockType::KNearestNeighbors => "Plus proches voisins",
+            BlockType::GridSearch => "Optimiser les paramètres",
+            BlockType::CrossValidate => "Validation croisée",
             BlockType::Evaluate => "Évaluer",
         }
     }
@@ -127,6 +136,8 @@ impl BlockType {
             BlockType::RidgeRegression => "Comme la régression multiple, mais retient les poids trop grands pour éviter de coller aux données d'apprentissage. À placer après « Normaliser ».",
             BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
             BlockType::KNearestNeighbors => "Prédit une réponse oui ou non (colonne à 0 ou 1) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
+            BlockType::GridSearch => "Essaie plusieurs réglages d'un modèle et garde le meilleur, choisi par validation croisée sur les lignes d'apprentissage. À placer après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ».",
+            BlockType::CrossValidate => "Estime le score d'un modèle sans dépendre d'un seul découpage : les lignes sont partagées en plis, et chaque pli est noté par un modèle entraîné sur les autres. Donne un score moyen et son écart, pas un modèle à évaluer.",
             BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
         }
     }
@@ -139,13 +150,19 @@ impl BlockType {
             | BlockType::MultipleRegression
             | BlockType::RidgeRegression
             | BlockType::LogisticRegression
-            | BlockType::KNearestNeighbors => Category::Model,
-            BlockType::Evaluate => Category::Eval,
+            | BlockType::KNearestNeighbors
+            | BlockType::GridSearch => Category::Model,
+            BlockType::CrossValidate | BlockType::Evaluate => Category::Eval,
         }
     }
 
     pub fn is_model(self) -> bool {
         self.category() == Category::Model
+    }
+
+    /// Le bloc entraîne au moins un modèle : « Arrêter » peut le viser.
+    pub fn trains(self) -> bool {
+        self.is_model() || self == BlockType::CrossValidate
     }
 
     /// Modèle entraîné par descente de gradient (learning rate, epochs, tolérance).
@@ -154,6 +171,8 @@ impl BlockType {
     }
 
     /// Modèle de classification : prédit une classe 0 ou 1.
+    /// (« Optimiser les paramètres » et « Validation croisée » dépendent du modèle
+    /// choisi : voir `Node::model_kind`.)
     pub fn is_classifier(self) -> bool {
         matches!(self, BlockType::LogisticRegression | BlockType::KNearestNeighbors)
     }
@@ -211,6 +230,266 @@ impl std::fmt::Display for Fill {
     }
 }
 
+/// Le modèle dont « Optimiser les paramètres » cherche les meilleurs réglages, ou
+/// que « Validation croisée » note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchModel {
+    /// Régression multiple avec pénalité (alpha = 0 : régression multiple classique).
+    #[default]
+    Ridge,
+    Logistic,
+    Knn,
+}
+
+impl SearchModel {
+    pub const ALL: [SearchModel; 3] = [SearchModel::Ridge, SearchModel::Logistic, SearchModel::Knn];
+
+    /// Le bloc modèle équivalent (titre, type de prédiction, vues du résultat).
+    pub fn kind(self) -> BlockType {
+        match self {
+            SearchModel::Ridge => BlockType::RidgeRegression,
+            SearchModel::Logistic => BlockType::LogisticRegression,
+            SearchModel::Knn => BlockType::KNearestNeighbors,
+        }
+    }
+
+    /// Nom court pour le pied de bloc.
+    pub fn short(self) -> &'static str {
+        match self {
+            SearchModel::Ridge => "ridge",
+            SearchModel::Logistic => "logistique",
+            SearchModel::Knn => "voisins",
+        }
+    }
+
+    pub fn is_classifier(self) -> bool {
+        self.kind().is_classifier()
+    }
+}
+
+impl std::fmt::Display for SearchModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind().title())
+    }
+}
+
+/// La mesure qui départage les réglages essayés. `Auto` : R² pour une valeur
+/// numérique, part de bonnes réponses pour un oui / non.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreChoice {
+    #[default]
+    Auto,
+    Mae,
+    Rmse,
+    Mse,
+    Precision,
+    Recall,
+    F1,
+}
+
+impl ScoreChoice {
+    /// Les mesures possibles pour ce type de prédiction, `Auto` en premier.
+    pub fn for_task(classifier: bool) -> Vec<ScoreChoice> {
+        if classifier {
+            vec![ScoreChoice::Auto, ScoreChoice::Precision, ScoreChoice::Recall, ScoreChoice::F1]
+        } else {
+            vec![ScoreChoice::Auto, ScoreChoice::Mae, ScoreChoice::Rmse, ScoreChoice::Mse]
+        }
+    }
+
+    pub fn fits(self, classifier: bool) -> bool {
+        ScoreChoice::for_task(classifier).contains(&self)
+    }
+
+    /// La métrique du moteur (`None` : celle par défaut de la tâche).
+    pub fn engine(self) -> Option<Scoring> {
+        match self {
+            ScoreChoice::Auto => None,
+            ScoreChoice::Mae => Some(Scoring::Mae),
+            ScoreChoice::Rmse => Some(Scoring::Rmse),
+            ScoreChoice::Mse => Some(Scoring::Mse),
+            ScoreChoice::Precision => Some(Scoring::Precision),
+            ScoreChoice::Recall => Some(Scoring::Recall),
+            ScoreChoice::F1 => Some(Scoring::F1),
+        }
+    }
+
+    pub fn label(self, classifier: bool) -> &'static str {
+        match self {
+            ScoreChoice::Auto if classifier => "Automatique (bonnes réponses)",
+            ScoreChoice::Auto => "Automatique (part expliquée R²)",
+            ScoreChoice::Mae => "Écart moyen (MAE)",
+            ScoreChoice::Rmse => "Écart quadratique (RMSE)",
+            ScoreChoice::Mse => "Erreur quadratique (MSE)",
+            ScoreChoice::Precision => "Précision",
+            ScoreChoice::Recall => "Rappel",
+            ScoreChoice::F1 => "F1",
+        }
+    }
+
+    /// Nom court pour le pied de bloc.
+    pub fn short(self) -> &'static str {
+        match self {
+            ScoreChoice::Auto => "auto",
+            ScoreChoice::Mae => "MAE",
+            ScoreChoice::Rmse => "RMSE",
+            ScoreChoice::Mse => "MSE",
+            ScoreChoice::Precision => "précision",
+            ScoreChoice::Recall => "rappel",
+            ScoreChoice::F1 => "F1",
+        }
+    }
+}
+
+/// Une mesure avec son libellé selon le type de prédiction (liste déroulante).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreOption {
+    pub choice: ScoreChoice,
+    pub classifier: bool,
+}
+
+impl std::fmt::Display for ScoreOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.choice.label(self.classifier))
+    }
+}
+
+/// Comment les lignes sont réparties entre les plis de validation croisée.
+/// `Auto` : stratifié pour un oui / non, k-fold pour une valeur numérique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitChoice {
+    #[default]
+    Auto,
+    KFold,
+    Stratified,
+}
+
+impl SplitChoice {
+    /// Les découpages possibles pour ce type de prédiction, `Auto` en premier.
+    /// Une valeur numérique n'a pas de classes : pas de découpage stratifié.
+    pub fn for_task(classifier: bool) -> Vec<SplitChoice> {
+        if classifier {
+            vec![SplitChoice::Auto, SplitChoice::KFold, SplitChoice::Stratified]
+        } else {
+            vec![SplitChoice::Auto, SplitChoice::KFold]
+        }
+    }
+
+    pub fn fits(self, classifier: bool) -> bool {
+        SplitChoice::for_task(classifier).contains(&self)
+    }
+
+    pub fn engine(self) -> SplitKind {
+        match self {
+            SplitChoice::Auto => SplitKind::Auto,
+            SplitChoice::KFold => SplitKind::KFold,
+            SplitChoice::Stratified => SplitKind::Stratified,
+        }
+    }
+
+    pub fn label(self, classifier: bool) -> &'static str {
+        match self {
+            SplitChoice::Auto if classifier => "Automatique (stratifié)",
+            SplitChoice::Auto => "Automatique (K-fold)",
+            SplitChoice::KFold => "K-fold",
+            SplitChoice::Stratified => "Stratifié",
+        }
+    }
+
+    /// Nom court pour le pied de bloc.
+    pub fn short(self) -> &'static str {
+        match self {
+            SplitChoice::Auto => "auto",
+            SplitChoice::KFold => "k-fold",
+            SplitChoice::Stratified => "stratifié",
+        }
+    }
+
+    /// Ce que fait le découpage, en une phrase.
+    pub fn sentence(self, classifier: bool) -> &'static str {
+        match self {
+            SplitChoice::Auto if classifier => {
+                "Choisit « Stratifié » pour ce modèle : chaque pli garde à peu près la même proportion de oui et de non que l'ensemble."
+            }
+            SplitChoice::Auto => "Choisit « K-fold » pour ce modèle : les lignes sont mélangées, puis partagées en plis de même taille.",
+            SplitChoice::KFold if classifier => {
+                "Les lignes sont mélangées, puis partagées en plis de même taille sans regarder la réponse : un pli peut contenir plus de oui qu'un autre."
+            }
+            SplitChoice::KFold => "Les lignes sont mélangées, puis partagées en plis de même taille.",
+            SplitChoice::Stratified => {
+                "Chaque pli garde à peu près la même proportion de oui et de non que l'ensemble : à préférer quand l'une des deux réponses est rare."
+            }
+        }
+    }
+}
+
+/// Un découpage avec son libellé selon le type de prédiction (liste déroulante).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitOption {
+    pub choice: SplitChoice,
+    pub classifier: bool,
+}
+
+impl std::fmt::Display for SplitOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.choice.label(self.classifier))
+    }
+}
+
+/// Jeu de valeurs tout prêt pour « Optimiser les paramètres ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Quick,
+    Standard,
+    Wide,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::Quick, Preset::Standard, Preset::Wide];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Quick => "Rapide",
+            Preset::Standard => "Standard",
+            Preset::Wide => "Étendu",
+        }
+    }
+
+    /// Valeurs à essayer : (vitesses, passes, pénalités, voisins). Seules celles
+    /// du modèle servent ; les autres sont des valeurs neutres.
+    pub fn values(self, model: SearchModel) -> (Vec<f32>, Vec<usize>, Vec<f32>, Vec<usize>) {
+        let k_std = vec![1, 3, 5, 7, 9, 11];
+        match (model, self) {
+            (SearchModel::Ridge, Preset::Quick) => (vec![0.01, 0.05], vec![500], vec![0.0, 1.0], k_std),
+            (SearchModel::Ridge, Preset::Standard) => (vec![0.005, 0.01, 0.05], vec![1_000], vec![0.0, 0.1, 1.0], k_std),
+            (SearchModel::Ridge, Preset::Wide) => {
+                (vec![0.001, 0.005, 0.01, 0.05], vec![1_000, 3_000], vec![0.0, 0.01, 0.1, 1.0, 10.0], k_std)
+            }
+            (SearchModel::Logistic, Preset::Quick) => (vec![0.1, 0.5], vec![500], vec![0.0], k_std),
+            (SearchModel::Logistic, Preset::Standard) => (vec![0.05, 0.1, 0.5], vec![500, 1_000], vec![0.0], k_std),
+            (SearchModel::Logistic, Preset::Wide) => (vec![0.01, 0.05, 0.1, 0.5, 1.0], vec![500, 1_000, 3_000], vec![0.0], k_std),
+            (SearchModel::Knn, Preset::Quick) => (vec![0.01], vec![1_000], vec![0.0], vec![1, 5, 9]),
+            (SearchModel::Knn, Preset::Standard) => (vec![0.01], vec![1_000], vec![0.0], k_std),
+            (SearchModel::Knn, Preset::Wide) => (vec![0.01], vec![1_000], vec![0.0], (1..=25).step_by(2).collect()),
+        }
+    }
+}
+
+/// Nombre de combinaisons essayées pour ce modèle avec ces listes.
+pub fn combinations(model: SearchModel, lr: usize, epochs: usize, alpha: usize, k: usize) -> usize {
+    match model {
+        SearchModel::Ridge => lr * epochs * alpha,
+        SearchModel::Logistic => lr * epochs,
+        SearchModel::Knn => k,
+    }
+}
+
+/// Graine du découpage en plis : fixe, pour des résultats comparables d'un essai à l'autre.
+pub const SEARCH_SEED: u64 = 42;
+
 /// Réglages d'un bloc. Chaque type n'utilise que les champs qui le concernent.
 ///
 /// Sérialisés tels quels dans les fichiers projet : un champ absent prend sa valeur par défaut.
@@ -236,6 +515,16 @@ pub struct Params {
     pub alpha: f32,
     // Plus proches voisins
     pub k: usize,
+    // Optimiser les paramètres : modèle, valeurs à essayer, plis, découpage, mesure.
+    // Validation croisée : les mêmes, sauf les valeurs à essayer (lr, epochs, alpha, k).
+    pub search_model: SearchModel,
+    pub grid_lr: Vec<f32>,
+    pub grid_epochs: Vec<usize>,
+    pub grid_alpha: Vec<f32>,
+    pub grid_k: Vec<usize>,
+    pub n_splits: usize,
+    pub split: SplitChoice,
+    pub scoring: ScoreChoice,
 }
 
 impl Default for Params {
@@ -253,7 +542,16 @@ impl Default for Params {
             tol: 1e-6,
             alpha: 1.0,
             k: 5,
+            search_model: SearchModel::Ridge,
+            grid_lr: Vec::new(),
+            grid_epochs: Vec::new(),
+            grid_alpha: Vec::new(),
+            grid_k: Vec::new(),
+            n_splits: 5,
+            split: SplitChoice::Auto,
+            scoring: ScoreChoice::Auto,
         }
+        .with_preset(SearchModel::Ridge, Preset::Standard)
     }
 }
 
@@ -264,6 +562,57 @@ impl Params {
             // la log loss a des gradients plus petits que la MSE : un pas plus grand converge mieux
             BlockType::LogisticRegression => Params { lr: 0.1, ..Params::default() },
             _ => Params::default(),
+        }
+    }
+
+    /// Remplace le modèle cherché et ses valeurs à essayer par un jeu tout prêt.
+    pub fn with_preset(mut self, model: SearchModel, preset: Preset) -> Params {
+        let (lr, epochs, alpha, k) = preset.values(model);
+        self.search_model = model;
+        self.grid_lr = lr;
+        self.grid_epochs = epochs;
+        self.grid_alpha = alpha;
+        self.grid_k = k;
+        self
+    }
+
+    /// Nombre de combinaisons essayées par « Optimiser les paramètres ».
+    pub fn combinations(&self) -> usize {
+        combinations(self.search_model, self.grid_lr.len(), self.grid_epochs.len(), self.grid_alpha.len(), self.grid_k.len())
+    }
+
+    /// L'espace de recherche du moteur.
+    pub fn search_space(&self) -> SearchSpace {
+        match self.search_model {
+            SearchModel::Ridge => SearchSpace::MultipleLinearRegression {
+                lr: self.grid_lr.clone(),
+                epochs: self.grid_epochs.clone(),
+                alpha: self.grid_alpha.clone(),
+                tol: None,
+            },
+            SearchModel::Logistic => SearchSpace::LogisticRegression {
+                lr: self.grid_lr.clone(),
+                epochs: self.grid_epochs.clone(),
+                tol: None,
+            },
+            SearchModel::Knn => SearchSpace::KNearestNeighbors { k: self.grid_k.clone() },
+        }
+    }
+
+    /// Le modèle de « Validation croisée » : une seule valeur par réglage, les mêmes
+    /// que celles du bloc modèle correspondant.
+    pub fn fixed_space(&self) -> SearchSpace {
+        match self.search_model {
+            SearchModel::Ridge => SearchSpace::MultipleLinearRegression {
+                lr: vec![self.lr],
+                epochs: vec![self.epochs],
+                alpha: vec![self.alpha],
+                tol: self.tol(),
+            },
+            SearchModel::Logistic => {
+                SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], tol: self.tol() }
+            }
+            SearchModel::Knn => SearchSpace::KNearestNeighbors { k: vec![self.k] },
         }
     }
 
@@ -302,6 +651,20 @@ impl Params {
                 tol: self.tol(),
             },
             BlockType::KNearestNeighbors => BlockKind::KNearestNeighbors { k: self.k },
+            BlockType::GridSearch => BlockKind::GridSearch {
+                space: self.search_space(),
+                split: self.split.engine(),
+                n_splits: self.n_splits,
+                scoring: self.scoring.engine(),
+                seed: SEARCH_SEED,
+            },
+            BlockType::CrossValidate => BlockKind::CrossValidate {
+                space: self.fixed_space(),
+                split: self.split.engine(),
+                n_splits: self.n_splits,
+                scoring: self.scoring.engine(),
+                seed: SEARCH_SEED,
+            },
             BlockType::Evaluate => BlockKind::Evaluate,
         }
     }
@@ -319,13 +682,27 @@ pub struct Node {
 pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
         BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors => 2,
-        BlockType::MultipleRegression | BlockType::LogisticRegression => 3,
+        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::GridSearch | BlockType::CrossValidate => 3,
         BlockType::RidgeRegression => 4,
         _ => 1,
     }
 }
 
 impl Node {
+    /// Le type de modèle entraîné : celui choisi pour « Optimiser les paramètres » et
+    /// « Validation croisée », sinon le bloc lui-même.
+    pub fn model_kind(&self) -> BlockType {
+        match self.kind {
+            BlockType::GridSearch | BlockType::CrossValidate => self.params.search_model.kind(),
+            kind => kind,
+        }
+    }
+
+    /// Le bloc montre une ligne de progression pendant l'exécution.
+    pub fn shows_progress(&self) -> bool {
+        self.kind.is_iterative() || matches!(self.kind, BlockType::GridSearch | BlockType::CrossValidate)
+    }
+
     pub fn port_rows(&self) -> usize {
         self.kind.inputs().len().max(self.kind.outputs().len()).max(1)
     }
@@ -337,7 +714,7 @@ impl Node {
     pub fn size(&self) -> Size {
         let footer = FOOTER_PAD * 2.0 + footer_rows(self.kind) as f32 * FOOTER_ROW;
         // place pour la ligne « epoch … » pendant l'entraînement
-        let extra = if self.kind.is_iterative() { FOOTER_ROW + 4.0 } else { 0.0 };
+        let extra = if self.shows_progress() { FOOTER_ROW + 4.0 } else { 0.0 };
         Size::new(NODE_W, self.ports_bottom() - self.pos.y + footer + extra)
     }
 
@@ -410,6 +787,29 @@ impl Graph {
 
     pub fn kind(&self, id: usize) -> Option<BlockType> {
         self.node(id).map(|n| n.kind)
+    }
+
+    /// Le type de modèle entraîné par un bloc (voir `Node::model_kind`).
+    pub fn model_kind(&self, id: usize) -> Option<BlockType> {
+        self.node(id).map(Node::model_kind)
+    }
+
+    /// Le modèle est noté par un « Évaluer » qui lit des lignes mises de côté par
+    /// « Séparer » (x_test), directement ou après une préparation des colonnes.
+    pub fn evaluated_on_held_out(&self, model: usize) -> bool {
+        use ml::pipelines::block::{MODEL, X, X_TEST};
+        let Some(eval) = self.edges.iter().find(|e| e.from == model && e.from_port == MODEL) else { return false };
+        let mut link = self.input_link(eval.to, X);
+        while let Some(e) = link {
+            if e.from_port == X_TEST {
+                return true;
+            }
+            if !matches!(self.kind(e.from), Some(BlockType::Normalisation | BlockType::Impute)) {
+                return false;
+            }
+            link = self.input_link(e.from, X);
+        }
+        false
     }
 
     pub fn remove(&mut self, id: usize) {
@@ -611,6 +1011,29 @@ mod tests {
     }
 
     #[test]
+    fn cross_validate_sits_next_to_evaluate_and_gives_no_model() {
+        let k = BlockType::CrossValidate;
+        assert_eq!(BlockType::from_key("cross_validate"), Some(k));
+        assert_eq!(k.category(), BlockType::Evaluate.category());
+        assert!(!k.is_model() && k.trains());
+        assert_eq!(k.inputs().iter().map(|p| p.name).collect::<Vec<_>>(), vec![X, Y]);
+        assert!(k.outputs().iter().all(|p| p.ty == ValueType::Validation));
+        // aucun autre bloc n'a de port pour sa sortie
+        assert!(BlockType::ALL.iter().all(|b| b.inputs().iter().all(|p| p.ty != ValueType::Validation)));
+    }
+
+    #[test]
+    fn stratified_is_only_offered_to_classifiers() {
+        assert!(SplitChoice::Stratified.fits(true) && !SplitChoice::Stratified.fits(false));
+        for c in [true, false] {
+            assert_eq!(SplitChoice::for_task(c)[0], SplitChoice::Auto);
+            assert!(SplitChoice::KFold.fits(c));
+        }
+        assert_eq!(SplitChoice::Auto.label(true), "Automatique (stratifié)");
+        assert_eq!(SplitChoice::Auto.label(false), "Automatique (K-fold)");
+    }
+
+    #[test]
     fn one_hot_block_round_trips_through_its_key() {
         assert_eq!(BlockType::from_key("one_hot_encode"), Some(BlockType::OneHotEncode));
         assert_eq!(BlockType::OneHotEncode.category(), Category::Prep);
@@ -641,5 +1064,22 @@ mod tests {
         g.connect(b, DATASET, s, DATASET).unwrap();
         assert_eq!(g.edges.len(), 1);
         assert_eq!(g.input_link(s, DATASET).unwrap().from, b);
+    }
+
+    #[test]
+    fn held_out_rows_are_recognised_through_a_column_preparation() {
+        use ml::pipelines::block::{X_TEST, X_TRAIN};
+        let mut g = Graph::demo("x.csv".into(), "y".into());
+        let model = g.first(BlockType::is_model).unwrap();
+        let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        assert!(g.evaluated_on_held_out(model));
+        let norm = g.add(BlockType::Normalisation, Point::ORIGIN);
+        g.connect(split, X_TEST, norm, X).unwrap();
+        g.connect(norm, X, eval, X).unwrap();
+        assert!(g.evaluated_on_held_out(model));
+        // noté sur les lignes d'apprentissage : pas mises de côté
+        g.connect(split, X_TRAIN, eval, X).unwrap();
+        assert!(!g.evaluated_on_held_out(model));
     }
 }

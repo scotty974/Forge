@@ -422,11 +422,21 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             rows
         }
         BlockType::KNearestNeighbors => vec![("voisins".into(), p.k.to_string()), ("décision".into(), "vote".into())],
+        BlockType::GridSearch => vec![
+            ("modèle".into(), p.search_model.short().into()),
+            ("essais".into(), format!("{} × {} plis", fmt::int(p.combinations()), p.n_splits)),
+            ("mesure".into(), p.scoring.short().into()),
+        ],
+        BlockType::CrossValidate => vec![
+            ("modèle".into(), p.search_model.short().into()),
+            ("plis".into(), format!("{} · {}", p.n_splits, p.split.short())),
+            ("mesure".into(), p.scoring.short().into()),
+        ],
         BlockType::Evaluate => {
             let classifier = app
                 .graph
                 .input_link(node.id, ml::pipelines::block::MODEL)
-                .and_then(|e| app.graph.kind(e.from))
+                .and_then(|e| app.graph.model_kind(e.from))
                 .is_some_and(BlockType::is_classifier);
             vec![("mesures".into(), if classifier { "bonnes réponses".into() } else { "R², écart moyen".into() })]
         }
@@ -533,6 +543,40 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     }
     debug_assert!(footer_rows(node.kind) == footer(app, node).len());
 
+    // pendant la validation croisée : le pli en cours
+    if node.kind == BlockType::CrossValidate
+        && run == NodeRun::Running
+        && let Some(fold) = app.fold_progress(node.id)
+    {
+        y += 4.0;
+        frame.fill_text(label_text("validation", Point::new(p.x + 14.0, y), 12.0, style::COPPER));
+        frame.fill_text(Text {
+            align_x: alignment::Horizontal::Right.into(),
+            ..label_text(&fold, Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
+        });
+    }
+
+    // pendant la recherche : entraînement en cours sur le total, puis les passes du ré-entraînement
+    if node.kind == BlockType::GridSearch
+        && run == NodeRun::Running
+        && let Some(&(done, total)) = app.search_progress.get(&node.id)
+    {
+        y += 4.0;
+        let (label, value) = if done < total {
+            ("entraînement".to_string(), format!("{} / {}", fmt::int(done + 1), fmt::int(total)))
+        } else {
+            match app.live_losses.get(&node.id).filter(|l| !l.is_empty()) {
+                Some(l) => ("meilleur, passe".to_string(), fmt::int(l.len())),
+                None => ("meilleur".to_string(), "ré-entraînement".to_string()),
+            }
+        };
+        frame.fill_text(label_text(&label, Point::new(p.x + 14.0, y), 12.0, style::COPPER));
+        frame.fill_text(Text {
+            align_x: alignment::Horizontal::Right.into(),
+            ..label_text(&value, Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
+        });
+    }
+
     // pendant l'entraînement : passe et erreur en direct
     if node.kind.is_iterative() && run == NodeRun::Running {
         if let Some(losses) = app.live_losses.get(&node.id).filter(|l| !l.is_empty()) {
@@ -577,6 +621,15 @@ mod tests {
     fn exclude(app: &mut App, cols: &[&str]) {
         let load = app.graph.first(|k| k == BlockType::LoadCsv).unwrap();
         app.graph.node_mut(load).unwrap().params.excluded = cols.iter().map(|c| c.to_string()).collect();
+    }
+
+    #[test]
+    fn every_footer_has_the_number_of_rows_used_for_the_block_height() {
+        let mut app = App::init();
+        for kind in BlockType::ALL {
+            let id = app.graph.add(kind, Point::ORIGIN);
+            assert_eq!(footer(&app, app.graph.node(id).unwrap()).len(), footer_rows(kind), "{kind:?}");
+        }
     }
 
     #[test]
