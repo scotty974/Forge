@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "forge-studio"
 
 [dependencies]
+forge-server = { version = "0.1.0", path = "../server" }
 iced = { version = "0.14", features = ["canvas", "tokio", "advanced"] }
 ml = { version = "0.1.0", path = "../forge" }
 rfd = "0.18.0"

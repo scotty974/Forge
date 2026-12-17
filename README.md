@@ -195,6 +195,36 @@ target/release/forge run prix.forge --out models/prix.json
 - Scores go to standard output, progress and errors to standard error. Exit code: `0` success,
   `1` failure, `2` wrong command.
 
+### Serve predictions over HTTP
+
+`forge serve` loads a model file, from `forge run` or from **Exporter le modèle**, and answers other
+programs:
+
+```bash
+target/release/forge serve prix.modele.json             # http://127.0.0.1:8080
+
+curl http://127.0.0.1:8080/predict -d '{"surface_m2": 70, "chambres": 3, "distance_centre_km": 5,
+  "annee_construction": 1990, "etage": 2}'
+# {"target":"prix_k_euros","prediction":…}
+```
+
+| Route | Answer |
+|---|---|
+| `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a classifier |
+| `GET /model` | the model, its target and the columns to send, with the known values of text columns |
+| `GET /health` | `{"status":"ok"}` while the server runs |
+
+- Send the columns of the original CSV: encoding, filling and scaling are applied by the server. Extra
+  columns are ignored. `null` is an empty cell, accepted for a number only if the pipeline fills them.
+- Errors are JSON too, `{"error": "missing column « etage »"}`: `400` for invalid JSON, `422` for a row
+  that can't be used.
+- A text value never seen in training counts as empty, and the answer says so in `warnings`.
+- The model is read once: restart the server after training a new one.
+
+> [!WARNING]
+> By default only this computer can reach the server. `--host 0.0.0.0` opens it to the network, with no
+> password and no encryption: put it behind a reverse proxy that adds both.
+
 ### Keyboard shortcuts
 
 | Key | Action |
@@ -526,7 +556,7 @@ Forge/
 │   ├── build.rs              generates the icon, embeds it in the Windows .exe
 │   ├── assets/fonts/         Inter (bundled UI font)
 │   └── src/
-│       ├── bin/forge.rs · cli.rs   `forge run`: train a pipeline without the window
+│       ├── bin/forge.rs · cli.rs   `forge run` and `forge serve`, without the window
 │       ├── lib.rs            what the app and `forge` share
 │       ├── main.rs           app state, messages, update loop
 │       ├── views.rs          pages, library, inspector, results panels
@@ -539,6 +569,7 @@ Forge/
 │       ├── files.rs          recent CSVs & projects, neighbouring CSVs
 │       ├── style.rs · fmt.rs · icon.rs   look & feel, number formatting, app icon
 │       └── shots.rs          scripted screenshots (debug only)
+├── server/                   🌐 HTTP prediction API (crate `forge-server`, Axum)
 ├── python/                   🐍 scikit-learn twin pipeline
 │   ├── main.py
 │   ├── compare.py
@@ -598,6 +629,7 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] Compare several models on the same split
 - [x] Cross-validation and grid search
 - [x] Save a trained model with its preprocessing, and load it back from the library
+- [x] Train a `.forge` pipeline from the command line, and serve predictions over HTTP
 - [ ] Open an exported model in Forge Lab
 - [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)

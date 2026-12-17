@@ -1,8 +1,10 @@
 //! La commande `forge` : le pipeline dessiné dans Forge Lab, lancé par un planificateur
 //! ou une CI. Le bilan va sur la sortie standard, la progression et les erreurs sur la
-//! sortie d'erreur ; le code de retour dit si l'entraînement a réussi.
+//! sortie d'erreur ; le code de retour dit si l'entraînement a réussi. `forge serve` met
+//! ensuite le modèle à disposition des autres applications.
 
 use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use crate::graph::{BlockType, Graph};
@@ -11,13 +13,21 @@ use crate::{fmt, project};
 
 const USAGE: &str = "\
 Usage : forge run <pipeline.forge> [--out <modele.json>]
+        forge serve <modele.json> [--port <8080>] [--host <127.0.0.1>]
 
-Entraîne le pipeline et enregistre le modèle, sans ouvrir Forge Lab.
+run : entraîne le pipeline et enregistre le modèle, sans ouvrir Forge Lab.
 
   --out <modele.json>  fichier du modèle (par défaut : <pipeline>.modele.json, à côté du
                        pipeline). Un fichier existant est remplacé.
 
 Avec plusieurs modèles, chacun a son fichier : le nom du bloc est ajouté au nom choisi.
+
+serve : répond par HTTP aux demandes de prédiction, jusqu'à Ctrl+C.
+
+  --port <8080>        port à écouter.
+  --host <127.0.0.1>   adresse à écouter. Par défaut, cet ordinateur seulement ;
+                       0.0.0.0 ouvre aussi l'accès aux autres machines du réseau.
+
 Code de retour : 0 réussite, 1 échec, 2 commande incorrecte.";
 
 const FAILED: u8 = 1;
@@ -27,23 +37,22 @@ const BAD_USAGE: u8 = 2;
 enum Command {
     Help,
     Run { pipeline: PathBuf, out: PathBuf },
+    Serve { model: PathBuf, address: SocketAddr },
 }
 
 pub fn main(args: &[OsString]) -> u8 {
-    let (pipeline, out) = match parse(args) {
-        Ok(Command::Run { pipeline, out }) => (pipeline, out),
-        Ok(Command::Help) => {
-            println!("{USAGE}");
-            return 0;
-        }
+    let done = match parse(args) {
+        Ok(Command::Help) => Ok(USAGE.to_string()),
+        Ok(Command::Run { pipeline, out }) => run(&pipeline, &out, &|line| eprintln!("{line}")),
+        Ok(Command::Serve { model, address }) => serve(&model, address),
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
             return BAD_USAGE;
         }
     };
-    match run(&pipeline, &out, &|line| eprintln!("{line}")) {
-        Ok(summary) => {
-            println!("{summary}");
+    match done {
+        Ok(text) => {
+            println!("{text}");
             0
         }
         Err(e) => {
@@ -54,34 +63,68 @@ pub fn main(args: &[OsString]) -> u8 {
 }
 
 fn parse(args: &[OsString]) -> Result<Command, String> {
-    let is = |a: &OsString, names: &[&str]| names.iter().any(|n| a == n);
-    if args.is_empty() || args.iter().any(|a| is(a, &["--help", "-h", "help"])) {
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         return Ok(Command::Help);
     }
-    if args[0] != "run" {
-        return Err(format!("Commande « {} » inconnue.", args[0].to_string_lossy()));
+    let rest = &args[1..];
+    if args[0] == "run" {
+        let (pipeline, [out]) = read(rest, ["--out"])?;
+        let pipeline = pipeline.ok_or("Indiquez le pipeline à entraîner.")?;
+        let out = out.map_or_else(|| pipeline.with_extension("modele.json"), PathBuf::from);
+        // évite d'écraser le pipeline ou les données par une inversion d'arguments
+        if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            return Err(format!("« {} » : le fichier du modèle doit finir par .json.", out.display()));
+        }
+        Ok(Command::Run { pipeline, out })
+    } else if args[0] == "serve" {
+        let (model, [port, host]) = read(rest, ["--port", "--host"])?;
+        let model = model.ok_or("Indiquez le fichier du modèle à servir.")?;
+        let port = match port {
+            Some(p) => p.to_str().and_then(|p| p.parse().ok()).ok_or("« --port » attend un nombre entre 0 et 65535.")?,
+            None => 8080,
+        };
+        let host = match host {
+            Some(h) => h.to_str().and_then(|h| h.parse().ok()).ok_or("« --host » attend une adresse IP (ex. 127.0.0.1 ou 0.0.0.0).")?,
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        Ok(Command::Serve { model, address: SocketAddr::new(host, port) })
+    } else {
+        Err(format!("Commande « {} » inconnue.", args[0].to_string_lossy()))
     }
-    let (mut pipeline, mut out) = (None, None);
-    let mut rest = args[1..].iter();
+}
+
+/// Sépare le fichier et la valeur de chaque option de `names`.
+fn read<const N: usize>(args: &[OsString], names: [&str; N]) -> Result<(Option<PathBuf>, [Option<OsString>; N]), String> {
+    let mut file = None;
+    let mut values = [const { None }; N];
+    let mut rest = args.iter();
     while let Some(a) = rest.next() {
-        if a == "--out" {
-            let value = rest.next().ok_or("« --out » attend un nom de fichier.")?;
-            if out.replace(PathBuf::from(value)).is_some() {
-                return Err("« --out » est donné deux fois.".into());
+        if let Some(i) = names.iter().position(|n| a == n) {
+            let value = rest.next().ok_or_else(|| format!("« {} » attend une valeur.", names[i]))?;
+            if values[i].replace(value.clone()).is_some() {
+                return Err(format!("« {} » est donné deux fois.", names[i]));
             }
         } else if a.to_string_lossy().starts_with('-') {
             return Err(format!("Option « {} » inconnue.", a.to_string_lossy()));
-        } else if pipeline.replace(PathBuf::from(a)).is_some() {
-            return Err("Un seul pipeline à la fois.".into());
+        } else if file.replace(PathBuf::from(a)).is_some() {
+            return Err("Un seul fichier à la fois.".into());
         }
     }
-    let pipeline = pipeline.ok_or("Indiquez le pipeline à entraîner.")?;
-    let out = out.unwrap_or_else(|| pipeline.with_extension("modele.json"));
-    // évite d'écraser le pipeline ou les données par une inversion d'arguments
-    if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
-        return Err(format!("« {} » : le fichier du modèle doit finir par .json.", out.display()));
-    }
-    Ok(Command::Run { pipeline, out })
+    Ok((file, values))
+}
+
+/// Répond aux demandes de prédiction jusqu'à l'arrêt du serveur.
+fn serve(model: &Path, address: SocketAddr) -> Result<String, String> {
+    let served = forge_server::Served::load(model).map_err(|e| format!("{} : {e}", model.display()))?;
+    let name = served.name();
+    forge_server::serve(served, address, |open| {
+        println!("{name} : http://{open}/predict (Ctrl+C pour arrêter)");
+        if !open.ip().is_loopback() {
+            eprintln!("Attention : accessible depuis le réseau, sans mot de passe ni chiffrement.");
+        }
+    })
+    .map_err(|e| format!("écoute sur {address} impossible : {e}"))?;
+    Ok("Serveur arrêté.".into())
 }
 
 /// Entraîne `pipeline` et enregistre ses modèles ; renvoie le bilan à afficher.
@@ -213,6 +256,10 @@ mod tests {
         let run = |p: &str, o: &str| Command::Run { pipeline: p.into(), out: o.into() };
         assert_eq!(parse(&args(&["run", "a/prix.forge"])), Ok(run("a/prix.forge", "a/prix.modele.json")));
         assert_eq!(parse(&args(&["run", "--out", "m.json", "prix.forge"])), Ok(run("prix.forge", "m.json")));
+        let serve = |a: &str| Command::Serve { model: "m.json".into(), address: a.parse().unwrap() };
+        // sans option, seul cet ordinateur a accès au modèle
+        assert_eq!(parse(&args(&["serve", "m.json"])), Ok(serve("127.0.0.1:8080")));
+        assert_eq!(parse(&args(&["serve", "m.json", "--host", "0.0.0.0", "--port", "90"])), Ok(serve("0.0.0.0:90")));
         assert_eq!(parse(&[]), Ok(Command::Help));
         assert_eq!(parse(&args(&["run", "--help"])), Ok(Command::Help));
         for bad in [
@@ -224,6 +271,11 @@ mod tests {
             // le pipeline ou les données ne doivent pas être écrasés
             &["run", "a.forge", "--out", "a.forge"],
             &["run", "a.forge", "--out", "donnees.csv"],
+            &["run", "a.forge", "--port", "80"],
+            &["serve"],
+            &["serve", "m.json", "--port", "http"],
+            &["serve", "m.json", "--port", "70000"],
+            &["serve", "m.json", "--host", "monsite.fr"],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
@@ -246,6 +298,60 @@ mod tests {
         let first = std::fs::read_to_string(&out).unwrap();
         run(&file, &out, &|_| {}).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), first);
+    }
+
+    /// Le modèle enregistré puis servi répond comme Forge Lab, ligne par ligne.
+    #[test]
+    fn the_api_predicts_exactly_what_forge_lab_predicts() {
+        for kind in [BlockType::MultipleRegression, BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::RegressionTree] {
+            let (dir, _) = project(kind.key(), |_| {});
+            let csv = dir.join("villes.csv");
+            let villes = ["Paris", "Lyon", "Nantes"];
+            let line = |i: usize| {
+                let y = if kind.is_classifier() { usize::from(i % 20 + 4 * (i % 3) > 12) } else { 3 * (i % 20) + 10 * (i % 3) };
+                format!("{},{},{},{y}\n", i % 20, if i % 9 == 4 { String::new() } else { (i % 7).to_string() }, villes[i % 3])
+            };
+            std::fs::write(&csv, format!("a,b,ville,y\n{}", (0..60).map(line).collect::<String>())).unwrap();
+
+            let mut g = Graph::demo(csv.to_string_lossy().to_string(), "y".into());
+            let id = |g: &Graph, k: BlockType| g.first(|b| b == k).unwrap();
+            let (load, select, norm) = (id(&g, BlockType::LoadCsv), id(&g, BlockType::SelectTarget), id(&g, BlockType::Normalisation));
+            let encode = g.add(BlockType::OneHotEncode, Point::ORIGIN);
+            let fill = g.add(BlockType::Impute, Point::ORIGIN);
+            g.disconnect_input(select, "dataset");
+            g.disconnect_input(norm, "x");
+            g.connect(load, "dataset", encode, "dataset").unwrap();
+            g.connect(encode, "dataset", select, "dataset").unwrap();
+            g.connect(select, "x", fill, "x").unwrap();
+            g.connect(fill, "x", norm, "x").unwrap();
+            let model = g.first(BlockType::is_model).unwrap();
+            let n = g.node_mut(model).unwrap();
+            n.kind = kind;
+            (n.params.lr, n.params.epochs) = (0.05, 500);
+
+            let result = runner::run_with(&g, &Controls::default(), &|_| {}).unwrap();
+            let m = result.model(model).unwrap();
+            let file = ModelFile::from_json(&result.model_json(&g, model).unwrap()).unwrap();
+            let served = forge_server::Served::new(file).unwrap();
+            for (a, b, ville) in [(3.0, 5.0, "Paris"), (17.5, 0.25, "Lyon"), (9.0, 2.0, "Nantes")] {
+                let raw: Vec<f32> = m
+                    .features
+                    .iter()
+                    .map(|f| match f.as_str() {
+                        "a" => a,
+                        "b" => b,
+                        f => f32::from(u8::from(f == format!("ville_{ville}"))),
+                    })
+                    .collect();
+                let (status, body) = served.answer(serde_json::json!({ "a": a, "b": b, "ville": ville }).to_string().as_bytes());
+                assert_eq!(status.as_u16(), 200, "{body}");
+                let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+                // Forge Lab affiche la probabilité d'un classifieur
+                let api = answer[if kind.is_classifier() { "probability" } else { "prediction" }].as_f64().unwrap() as f32;
+                let lab = m.predict(&raw);
+                assert!((api - lab).abs() <= 1e-4 * lab.abs().max(1.0), "{kind:?} {ville} : API {api}, Forge Lab {lab}");
+            }
+        }
     }
 
     #[test]

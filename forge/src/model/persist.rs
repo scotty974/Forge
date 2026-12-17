@@ -113,7 +113,7 @@ impl SavedModel {
         }
     }
 
-    fn build(&self) -> Box<dyn Model> {
+    fn build(&self) -> Box<dyn Model + Send + Sync> {
         match self.clone() {
             SavedModel::SimpleLinearRegression { slope, intercept } => Box::new(LinearRegression::from_parts(slope, intercept)),
             SavedModel::MultipleLinearRegression { weights, bias } => Box::new(MultipleLinearRegression::from_parts(weights, bias)),
@@ -311,10 +311,11 @@ impl ModelFile {
     }
 }
 
-/// Un modèle relu : préparation déjà apprise, puis modèle.
+/// Un modèle relu : préparation déjà apprise, puis modèle. Il ne change plus, et peut
+/// donc répondre depuis plusieurs threads à la fois.
 pub struct LoadedModel {
     prep: Vec<SavedStep>,
-    model: Box<dyn Model>,
+    model: Box<dyn Model + Send + Sync>,
 }
 
 impl LoadedModel {
