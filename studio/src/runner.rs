@@ -17,7 +17,10 @@ use ml::model::evaluate::EvaluationReport;
 use ml::{
     classification::regression_logistic::LogisticRegression,
     input_treat::{dataset::Dataset, loader::load_csv},
-    metrics::error::r2::r2,
+    metrics::{
+        classification::confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+        error::r2::r2,
+    },
     model::{callback::Control, model::Model},
     pipelines::{
         block::{DATASET, MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
@@ -665,6 +668,11 @@ fn err(e: ml::error::error::ForgeError) -> String {
         ForgeError::TooManyCategories { column, count, max, .. } => format!(
             "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans l'onglet Données."
         ),
+        ForgeError::InvalidParameter { name: "class label", expected, .. } if expected == BINARY_LABEL_EXPECTED => {
+            "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
+                .to_string()
+        }
+        ForgeError::ConstantTarget { .. } => "La cible est constante dans les données notées (jeu de test ou pli de validation croisée) : le R² est indéfini. Agrandissez le jeu de test, réduisez le nombre de plis ou choisissez MAE.".to_string(),
         e => e.to_string(),
     }
 }
@@ -725,6 +733,11 @@ impl Extract<'_> {
         let x_train = self.input(gui, X)?.as_features().map_err(err)?;
         let y_train = self.input(gui, Y)?.as_target().map_err(err)?;
         let n_features = x_train.first().map_or(0, Vec::len);
+        // classifieurs binaires : une cible multi-classe fausserait le score
+        // d'entraînement (seuil 0.5) même sans bloc « Évaluer »
+        if node.kind.is_classifier() {
+            check_binary_labels("Studio::model", y_train).map_err(err)?;
+        }
 
         let (weights, bias) = if node.kind == BlockType::KNearestNeighbors {
             // pas de poids : le modèle compare aux lignes mémorisées
@@ -1428,5 +1441,102 @@ mod tests {
         assert_eq!(back.rows(), &[vec![1.0], vec![3.0]]);
         assert_eq!(back.text_columns().len(), 1);
         assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "Lyon"]);
+    }
+
+    // ---------- classification binaire uniquement ----------
+
+    const MULTICLASS_FR: &str =
+        "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge.";
+
+    #[test]
+    fn err_explains_non_binary_labels_in_french() {
+        use ml::error::error::ForgeError;
+        for context in ["confusion_matrix", "cross_validate", "GridSearch::fit", "Studio::model"] {
+            let e = err(ForgeError::InvalidParameter { context, name: "class label", value: 2.0, expected: BINARY_LABEL_EXPECTED });
+            assert_eq!(e, MULTICLASS_FR);
+        }
+        // l'erreur produite par la bibliothèque est bien reconnue
+        let lib = ml::metrics::classification::confusion_matrix::confusion_matrix(&[0.0, 1.0], &[2.0, 1.0]).unwrap_err();
+        assert_eq!(err(lib), MULTICLASS_FR);
+    }
+
+    #[test]
+    fn err_keeps_the_stratified_non_finite_label_message() {
+        use ml::error::error::ForgeError;
+        // même nom « class label » mais autre `expected` : message moteur inchangé
+        let make = || ForgeError::InvalidParameter {
+            context: "StratifiedKFold::split",
+            name: "class label",
+            value: f32::NAN,
+            expected: "a finite value",
+        };
+        let expected = make().to_string();
+        assert_eq!(err(make()), expected);
+        assert_ne!(err(make()), MULTICLASS_FR);
+        // une autre erreur InvalidParameter n'est pas touchée non plus
+        let other = ForgeError::InvalidParameter { context: "x", name: "lr", value: -1.0, expected: BINARY_LABEL_EXPECTED };
+        let text = other.to_string();
+        assert_eq!(err(other), text);
+    }
+
+    #[test]
+    fn err_explains_constant_target_in_french() {
+        let e = err(ml::error::error::ForgeError::ConstantTarget { context: "r2" });
+        assert_eq!(
+            e,
+            "La cible est constante dans les données notées (jeu de test ou pli de validation croisée) : le R² est indéfini. Agrandissez le jeu de test, réduisez le nombre de plis ou choisissez MAE."
+        );
+    }
+
+    /// y à 3 classes (0, 1, 2) selon a.
+    fn three_class_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..60 {
+            let a = (i % 30) as f32;
+            let b = (i % 7) as f32;
+            s.push_str(&format!("{a},{b},{}\n", i % 30 / 10));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn three_class_graph(name: &str, kind: BlockType, with_eval: bool) -> Graph {
+        let mut g = Graph::demo(three_class_csv(name), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(reg).unwrap();
+        n.kind = kind;
+        n.params.k = 3;
+        n.params.lr = 0.1;
+        n.params.epochs = 200;
+        n.params.early_stop = false;
+        if !with_eval {
+            let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+            g.remove(eval);
+            assert!(g.first(|k| k == BlockType::Evaluate).is_none());
+        }
+        g
+    }
+
+    #[test]
+    fn three_class_target_fails_with_a_french_message() {
+        for kind in [BlockType::KNearestNeighbors, BlockType::LogisticRegression] {
+            for with_eval in [true, false] {
+                let name = format!("forge_studio_three_class_{}_{with_eval}.csv", kind.key());
+                let g = three_class_graph(&name, kind, with_eval);
+                assert!(g.unconnected_inputs().is_empty());
+                let e = run_sync(g).err().unwrap_or_else(|| panic!("{kind:?} eval={with_eval} : erreur attendue"));
+                assert_eq!(e, MULTICLASS_FR, "{kind:?} eval={with_eval}");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_on_large_targets_still_evaluates() {
+        // y = 3a - 2b + 5 (bien au-delà de 0 / 1) : pas d'erreur d'étiquette
+        let g = demo("forge_studio_regression_large_y.csv");
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        let r = run_sync(g).unwrap();
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99);
     }
 }
