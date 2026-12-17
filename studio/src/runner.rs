@@ -20,6 +20,7 @@ use ml::{
     metrics::{
         classification::{
             confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+            distance::euclidian_distance,
             roc::RocCurve,
         },
         error::r2::r2,
@@ -400,18 +401,39 @@ pub struct Neighbors {
 }
 
 impl Neighbors {
+    /// Les k lignes les plus proches : leur numéro et leur distance, la plus proche d'abord.
+    fn nearest(&self, row: &[f32]) -> Vec<(usize, f32)> {
+        let mut d: Vec<(usize, f32)> = self.x.iter().map(|xi| euclidian_distance(row, xi)).enumerate().collect();
+        // tri stable, comme dans le moteur : à distance égale, la première ligne gagne
+        d.sort_by(|a, b| a.1.total_cmp(&b.1));
+        d.truncate(self.k.max(1));
+        d
+    }
+
     /// Part de « oui » parmi les k lignes les plus proches.
     pub fn vote(&self, row: &[f32]) -> f32 {
-        let mut d: Vec<(f32, f32)> = self
-            .x
-            .iter()
-            .zip(&self.y)
-            .map(|(xi, &yi)| (xi.iter().zip(row).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), yi))
-            .collect();
-        d.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let k = self.k.min(d.len()).max(1);
-        d.iter().take(k).filter(|(_, y)| *y >= 0.5).count() as f32 / k as f32
+        let near = self.nearest(row);
+        near.iter().filter(|(i, _)| self.y[*i] >= 0.5).count() as f32 / near.len().max(1) as f32
     }
+}
+
+/// Pourquoi un modèle répond ce qu'il répond pour une ligne.
+#[derive(Debug, Clone)]
+pub enum Why {
+    /// Régressions : une somme de contributions.
+    Sum(Explanation),
+    /// Plus proches voisins : les lignes qui ont voté, la plus proche d'abord.
+    Votes(Vec<Voter>),
+}
+
+/// Une ligne d'apprentissage qui a voté.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Voter {
+    pub yes: bool,
+    /// Distance, dans l'espace d'entrée du modèle (normalisé si besoin).
+    pub distance: f32,
+    /// Valeurs brutes, dans l'ordre des colonnes du modèle.
+    pub values: Vec<f32>,
 }
 
 impl ModelOut {
@@ -444,13 +466,26 @@ impl ModelOut {
             .collect()
     }
 
-    /// Ce que chaque colonne ajoute ou retire à la prédiction d'une ligne moyenne.
-    /// `None` pour les classifieurs : leur sortie n'est pas une somme de contributions.
-    pub fn explain(&self, raw: &[f32]) -> Option<Explanation> {
+    /// L'inverse de `scaled` : des valeurs du modèle aux valeurs du fichier.
+    fn unscaled(&self, row: &[f32]) -> Vec<f32> {
+        match &self.scaling {
+            Some((mean, std)) => row.iter().zip(mean).zip(std).map(|((v, m), s)| v * s + m).collect(),
+            None => row.to_vec(),
+        }
+    }
+
+    /// Pourquoi `predict` donne ce résultat. `None` pour la régression logistique :
+    /// sa probabilité n'est pas une somme de contributions.
+    pub fn explain(&self, raw: &[f32]) -> Option<Why> {
+        let row = self.scaled(raw);
+        if let Some(n) = &self.neighbors {
+            let voter = |(i, distance): (usize, f32)| Voter { yes: n.y[i] >= 0.5, distance, values: self.unscaled(&n.x[i]) };
+            return Some(Why::Votes(n.nearest(&row).into_iter().map(voter).collect()));
+        }
         if self.is_classifier() {
             return None;
         }
-        explain_linear(&self.weights, self.bias, &self.scaled(raw), &self.center).ok()
+        explain_linear(&self.weights, self.bias, &row, &self.center).ok().map(Why::Sum)
     }
 
     /// Prédiction à partir de valeurs brutes (non normalisées).
@@ -1417,7 +1452,7 @@ mod tests {
             let r = run_sync(g).unwrap();
             let m = r.model(reg).unwrap();
             assert_eq!(m.scaling.is_some(), scaled);
-            let e = m.explain(&[30.0, 1.0]).unwrap();
+            let Some(Why::Sum(e)) = m.explain(&[30.0, 1.0]) else { panic!("une régression s'explique par une somme") };
             assert!((e.total() - m.predict(&[30.0, 1.0])).abs() < 1e-2, "{e:?}");
             e
         };
@@ -1427,6 +1462,39 @@ mod tests {
             assert!((e.base - 57.8).abs() < 8.0, "{scaled} : {e:?}");
             assert!((e.contributions[0] - 31.5).abs() < 8.0, "{scaled} : {e:?}");
             assert!((e.contributions[1] - 3.8).abs() < 2.0, "{scaled} : {e:?}");
+        }
+    }
+
+    #[test]
+    fn knn_is_explained_by_the_rows_that_voted() {
+        for scaled in [true, false] {
+            let path = binary_csv(&format!("forge_studio_explain_knn_{scaled}.csv"));
+            let mut g = Graph::demo(path.clone(), "y".into());
+            let reg = g.first(BlockType::is_model).unwrap();
+            g.node_mut(reg).unwrap().kind = BlockType::KNearestNeighbors;
+            g.node_mut(reg).unwrap().params.k = 4;
+            if !scaled {
+                let id = |k| g.first(|b| b == k).unwrap();
+                let (norm, select, split) = (id(BlockType::Normalisation), id(BlockType::SelectTarget), id(BlockType::TrainTestSplit));
+                g.remove(norm);
+                g.connect(select, X, split, X).unwrap();
+            }
+            let r = run_sync(g).unwrap();
+            let m = r.model(reg).unwrap();
+            let file = load_csv(&path).unwrap();
+            for raw in [[5.0, 1.0], [17.0, 3.0], [35.0, 6.0]] {
+                let Some(Why::Votes(voters)) = m.explain(&raw) else { panic!("k-NN s'explique par ses voisins") };
+                assert_eq!(voters.len(), 4);
+                assert!(voters.is_sorted_by(|a, b| a.distance <= b.distance), "{voters:?}");
+                // les votants redonnent exactement la prédiction
+                assert_eq!(voters.iter().filter(|v| v.yes).count() as f32 / 4.0, m.predict(&raw));
+                // et ce sont de vraies lignes du fichier, avec leur vraie réponse
+                for v in &voters {
+                    let same = |r: &&Vec<f32>| (r[0] - v.values[0]).abs() < 1e-2 && (r[1] - v.values[1]).abs() < 1e-2;
+                    let row = file.rows().iter().find(same).unwrap_or_else(|| panic!("{v:?} absent du fichier"));
+                    assert_eq!(row[2] == 1.0, v.yes);
+                }
+            }
         }
     }
 
