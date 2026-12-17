@@ -16,16 +16,14 @@ use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
 use ml::{
     classification::regression_logistic::LogisticRegression,
-<<<<<<< HEAD
-    input_treat::loader::load_csv,
-    metrics::{classification::roc::RocCurve, error::r2::r2},
-=======
     input_treat::{dataset::Dataset, loader::load_csv},
     metrics::{
-        classification::confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+        classification::{
+            confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+            roc::RocCurve,
+        },
         error::r2::r2,
     },
->>>>>>> origin/dev
     model::{callback::Control, model::Model},
     model_selection::{
         cross_validation::CrossValidationReport,
