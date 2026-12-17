@@ -1,11 +1,14 @@
 //! Identité visuelle Forge Lab : palette, police et styles des widgets.
 //!
-//! Charte : noir, blanc, et un peu de cuivre. Le blanc domine, le cuivre est réservé
-//! à l'action principale et à la prédiction. Une seule famille (Inter), des coins
-//! arrondis partout (boutons en pilule, cartes à 12 px), pas d'ombre lourde.
+//! Un atelier sombre et dense, pour construire des pipelines : le plan de travail
+//! d'abord, des panneaux un ton au-dessus, et la couleur réservée au sens (famille d'un
+//! bloc, type de donnée d'un fil, action principale). Une seule famille de police, Inter.
 
 use iced::widget::{button, checkbox, container, pick_list, slider, text_input, toggler};
-use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
+use iced::{Background, Border, Color, Font, Theme, font};
+use ml::pipelines::value::ValueType;
+
+use crate::graph::Category;
 
 const fn rgb(hex: u32) -> Color {
     Color {
@@ -16,29 +19,63 @@ const fn rgb(hex: u32) -> Color {
     }
 }
 
-// ---------- palette de la charte ----------
-/// Surface : fond de page.
-pub const WHITE: Color = Color::WHITE;
-/// Surface douce : cartes, sections, piste des onglets.
-pub const SURFACE: Color = rgb(0xF5F5F7);
-/// Encre : texte, F du logo.
-pub const INK: Color = rgb(0x1D1D1F);
-/// Encre douce : texte secondaire.
-pub const MUTED: Color = rgb(0x6E6E73);
-/// Cuivre : bouton principal, L du logo, la prédiction.
-pub const COPPER: Color = rgb(0xB4572F);
-/// Cuivre doux : surligner une prédiction, l'élément actif.
-pub const COPPER_SOFT: Color = rgb(0xF6E9E2);
+// ---------- surfaces, du fond vers l'avant ----------
+/// Plan de travail, fond des pages et des champs de saisie.
+pub const CANVAS: Color = rgb(0x1A1C20);
+/// Panneaux, blocs et cartes.
+pub const PANEL: Color = rgb(0x24272C);
+/// Surface douce : cartes secondaires, survol.
+pub const SURFACE: Color = rgb(0x2E3238);
+/// Élément actif sur une surface douce.
+pub const HOVER: Color = rgb(0x3C4149);
 
-// ---------- neutres dérivés (filets, états) ----------
-/// Filets et bordures de cartes.
-pub const LINE: Color = rgb(0xE5E5EA);
-/// Fils au repos, ports libres, éléments inactifs.
-pub const FAINT: Color = rgb(0xC7C7CC);
+// ---------- texte et filets ----------
+/// Texte courant, et fond des actions fortes secondaires.
+pub const INK: Color = rgb(0xECEEF0);
+/// Texte secondaire.
+pub const MUTED: Color = rgb(0xA6ACB4);
+/// Texte posé sur une couleur vive ou sur l'encre claire.
+pub const ON_ACCENT: Color = rgb(0x17181A);
+/// Filets et bordures.
+pub const LINE: Color = rgb(0x383D45);
+/// Ports libres, éléments inactifs.
+pub const FAINT: Color = rgb(0x6E757F);
 /// Points de la grille du plan de travail.
-pub const DOT: Color = rgb(0xE3E3E8);
-/// Survol d'un élément sur fond doux.
-pub const HOVER: Color = rgb(0xEDEDF0);
+pub const DOT: Color = rgb(0x30343A);
+
+// ---------- accent ----------
+/// Cuivre : action principale, sélection, prédiction.
+pub const COPPER: Color = rgb(0xF0885C);
+/// Cuivre sombre : surligner une prédiction, l'élément actif.
+pub const COPPER_SOFT: Color = rgb(0x44312A);
+
+// ---------- couleurs de sens ----------
+const CYAN: Color = rgb(0x6FC3D6);
+const VIOLET: Color = rgb(0xB9A5EE);
+const PINK: Color = rgb(0xEE9DC0);
+const AMBER: Color = rgb(0xF0BE6A);
+const GREEN: Color = rgb(0x8FD3A0);
+
+/// Couleur d'une famille de blocs : en-tête, icône, mini-carte.
+pub fn category(c: Category) -> Color {
+    match c {
+        Category::Data => CYAN,
+        Category::Prep => VIOLET,
+        Category::Model => AMBER,
+        Category::Eval => GREEN,
+    }
+}
+
+/// Couleur du type de donnée qui passe dans un port ou un fil.
+pub fn value_type(t: ValueType) -> Color {
+    match t {
+        ValueType::Dataset => CYAN,
+        ValueType::Features => VIOLET,
+        ValueType::Target => PINK,
+        ValueType::Model => AMBER,
+        ValueType::Report | ValueType::Search | ValueType::Validation => GREEN,
+    }
+}
 
 // ---------- police : Inter, une seule famille ----------
 pub const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -56,7 +93,7 @@ pub fn theme() -> Theme {
     Theme::custom(
         "Forge Lab",
         iced::theme::Palette {
-            background: WHITE,
+            background: CANVAS,
             text: INK,
             primary: COPPER,
             success: INK,
@@ -67,11 +104,11 @@ pub fn theme() -> Theme {
 }
 
 // ---------- conteneurs ----------
-/// Carte blanche à filet fin, coins à 12 px.
+/// Carte à filet fin, coins à 10 px.
 pub fn card(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: LINE, width: 1.0, radius: 12.0.into() },
+        background: Some(PANEL.into()),
+        border: Border { color: LINE, width: 1.0, radius: 10.0.into() },
         ..Default::default()
     }
 }
@@ -79,8 +116,8 @@ pub fn card(_: &Theme) -> container::Style {
 /// Carte mise en avant (colonne cible, élément actif) : filet cuivre.
 pub fn accent_card(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: COPPER, width: 1.0, radius: 12.0.into() },
+        background: Some(PANEL.into()),
+        border: Border { color: COPPER, width: 1.0, radius: 10.0.into() },
         ..Default::default()
     }
 }
@@ -89,14 +126,15 @@ pub fn accent_card(_: &Theme) -> container::Style {
 pub fn soft_card(_: &Theme) -> container::Style {
     container::Style {
         background: Some(SURFACE.into()),
-        border: Border { radius: 12.0.into(), ..Default::default() },
+        border: Border { radius: 10.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
 
-pub fn white(_: &Theme) -> container::Style {
+/// Panneau : un ton au-dessus du plan de travail.
+pub fn panel(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(WHITE.into()),
+        background: Some(PANEL.into()),
         ..Default::default()
     }
 }
@@ -125,12 +163,12 @@ pub fn pill(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Message passager : pilule encre, texte blanc.
+/// Message passager : fond clair, texte sombre.
 pub fn toast(_: &Theme) -> container::Style {
     container::Style {
         background: Some(INK.into()),
-        text_color: Some(WHITE),
-        border: Border { radius: 999.0.into(), ..Default::default() },
+        text_color: Some(ON_ACCENT),
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -139,7 +177,7 @@ pub fn toast(_: &Theme) -> container::Style {
 pub fn banner(_: &Theme) -> container::Style {
     container::Style {
         background: Some(SURFACE.into()),
-        border: Border { radius: 12.0.into(), ..Default::default() },
+        border: Border { radius: 10.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -154,46 +192,46 @@ fn hovered(c: Color, status: button::Status) -> Color {
     }
 }
 
-/// Action principale : pilule cuivre (« Entraîner », « Reprendre »).
+/// Action principale : cuivre (« Entraîner », « Reprendre »).
 pub fn btn_primary(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(hovered(COPPER, status).into()),
-        text_color: WHITE,
-        border: Border { radius: 999.0.into(), ..Default::default() },
+        text_color: ON_ACCENT,
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
 
-/// Action principale pas encore possible : pilule grise (il reste des choses à régler).
+/// Action principale pas encore possible : grise (il reste des choses à régler).
 pub fn btn_muted(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(if status == button::Status::Hovered { HOVER } else { SURFACE }.into()),
         text_color: MUTED,
-        border: Border { radius: 999.0.into(), ..Default::default() },
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
 
-/// Action forte secondaire : pilule encre (« Appliquer », « Exporter »).
+/// Action forte secondaire : fond clair (« Appliquer », « Exporter »).
 pub fn btn_dark(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(hovered(INK, status).into()),
-        text_color: WHITE,
-        border: Border { radius: 999.0.into(), ..Default::default() },
+        text_color: ON_ACCENT,
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
 
-/// Pilule blanche à filet fin (« Plus tard », « Dupliquer », « Arrêter »).
+/// Bouton à filet fin (« Plus tard », « Dupliquer », « Arrêter »).
 pub fn btn_outline(_: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => SURFACE,
-        _ => WHITE,
+        button::Status::Hovered | button::Status::Pressed => Some(SURFACE.into()),
+        _ => None,
     };
     button::Style {
-        background: Some(bg.into()),
+        background: bg,
         text_color: if status == button::Status::Disabled { MUTED } else { INK },
-        border: Border { color: LINE, width: 1.0, radius: 999.0.into() },
+        border: Border { color: LINE, width: 1.0, radius: 8.0.into() },
         ..Default::default()
     }
 }
@@ -229,7 +267,7 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
         _ => LINE,
     };
     text_input::Style {
-        background: Background::Color(WHITE),
+        background: Background::Color(CANVAS),
         border: Border { color: border, width: 1.0, radius: 10.0.into() },
         icon: MUTED,
         placeholder: FAINT,
@@ -245,8 +283,8 @@ pub fn check(_: &Theme, status: checkbox::Status) -> checkbox::Style {
         | checkbox::Status::Disabled { is_checked } => is_checked,
     };
     checkbox::Style {
-        background: Background::Color(if checked { COPPER } else { WHITE }),
-        icon_color: WHITE,
+        background: Background::Color(if checked { COPPER } else { CANVAS }),
+        icon_color: ON_ACCENT,
         border: Border {
             color: if checked { COPPER } else { FAINT },
             width: 1.5,
@@ -265,7 +303,7 @@ pub fn range(_: &Theme, _: slider::Status) -> slider::Style {
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius: 8.0 },
-            background: WHITE.into(),
+            background: PANEL.into(),
             border_width: 1.5,
             border_color: INK,
         },
@@ -282,7 +320,7 @@ pub fn select(_: &Theme, status: pick_list::Status) -> pick_list::Style {
         text_color: INK,
         placeholder_color: MUTED,
         handle_color: MUTED,
-        background: Background::Color(WHITE),
+        background: Background::Color(CANVAS),
         border: Border { color: border, width: 1.0, radius: 10.0.into() },
     }
 }
@@ -295,7 +333,7 @@ pub fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
         background: Background::Color(if on { COPPER } else { FAINT }),
         background_border_width: 0.0,
         background_border_color: Color::TRANSPARENT,
-        foreground: Background::Color(WHITE),
+        foreground: Background::Color(if on { ON_ACCENT } else { INK }),
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
         text_color: Some(INK),
@@ -304,17 +342,12 @@ pub fn switch(_: &Theme, status: toggler::Status) -> toggler::Style {
     }
 }
 
-/// Onglets « Éditeur / Résultats / Données » : une pilule blanche sur piste douce.
+/// Choix exclusif : l'option active ressort sur une piste douce.
 pub fn segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
-        background: if active { Some(WHITE.into()) } else { None },
+        background: if active { Some(HOVER.into()) } else { None },
         text_color: if active || status == button::Status::Hovered { INK } else { MUTED },
-        border: Border { radius: 999.0.into(), ..Default::default() },
-        shadow: if active {
-            Shadow { color: Color { a: 0.06, ..INK }, offset: Vector::new(0.0, 1.0), blur_radius: 2.0 }
-        } else {
-            Shadow::default()
-        },
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -322,7 +355,7 @@ pub fn segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
 pub fn segment_track(_: &Theme) -> container::Style {
     container::Style {
         background: Some(SURFACE.into()),
-        border: Border { radius: 999.0.into(), ..Default::default() },
+        border: Border { radius: 8.0.into(), ..Default::default() },
         ..Default::default()
     }
 }
@@ -339,12 +372,22 @@ pub fn kbd_light(_: &Theme) -> container::Style {
 pub fn search(_: &Theme, status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
-        background: Background::Color(if focused { WHITE } else { SURFACE }),
+        background: Background::Color(if focused { CANVAS } else { SURFACE }),
         border: Border { color: if focused { INK } else { Color::TRANSPARENT }, width: 1.0, radius: 10.0.into() },
         icon: MUTED,
         placeholder: MUTED,
         value: INK,
         selection: COPPER_SOFT,
+    }
+}
+
+/// Onglet de la barre de gauche.
+pub fn rail(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: if active { Some(SURFACE.into()) } else { None },
+        text_color: if active || status == button::Status::Hovered { INK } else { MUTED },
+        border: Border { radius: 8.0.into(), ..Default::default() },
+        ..Default::default()
     }
 }
 
@@ -364,20 +407,20 @@ pub fn library_item(picked: bool, hovered: bool) -> container::Style {
     }
 }
 
-/// Mini-carte : carte blanche discrète.
+/// Mini-carte.
 pub fn minimap(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: LINE, width: 1.0, radius: 12.0.into() },
+        background: Some(PANEL.into()),
+        border: Border { color: LINE, width: 1.0, radius: 10.0.into() },
         ..Default::default()
     }
 }
 
-/// Barre de zoom et autres outils flottants : pilule blanche.
+/// Barre de zoom et autres outils flottants.
 pub fn floating(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: LINE, width: 1.0, radius: 999.0.into() },
+        background: Some(PANEL.into()),
+        border: Border { color: LINE, width: 1.0, radius: 8.0.into() },
         ..Default::default()
     }
 }

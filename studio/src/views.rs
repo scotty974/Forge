@@ -1,9 +1,8 @@
 //! Toutes les vues : barre du haut, éditeur (bibliothèque, plan de travail,
 //! inspecteur), pages Résultats et Données, barre d'état.
 //!
-//! Charte Forge Lab : blanc qui domine, encre pour le texte, cuivre pour l'action
-//! principale et la prédiction. Des mots simples : « passes », « erreur »,
-//! « vitesse d'apprentissage » plutôt que « epochs », « loss », « learning rate ».
+//! Pour des personnes du métier : les termes d'usage (epochs, loss, learning rate,
+//! alpha, test size), les mesures d'abord, les phrases en complément.
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
@@ -98,6 +97,9 @@ fn in_sentence(name: &str) -> String {
 }
 
 fn cell(v: f32) -> String {
+    if !v.is_finite() {
+        return "—".into();
+    }
     if v.fract() == 0.0 && v.abs() < 1e7 {
         format!("{v:.0}")
     } else {
@@ -158,8 +160,8 @@ enum Pill {
 
 fn pill_style(kind: Pill) -> (Color, fn(&iced::Theme, button::Status) -> button::Style) {
     match kind {
-        Pill::Primary => (style::WHITE, style::btn_primary),
-        Pill::Dark => (style::WHITE, style::btn_dark),
+        Pill::Primary => (style::ON_ACCENT, style::btn_primary),
+        Pill::Dark => (style::ON_ACCENT, style::btn_dark),
         Pill::Outline => (style::INK, style::btn_outline),
     }
 }
@@ -191,8 +193,15 @@ pub fn view(app: &App) -> El<'_> {
         Page::Editeur => editor_page(app),
         Page::Resultats => results_page(app),
         Page::Donnees => data_page(app),
+        Page::Essais => runs_page(app),
     };
-    let main = column![header(app), hline(), container(body).height(Fill), hline(), status_bar(app)];
+    let main = column![
+        container(header(app)).style(style::panel),
+        hline(),
+        row![container(rail(app)).height(Fill).style(style::panel), vline(), container(body).width(Fill).height(Fill)].height(Fill),
+        hline(),
+        container(status_bar(app)).style(style::panel),
+    ];
     let main: El = if app.drop_hover {
         stack![
             main,
@@ -215,7 +224,7 @@ pub fn view(app: &App) -> El<'_> {
                 }),
             )
             .center(Fill)
-            .style(|_| container::Style { background: Some(Color { a: 0.94, ..style::WHITE }.into()), ..Default::default() }),
+            .style(|_| container::Style { background: Some(Color { a: 0.94, ..style::CANVAS }.into()), ..Default::default() }),
         ]
         .into()
     } else {
@@ -229,8 +238,8 @@ pub fn view(app: &App) -> El<'_> {
             if is_error {
                 line = line.push(dot(style::COPPER, 8.0));
             }
-            line = line.push(text(msg.as_str()).size(14).color(style::WHITE)).push(
-                button(text("×").size(17).color(style::WHITE))
+            line = line.push(text(msg.as_str()).size(14).color(style::ON_ACCENT)).push(
+                button(text("×").size(17).color(style::ON_ACCENT))
                     .padding([0, 6])
                     .style(|_, _| button::Style::default())
                     .on_press(Message::DismissToast),
@@ -246,25 +255,49 @@ pub fn view(app: &App) -> El<'_> {
     }
 }
 
+/// La barre de gauche : les quatre pages de l'atelier.
+fn rail(app: &App) -> El<'_> {
+    let tab = |label: &'static str, icon: BlockType, page: Page| {
+        let on = app.page == page;
+        button(
+            column![canvas(Icon(icon, on)).width(26).height(26), text(label).size(12)].spacing(5).align_x(Alignment::Center).width(Fill),
+        )
+        .width(76)
+        .padding([9, 0])
+        .style(style::rail(on))
+        .on_press(Message::Nav(page))
+    };
+    column![
+        tab("Pipeline", BlockType::TrainTestSplit, Page::Editeur),
+        tab("Données", BlockType::LoadCsv, Page::Donnees),
+        tab("Résultats", BlockType::Evaluate, Page::Resultats),
+        tab("Essais", BlockType::GridSearch, Page::Essais),
+    ]
+    .spacing(4)
+    .padding([10, 6])
+    .into()
+}
+
+/// Un nom raccourci pour tenir sur une ligne.
+fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.into();
+    }
+    let start: String = name.chars().take(max - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
 fn header(app: &App) -> El<'_> {
     let brand = row![
         canvas(Logo).width(22).height(22),
         text("Forge Lab").size(16).font(BOLD),
-        Space::new().width(10),
-        text("Projets").size(14).color(style::MUTED),
-        text("/").size(14).color(style::FAINT),
-        text(app.project_name()).size(14).font(BOLD),
+        container(Space::new()).width(1).height(18).style(style::fill(style::LINE)),
+        text(short_name(&app.project_name(), 40)).size(14).font(BOLD).wrapping(text::Wrapping::None),
         text(if app.unsaved { "•" } else { "" }).size(14).color(style::COPPER),
+        project_actions(app),
     ]
-    .spacing(8)
+    .spacing(10)
     .align_y(Alignment::Center);
-
-    let tab = |label: &'static str, page: Page| {
-        button(text(label).size(14)).padding([6, 18]).style(style::segment(app.page == page)).on_press(Message::Nav(page))
-    };
-    let tabs = container(row![tab("Éditeur", Page::Editeur), tab("Résultats", Page::Resultats), tab("Données", Page::Donnees)].spacing(2))
-        .padding(4)
-        .style(style::segment_track);
 
     let (label, color) = app.status();
     let mut status = row![].spacing(8).align_y(Alignment::Center);
@@ -282,13 +315,13 @@ fn header(app: &App) -> El<'_> {
         let pause = if app.paused {
             pill("Reprendre", Pill::Primary).on_press(Message::TogglePause)
         } else {
-            pill("Mettre en pause", Pill::Outline).on_press(Message::TogglePause)
+            pill("Pause", Pill::Outline).on_press(Message::TogglePause)
         };
         row![pause, stop].spacing(8).into()
     } else {
         // reste cliquable même s'il manque quelque chose : le message dit quoi régler
         let ready = app.issues().is_empty();
-        let fg = if ready { style::WHITE } else { style::MUTED };
+        let fg = if ready { style::ON_ACCENT } else { style::MUTED };
         button(
             row![canvas(Play).width(8).height(9), text("Entraîner").size(14).font(BOLD).color(fg)].spacing(8).align_y(Alignment::Center),
         )
@@ -300,23 +333,22 @@ fn header(app: &App) -> El<'_> {
 
     row![
         container(brand).width(Fill),
-        tabs,
         container(
-            row![project_actions(app), container(Space::new()).width(1).height(18).style(style::fill(style::LINE)), status, actions]
+            row![status, actions]
                 .spacing(14)
                 .align_y(Alignment::Center),
         )
         .width(Fill)
         .align_x(Horizontal::Right),
     ]
-    .padding([10, 20])
+    .padding([8, 16])
     .align_y(Alignment::Center)
     .into()
 }
 
 /// Ouvrir, Enregistrer, Enregistrer sous : le projet en fichier `.forge`.
 fn project_actions(app: &App) -> El<'_> {
-    let action = |label: &'static str, msg: Option<Message>| button(text(label).size(13)).padding([5, 9]).style(style::btn_ghost).on_press_maybe(msg);
+    let action = |label: &'static str, msg: Option<Message>| button(text(label).size(13).wrapping(text::Wrapping::None)).padding([5, 7]).style(style::btn_ghost).on_press_maybe(msg);
     row![
         action("Ouvrir", (!app.is_running()).then_some(Message::OpenProject(None))),
         action("Enregistrer", Some(Message::SaveProject)),
@@ -374,14 +406,14 @@ fn status_bar(app: &App) -> El<'_> {
 fn editor_page(app: &App) -> El<'_> {
     let mut center = column![canvas_area(app)];
     if app.run_panel {
-        center = center.push(hline()).push(run_panel(app));
+        center = center.push(hline()).push(container(run_panel(app)).style(style::panel));
     }
     row![
-        library(app),
+        container(library(app)).height(Fill).style(style::panel),
         vline(),
         container(center).width(Fill).height(Fill),
         vline(),
-        container(inspector(app)).width(320).height(Fill).style(style::white),
+        container(inspector(app)).width(320).height(Fill).style(style::panel),
     ]
     .into()
 }
@@ -432,33 +464,54 @@ fn library(app: &App) -> El<'_> {
         top = top.push(text(format!("{count} résultat{}", if count > 1 { "s" } else { "" })).size(12).color(style::MUTED));
     }
     column![
-        scrollable(container(column![top, list]).padding([16, 14])).height(Fill),
+        scrollable(container(column![top, list]).padding([16, 14]))
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+            .height(Fill),
         container(text("Glissez un bloc sur le plan de travail, puis reliez ses points.").size(13).color(style::MUTED)).padding([16, 18]),
     ]
     .width(240)
     .into()
 }
 
+/// Plan de travail vide : partir d'un fichier, en un clic.
+fn start_card(app: &App) -> El<'_> {
+    let mut col = column![
+        text("Commencez par vos données").size(22).font(BOLD),
+        muted("Choisissez un fichier, puis la colonne à prédire.").size(15),
+        muted("Forge Lab construit et entraîne le modèle.").size(15),
+        gap(8.0),
+        row![
+            pill("Choisir un fichier CSV", Pill::Primary).on_press(Message::OpenCsv),
+            pill("Essayer avec un exemple", Pill::Outline).on_press(Message::OpenExample),
+        ]
+        .spacing(10),
+        gap(2.0),
+        text("Vous pouvez aussi déposer le fichier sur la fenêtre.").size(13).color(style::MUTED),
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center);
+    if !app.recent.is_empty() {
+        col = col.push(gap(14.0)).push(field("Fichiers récents"));
+        for path in app.recent.iter().take(3) {
+            let line = row![
+                text(short_name(&crate::files::file_name(path), 32)).size(14).width(Fill),
+                text(short_name(&crate::files::folder_name(path), 18)).size(12).color(style::MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            col = col.push(button(line).width(360).padding([7, 12]).style(style::btn_ghost).on_press(Message::FileDropped(path.into())));
+        }
+    }
+    col.push(gap(10.0))
+        .push(text("Le fichier est lu sur cet ordinateur. Rien n'est envoyé sur Internet.").size(12).color(style::MUTED))
+        .into()
+}
+
 fn canvas_area(app: &App) -> El<'_> {
     let mut layers: Vec<El> = vec![canvas(Editor { app }).width(Fill).height(Fill).into()];
 
     if app.graph.nodes.is_empty() && app.placing.is_none() {
-        layers.push(
-            container(
-                column![
-                    text("Commencez par vos données").size(22).font(BOLD),
-                    gap(2.0),
-                    muted("Glissez « Charger CSV » depuis la liste de gauche,").size(15),
-                    muted("ou déposez directement un fichier CSV sur la fenêtre.").size(15),
-                    gap(6.0),
-                    text("Le fichier est lu sur cet ordinateur. Rien n'est envoyé sur Internet.").size(12).color(style::MUTED),
-                ]
-                .spacing(6)
-                .align_x(Alignment::Center),
-            )
-            .center(Fill)
-            .into(),
-        );
+        layers.push(container(start_card(app)).center(Fill).into());
     }
 
     let zoom_btn = |label: &'static str, msg: Message| button(text(label).size(15)).padding([2, 10]).style(style::btn_ghost).on_press(msg);
@@ -487,7 +540,26 @@ fn canvas_area(app: &App) -> El<'_> {
     // « 2 choses à régler avant d'entraîner », comme dans la maquette 08
     let mut overlay = column![].spacing(12);
     let issues = app.issues();
-    if !app.graph.nodes.is_empty() && !issues.is_empty() && !app.is_running() {
+    if app.guiding() {
+        overlay = overlay.push(
+            container(
+                row![
+                    column![
+                        field("Votre fichier est chargé"),
+                        text("Dites ce que vous voulez prédire : les autres blocs seront ajoutés et reliés pour vous.").size(13).color(style::MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    pill("Choisir quoi prédire", Pill::Primary).on_press(Message::Nav(Page::Donnees)),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 16])
+            .width(Fill)
+            .style(style::banner),
+        );
+    } else if !app.graph.nodes.is_empty() && !issues.is_empty() && !app.is_running() {
         let n = issues.len();
         let title = if n > 1 { format!("{n} points à corriger avant l'entraînement") } else { "1 point à corriger avant l'entraînement".into() };
         let detail = issues.iter().take(3).cloned().collect::<Vec<_>>().join(" · ") + if n > 3 { " …" } else { "" };
@@ -521,13 +593,13 @@ fn run_panel(app: &App) -> El<'_> {
     let summary = match (searching, losses.last()) {
         _ if validating.is_some() => format!("validation croisée : {}", validating.as_deref().unwrap_or_default()),
         (Some((done, total)), _) => format!("recherche : entraînement {} / {}", fmt::int(done + 1), fmt::int(*total)),
-        (None, Some(l)) => format!("passe {} · erreur {}", fmt::int(n), fmt::num(*l, digits)),
+        (None, Some(l)) => format!("epoch {} · loss {}", fmt::int(n), fmt::num(*l, digits)),
         (None, None) => String::new(),
     };
 
     let mut head = row![
-        text(if only_folds { "Validation croisée" } else { "Erreur du modèle" }).size(14).font(BOLD),
-        text(if only_folds { "chaque pli est noté par un modèle entraîné sur les autres" } else { "plus la valeur est basse, meilleur est le modèle" })
+        text(if only_folds { "Validation croisée" } else { "Loss" }).size(14).font(BOLD),
+        text(if only_folds { "chaque pli est noté par un modèle entraîné sur les autres" } else { "échelle log, plus bas est meilleur" })
             .size(12)
             .color(style::MUTED),
         fill_x(),
@@ -652,14 +724,14 @@ fn link_inspector(app: &App, w: crate::Wiring) -> El<'_> {
                 body = body.push(kv(label, text(icon).size(15).font(BOLD).color(color)));
             }
         }
-        None => body = body.push(muted(format!("Les points compatibles avec « {} » s'affichent en cuivre ; les autres sont grisés.", w.ty.name()))),
+        None => body = body.push(muted(format!("Les points compatibles avec « {} » restent en couleur ; les autres sont grisés.", w.ty.name()))),
     }
     panel(
         "Lien",
         "Nouveau lien".into(),
         "en cours".into(),
         body.into(),
-        Some(text("Relâchez sur un point cuivre pour créer le lien. Échap pour annuler.").size(13).color(style::MUTED).into()),
+        Some(text("Relâchez sur un point compatible pour créer le lien. Échap pour annuler.").size(13).color(style::MUTED).into()),
     )
 }
 
@@ -737,13 +809,13 @@ fn run_inspector(app: &App) -> El<'_> {
         }
         _ => column![
             row![
-                mini_card("Passes", fmt::int(losses.len())),
-                mini_card("Erreur", losses.last().map_or("—".into(), |l| fmt::num(*l, digits))),
+                mini_card("Epochs", fmt::int(losses.len())),
+                mini_card("Loss", losses.last().map_or("—".into(), |l| fmt::num(*l, digits))),
             ]
             .spacing(10),
             gap(4.0),
             match (max, model.map(|m| m.kind)) {
-                (Some(m), _) => text(format!("sur {} passes au maximum", fmt::int(m))).size(12).color(style::MUTED),
+                (Some(m), _) => text(format!("sur {} epochs au maximum", fmt::int(m))).size(12).color(style::MUTED),
                 (None, Some(BlockType::GridSearch)) => text(match (searching, model.map(|m| app.node_run(m.id))) {
                     (Some(_), _) => "ré-entraînement du meilleur réglage",
                     (None, Some(NodeRun::Done)) => "recherche terminée",
@@ -751,7 +823,7 @@ fn run_inspector(app: &App) -> El<'_> {
                 })
                 .size(12)
                 .color(style::MUTED),
-                (None, _) => text("calcul direct, sans passes").size(12).color(style::MUTED),
+                (None, _) => text("calcul direct, sans epochs").size(12).color(style::MUTED),
             },
         ],
     }
@@ -856,17 +928,17 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
         BlockType::Normalisation => vec![("Méthode", "standard".into())],
         BlockType::SimpleRegression => vec![("Méthode", "calcul direct".into())],
         BlockType::MultipleRegression | BlockType::LogisticRegression => vec![
-            ("Vitesse d'apprentissage", fmt::short(d.lr)),
-            ("Passes maximum", fmt::int(d.epochs)),
-            ("Arrêt automatique", "non".into()),
+            ("Learning rate", fmt::short(d.lr)),
+            ("Epochs max", fmt::int(d.epochs)),
+            ("Early stopping", "non".into()),
         ],
         BlockType::RidgeRegression => vec![
-            ("Vitesse d'apprentissage", fmt::short(d.lr)),
-            ("Passes maximum", fmt::int(d.epochs)),
-            ("Arrêt automatique", "non".into()),
-            ("Pénalité", fmt::short(d.alpha)),
+            ("Learning rate", fmt::short(d.lr)),
+            ("Epochs max", fmt::int(d.epochs)),
+            ("Early stopping", "non".into()),
+            ("Alpha (L2)", fmt::short(d.alpha)),
         ],
-        BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
+        BlockType::KNearestNeighbors => vec![("Voisins (k)", d.k.to_string()), ("Décision", "vote majoritaire".into())],
         BlockType::RegressionTree | BlockType::ClassificationTree => vec![
             ("Profondeur maximale", d.max_depth.to_string()),
             ("Découpe un groupe dès", format!("{} lignes", d.min_split)),
@@ -911,20 +983,20 @@ fn preview_inspector<'a>(kind: BlockType) -> El<'a> {
 fn training_sentence(m: &ModelOut) -> String {
     match m.stop {
         crate::runner::StopReason::Tolerance => {
-            format!("Terminé après {} passes : le modèle ne progressait plus, l'entraînement s'est arrêté automatiquement.", fmt::int(m.epochs))
+            format!("Terminé après {} epochs : le modèle ne progressait plus, l'entraînement s'est arrêté automatiquement.", fmt::int(m.epochs))
         }
         crate::runner::StopReason::MaxEpochs => {
-            format!("Terminé après les {} passes prévues. Le modèle aurait peut-être pu progresser encore.", fmt::int(m.epochs))
+            format!("Terminé après les {} epochs prévues. Le modèle aurait peut-être pu progresser encore.", fmt::int(m.epochs))
         }
-        crate::runner::StopReason::Manual => format!("Arrêté manuellement après {} passes.", fmt::int(m.epochs)),
+        crate::runner::StopReason::Manual => format!("Arrêté manuellement après {} epochs.", fmt::int(m.epochs)),
         crate::runner::StopReason::Direct => match (&m.neighbors, &m.tree) {
-            (_, Some(t)) => format!("Construit sans passes. {}", tree_sentence(t)),
+            (_, Some(t)) => format!("Construit sans epochs. {}", tree_sentence(t)),
             (Some(n), _) => format!(
-                "{} lignes mémorisées, sans passes : chaque prédiction suit le vote des {} plus proches.",
+                "{} lignes mémorisées, sans epochs : chaque prédiction suit le vote des {} plus proches.",
                 fmt::int(n.y.len()),
                 n.k
             ),
-            _ => "Calcul direct, sans passes.".into(),
+            _ => "Calcul direct, sans epochs.".into(),
         },
     }
 }
@@ -958,6 +1030,7 @@ pub(crate) fn one_hot_sentence(columns: usize, added: usize, skipped: usize) -> 
 /// « Le modèle explique 98,6 % des différences. »
 fn score_sentence(metrics: &Metrics) -> String {
     match *metrics {
+        Metrics::Regression { r2, .. } if r2 < 0.0 => "Le modèle fait moins bien que prédire toujours la moyenne.".into(),
         Metrics::Regression { r2, .. } => format!("Le modèle explique {} des différences.", pct(r2)),
         Metrics::Classification { accuracy, .. } => format!("Le modèle prédit correctement {} des cas.", pct(accuracy)),
     }
@@ -1012,7 +1085,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             body = body
                 .push(gap(6.0))
                 .push(muted("Astuce : glissez un fichier CSV sur la fenêtre pour le charger directement."))
-                .push(muted("Les colonnes à exclure se sélectionnent dans l'onglet Données."));
+                .push(muted("Les colonnes à exclure se sélectionnent dans la page Données."));
         }
         BlockType::SelectTarget => {
             let headers = app.headers_for(node.id);
@@ -1051,7 +1124,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 }))
                 .push(gap(4.0))
                 .push(
-                    container(text("Placez ce bloc juste après « Choisir la cible » et avant « Normaliser » : une case vide rendrait toute la colonne inutilisable. Une colonne entièrement vide doit être exclue dans l'onglet Données.").size(13))
+                    container(text("Placez ce bloc juste après « Choisir la cible » et avant « Normaliser » : une case vide rendrait toute la colonne inutilisable. Une colonne entièrement vide doit être exclue dans la page Données.").size(13))
                         .padding([12, 14])
                         .width(Fill)
                         .style(style::soft_card),
@@ -1070,12 +1143,12 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
             body = training_settings(d, node.kind == BlockType::RidgeRegression, body);
             let hint = match (node.kind.is_classifier(), normalized) {
-                (false, true) => "Les colonnes sont à la même échelle : une vitesse comprise entre 0,001 et 0,05 est recommandée.",
+                (false, true) => "Les colonnes sont à la même échelle : un learning rate entre 0,001 et 0,05 est recommandé.",
                 (false, false) => {
-                    "Les colonnes ne sont pas à la même échelle : conservez une vitesse faible (0,001 ou moins) ou ajoutez « Normaliser » en amont."
+                    "Les colonnes ne sont pas à la même échelle : gardez un learning rate faible (0,001 ou moins) ou ajoutez « Normaliser » en amont."
                 }
                 (true, true) => {
-                    "Les colonnes sont à la même échelle : une vitesse comprise entre 0,05 et 0,5 est recommandée. La colonne à prédire doit valoir 0 ou 1."
+                    "Les colonnes sont à la même échelle : un learning rate entre 0,05 et 0,5 est recommandé. La colonne à prédire doit valoir 0 ou 1."
                 }
                 (true, false) => "Ajoutez « Normaliser » en amont de ce bloc pour accélérer l'apprentissage. La colonne à prédire doit valoir 0 ou 1.",
             };
@@ -1195,20 +1268,20 @@ fn training_settings<'a>(d: &'a Draft, ridge: bool, mut body: iced::widget::Colu
     let lr_i = fmt::parse(&d.lr).map_or(6, lr_index);
     body = body
         .push(field("Réglages"))
-        .push(text("Vitesse d'apprentissage").size(13).color(style::MUTED))
+        .push(text("Learning rate").size(13).color(style::MUTED))
         .push(text_input("0,01", &d.lr).on_input(Message::DraftLr).padding(10).size(14).style(style::input))
         .push(
             slider(0.0..=(LRS.len() - 1) as f32, lr_i as f32, |v| Message::DraftLrIndex(v.round() as usize))
                 .step(1.0_f32)
                 .style(style::range),
         )
-        .push(text("Trop élevée, l'apprentissage devient instable ; trop faible, il est lent.").size(12).color(style::MUTED))
+        .push(text("Trop élevé, l'apprentissage devient instable ; trop faible, il est lent.").size(12).color(style::MUTED))
         .push(gap(6.0))
-        .push(text("Passes maximum").size(13).color(style::MUTED))
+        .push(text("Epochs max").size(13).color(style::MUTED))
         .push(text_input("1000", &d.epochs).on_input(Message::DraftEpochs).padding(10).size(14).style(style::input))
         .push(gap(6.0))
         .push(row![
-            text("Arrêt automatique").size(14),
+            text("Early stopping").size(14),
             fill_x(),
             toggler(d.early_stop).on_toggle(Message::DraftEarlyStop).size(20).style(style::switch)
         ]);
@@ -1221,10 +1294,10 @@ fn training_settings<'a>(d: &'a Draft, ridge: bool, mut body: iced::widget::Colu
     if ridge {
         body = body
             .push(gap(6.0))
-            .push(text("Pénalité sur les poids").size(13).color(style::MUTED))
+            .push(text("Alpha (pénalité L2)").size(13).color(style::MUTED))
             .push(text_input("1", &d.alpha).on_input(Message::DraftAlpha).padding(10).size(14).style(style::input))
             .push(
-                text("0 : régression multiple classique ; plus elle est forte, plus les poids restent petits. Vitesse × pénalité doit rester sous 1, sinon l'apprentissage diverge.")
+                text("0 : régression multiple classique ; plus elle est forte, plus les poids restent petits. Learning rate × alpha doit rester sous 1, sinon l'apprentissage diverge.")
                     .size(12)
                     .color(style::MUTED),
             );
@@ -1237,7 +1310,7 @@ fn neighbors_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Messa
     let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
     body = body
         .push(field("Réglages"))
-        .push(text("Nombre de voisins consultés").size(13).color(style::MUTED))
+        .push(text("Nombre de voisins (k)").size(13).color(style::MUTED))
         .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
         .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
         .push(
@@ -1286,13 +1359,13 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
     ]
     .spacing(6);
     for (name, value) in e.metrics.all() {
-        body = body.push(kv(metric_label(name), val(value)));
+        body = body.push(kv(name, val(value)));
     }
     if let Some(m) = model {
         body = match (&m.neighbors, &m.tree) {
-            (Some(n), _) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
+            (Some(n), _) => body.push(kv("Voisins (k)", val(n.k.to_string()))),
             (_, Some(t)) => body.push(kv("Profondeur de l'arbre", val(t.depth().to_string()))),
-            _ => body.push(kv("Passes", val(fmt::int(m.epochs)))),
+            _ => body.push(kv("Epochs", val(fmt::int(m.epochs)))),
         };
     }
     if let Some(sr) = app.fresh_result().and_then(|r| r.search(e.model)) {
@@ -1321,10 +1394,9 @@ fn overview_inspector(app: &App) -> El<'_> {
     if app.graph.nodes.is_empty() {
         body = body.push(field("Pour commencer")).push(gap(2.0));
         for (i, step) in [
-            "Glissez « Charger CSV » et choisissez votre fichier.",
-            "Ajoutez « Choisir la cible », puis « Normaliser ».",
-            "Ajoutez « Séparer », un modèle et « Évaluer ».",
-            "Reliez les blocs entre eux, puis lancez l'entraînement.",
+            "Choisissez un fichier CSV.",
+            "Cliquez sur la colonne que vous voulez prédire.",
+            "Forge Lab ajoute les blocs, les relie et entraîne le modèle.",
         ]
         .into_iter()
         .enumerate()
@@ -1338,10 +1410,14 @@ fn overview_inspector(app: &App) -> El<'_> {
         if let Some(recent) = recent_projects(app) {
             body = body.push(gap(14.0)).push(recent);
         }
-        body = body.push(gap(8.0)).push(muted("Ctrl+O pour ouvrir un projet .forge, ou déposez-le directement sur la fenêtre."));
+        body = body
+            .push(gap(8.0))
+            .push(muted("Vous préférez construire vous-même ? Glissez les blocs depuis la liste de gauche, puis reliez leurs points."))
+            .push(gap(4.0))
+            .push(muted("Ctrl+O ouvre un projet .forge."));
     } else {
         body = body.push(field("Vérification"));
-        let issues = app.issues();
+        let issues = if app.guiding() { vec!["Il reste à choisir ce que vous voulez prédire".to_string()] } else { app.issues() };
         if issues.is_empty() {
             body = body.push(kv("Tous les blocs sont reliés", text("✓").size(15).color(style::INK)));
         }
@@ -1375,8 +1451,8 @@ fn overview_inspector(app: &App) -> El<'_> {
         }
         if has_results {
             body = body
-                .push(gap(2.0))
-                .push(button(text("Voir les résultats").size(13)).padding(0).style(style::btn_link).on_press(Message::Nav(Page::Resultats)));
+                .push(gap(4.0))
+                .push(pill_wide("Voir les résultats", Pill::Dark).on_press(Message::Nav(Page::Resultats)));
         }
         body = body.push(gap(12.0)).push(muted("Cliquez sur un bloc pour le configurer. Faites glisser depuis un point de sortie pour le relier."));
     }
@@ -1388,21 +1464,6 @@ fn overview_inspector(app: &App) -> El<'_> {
         body.into(),
         Some(text("Ctrl+Entrée : entraîner · Ctrl+S : enregistrer · Ctrl+O : ouvrir · Suppr : supprimer le bloc · / : rechercher").size(12).color(style::MUTED).into()),
     )
-}
-
-/// Nom d'une mesure en mots simples.
-fn metric_label(name: &str) -> String {
-    match name {
-        "R²" => "Part expliquée (R²)".into(),
-        "MAE" => "Écart moyen".into(),
-        "RMSE" => "Écart quadratique (RMSE)".into(),
-        "AUC" => "Aire sous la courbe ROC (AUC)".into(),
-        "Accuracy" => "Bonnes réponses".into(),
-        "Précision" => "Précision des « oui »".into(),
-        "Rappel" => "« Oui » retrouvés".into(),
-        "F1" => "Score global (F1)".into(),
-        other => other.into(),
-    }
 }
 
 /// Ce qui compte le plus : une barre par colonne, la plus forte en cuivre.
@@ -1472,7 +1533,7 @@ fn page_frame<'a>(main: impl Into<El<'a>>, side: El<'a>) -> El<'a> {
     scrollable(
         row![container(main).width(Fill), container(side).padding(24).width(340).style(style::soft_card)]
             .spacing(32)
-            .padding(Padding { top: 40.0, right: 48.0, bottom: 48.0, left: 56.0 }),
+            .padding(Padding { top: 32.0, right: 40.0, bottom: 40.0, left: 40.0 }),
     )
     .height(Fill)
     .into()
@@ -1690,7 +1751,7 @@ fn tree_card<'a>(m: &ModelOut) -> Option<El<'a>> {
     for (name, _) in boxes.iter_mut().filter_map(|b| b.question.as_mut()) {
         *name = pretty(name);
     }
-    let mut note = "À gauche, les lignes sous le seuil (≤) ; à droite, celles au-dessus (>). En cuivre, les groupes qui donnent la réponse.".to_string();
+    let mut note = "À gauche, les lignes sous le seuil (≤) ; à droite, celles au-dessus (>). En orange, les groupes qui donnent la réponse.".to_string();
     if depth > TREE_LEVELS {
         note += &format!(" Seuls les {TREE_LEVELS} premiers niveaux de questions sur {depth} sont dessinés.");
     }
@@ -1761,7 +1822,7 @@ fn roc_card(e: &EvalOut) -> Option<El<'_>> {
         text(format!("Pour un « oui » et un « non » tirés au hasard, le « oui » reçoit la probabilité la plus élevée dans {} des cas.", pct(auc)))
             .size(13)
             .color(style::MUTED),
-        text(format!("Point en cuivre : le seuil actuel de 50 % retrouve {} des « oui », avec {} de fausses alertes parmi les « non ».", pct(tpr), pct(fpr)))
+        text(format!("Point orange : le seuil actuel de 50 % retrouve {} des « oui », avec {} de fausses alertes parmi les « non ».", pct(tpr), pct(fpr)))
             .size(13)
             .color(style::MUTED),
     ]
@@ -1820,14 +1881,14 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
         .push(presets);
     if matches!(model, SearchModel::Ridge | SearchModel::Logistic) {
         body = body
-            .push(list_field("Vitesses d'apprentissage", "0,01 ; 0,1", &d.grid_lr, Message::DraftGridLr, floats(&grid.lr)))
-            .push(list_field("Passes", "500 ; 1000", &d.grid_epochs, Message::DraftGridEpochs, ints(&grid.epochs)));
+            .push(list_field("Learning rates", "0,01 ; 0,1", &d.grid_lr, Message::DraftGridLr, floats(&grid.lr)))
+            .push(list_field("Epochs", "500 ; 1000", &d.grid_epochs, Message::DraftGridEpochs, ints(&grid.epochs)));
     }
     if model == SearchModel::Ridge {
-        body = body.push(list_field("Pénalités sur les poids", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
+        body = body.push(list_field("Alphas (pénalité L2)", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
     }
     if model == SearchModel::Knn {
-        body = body.push(list_field("Nombres de voisins", "1 ; 3 ; 5", &d.grid_k, Message::DraftGridK, ints(&grid.k)));
+        body = body.push(list_field("Valeurs de k", "1 ; 3 ; 5", &d.grid_k, Message::DraftGridK, ints(&grid.k)));
     }
     if model.is_tree() {
         body = body
@@ -2086,7 +2147,6 @@ fn validation_page<'a>(app: &'a App, validations: Vec<(usize, &'a ValidationOut)
     if app.dirty {
         intro = intro.push(stale_note());
     }
-    let classifier = first.model.is_classifier();
     let mut main = column![intro].spacing(32);
     for (_, v) in validations {
         main = main.push(validation_card(v));
@@ -2099,7 +2159,7 @@ fn validation_page<'a>(app: &'a App, validations: Vec<(usize, &'a ValidationOut)
         text("Calculé sur cet ordinateur. Vos données ne le quittent jamais.").size(12).color(style::MUTED),
     ]
     .spacing(8);
-    page_frame(main.push(history_block(app, classifier)), side.into())
+    page_frame(main, side.into())
 }
 
 fn stale_note<'a>() -> text::Text<'a> {
@@ -2235,7 +2295,7 @@ pub fn model_label(app: &App, id: usize) -> String {
     } else if n.kind.is_tree() {
         format!("{title} · profondeur {}", n.params.depth_limit().map_or("sans limite".into(), |d| d.to_string()))
     } else if n.kind.is_iterative() {
-        format!("{title} · vitesse {}", fmt::short(n.params.lr))
+        format!("{title} · lr {}", fmt::short(n.params.lr))
     } else {
         title.to_string()
     }
@@ -2319,54 +2379,92 @@ fn comparison<'a>(app: &'a App) -> Option<El<'a>> {
     Some(block.into())
 }
 
-/// Historique des entraînements (maquette 11). `classifier` : le type de prédiction affiché.
-fn history_block(app: &App, classifier: bool) -> El<'_> {
-    let score_head = if classifier { "Bonnes réponses" } else { "Part expliquée" };
-    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
-    let mut history = column![
-        row![head("Essai"), head("Modèle"), head("Réglages").width(FillPortion(2)), head(score_head), head("Même échelle"), head("Fin"), head("")].spacing(12).padding([10, 20])
+/// Le meilleur essai pour chaque mesure : des scores de mesures différentes ne se comparent pas.
+fn best_runs(history: &[crate::RunRecord]) -> Vec<usize> {
+    let mut best: Vec<(&'static str, f32, usize)> = Vec::new();
+    for (i, r) in history.iter().enumerate() {
+        let Some(m) = r.metrics else { continue };
+        match best.iter_mut().find(|(name, ..)| *name == m.score_name()) {
+            Some(b) if m.score() > b.1 => (b.1, b.2) = (m.score(), i),
+            Some(_) => {}
+            None => best.push((m.score_name(), m.score(), i)),
+        }
+    }
+    best.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// Tous les entraînements de la session, le plus récent en premier.
+fn runs_page(app: &App) -> El<'_> {
+    if app.history.is_empty() {
+        return placeholder(
+            "Aucun essai pour l'instant",
+            "Chaque entraînement s'ajoute ici, avec ses hyperparamètres et ses mesures.",
+            (!app.is_running()).then_some(("Ouvrir le pipeline", Message::Nav(Page::Editeur))),
+        );
+    }
+    let head = |s: &'static str, w: u16| text(s).size(12).color(style::MUTED).width(FillPortion(w));
+    let mut table = column![
+        row![head("Essai", 1), head("Modèle", 3), head("Hyperparamètres", 4), head("Score de test", 2), head("Autre mesure", 2), head("Normalisé", 1), head("Fin", 3)]
+            .spacing(12)
+            .padding([10, 20])
     ];
+    let best = best_runs(&app.history);
     let last = app.history.last().map_or(0, |r| r.run);
-    let active = app.model_id();
-    for r in &app.history {
-        let current = r.run == last && Some(r.node) == active;
+    for (i, r) in app.history.iter().enumerate().rev() {
+        let kind = match (r.searched, &r.validation) {
+            (true, _) => "réglages trouvés par recherche",
+            (false, Some(_)) => "validation croisée",
+            (false, None) if r.run == last => "dernier essai",
+            _ => "",
+        };
+        let mut model = column![text(r.model).size(14)];
+        if !kind.is_empty() {
+            model = model.push(text(kind).size(12).color(style::MUTED));
+        }
+        let (score, name) = match (&r.validation, r.metrics) {
+            (Some(v), _) => (score_pm(v.scoring, v.mean, v.std), scoring_label(v.scoring)),
+            (None, Some(m)) => (fmt::num(m.score(), 3), m.score_name()),
+            (None, None) => ("—".into(), ""),
+        };
+        let is_best = best.contains(&i) && app.history.len() > 1;
+        let score = column![
+            text(score).size(14).font(BOLD).color(if is_best { style::COPPER } else { style::INK }),
+            text(if is_best { format!("{name}, meilleur") } else { name.to_string() }).size(12).color(style::MUTED),
+        ];
+        let second = r.metrics.map_or("—".into(), |m| {
+            let (name, value) = m.second();
+            format!("{name} {value}")
+        });
         let line = row![
-            text(format!("Essai {}", r.run)).size(14).width(Fill),
-            match (r.searched, &r.validation) {
-                (true, _) => column![text(r.model).size(14), text("optimisé").size(12).color(style::MUTED)],
-                (false, Some(_)) => column![text(r.model).size(14), text("validation croisée").size(12).color(style::MUTED)],
-                (false, None) => column![text(r.model).size(14)],
-            }
-            .width(Fill),
-            text(r.settings_or_dash()).size(13).width(FillPortion(2)),
-            match &r.validation {
-                // la mesure choisie n'est pas toujours celle de la colonne
-                Some(v) => column![
-                    text(score_pm(v.scoring, v.mean, v.std)).size(14).font(BOLD),
-                    text(scoring_label(v.scoring)).size(12).color(style::MUTED)
-                ],
-                None => column![text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD)],
-            }
-            .width(Fill),
-            text(if r.normalized { "oui" } else { "non" }).size(14).width(Fill),
-            text(r.end()).size(13).color(style::MUTED).width(Fill),
-            text(if current { "Modèle actif" } else { "" }).size(12).color(style::COPPER).width(Fill),
+            text(r.run.to_string()).size(14).color(style::MUTED).width(FillPortion(1)),
+            model.width(FillPortion(3)),
+            text(r.settings_or_dash()).size(13).width(FillPortion(4)),
+            score.width(FillPortion(2)),
+            text(second).size(13).width(FillPortion(2)),
+            text(if r.normalized { "oui" } else { "non" }).size(13).width(FillPortion(1)),
+            text(r.end()).size(13).color(style::MUTED).width(FillPortion(3)),
         ]
         .spacing(12)
-        .padding([12, 20])
+        .padding([11, 20])
         .align_y(Alignment::Center);
-        history = history.push(hline()).push(if current {
-            container(line).width(Fill).style(style::fill(style::COPPER_SOFT))
-        } else {
-            container(line).width(Fill)
-        });
+        table = table.push(hline()).push(line);
     }
-    column![
-        column![section("Vos entraînements"), text("Comparez vos essais : chaque nouvel entraînement apparaît ici.").size(13).color(style::MUTED)]
-            .spacing(4),
-        container(history).width(Fill).clip(true).style(style::card),
-    ]
-    .spacing(14)
+    let n = app.history.len();
+    scrollable(
+        column![
+            h1("Essais"),
+            text(format!("{n} résultat{} depuis l'ouverture du projet. Cette liste n'est pas enregistrée : exportez le rapport pour la garder.", if n > 1 { "s" } else { "" }))
+                .size(15)
+                .color(style::MUTED),
+            gap(14.0),
+            container(table).width(Fill).clip(true).style(style::card),
+            gap(10.0),
+            pill("Exporter le rapport", Pill::Outline).on_press(Message::ExportReport),
+        ]
+        .spacing(6)
+        .padding([32, 40]),
+    )
+    .height(Fill)
     .into()
 }
 
@@ -2376,53 +2474,45 @@ fn results_page(app: &App) -> El<'_> {
         if !validations.is_empty() {
             return validation_page(app, validations);
         }
-        let action = (!app.is_running()).then_some(("Entraîner", Message::Launch));
-        return placeholder(
-            "Aucun résultat pour l'instant",
-            "Reliez vos blocs jusqu'à « Évaluer » ou « Validation croisée » dans l'éditeur, puis lancez l'entraînement.",
-            action,
-        );
+        let (body, action) = if app.graph.nodes.is_empty() {
+            ("Choisissez un fichier pour créer votre premier modèle.", ("Choisir un fichier CSV", Message::OpenCsv))
+        } else if app.guiding() {
+            ("Choisissez d'abord ce que vous voulez prédire.", ("Choisir quoi prédire", Message::Nav(Page::Donnees)))
+        } else {
+            (
+                "Reliez vos blocs jusqu'à « Évaluer » ou « Validation croisée » dans l'éditeur, puis lancez l'entraînement.",
+                ("Entraîner", Message::Launch),
+            )
+        };
+        return placeholder("Aucun résultat pour l'instant", body, (!app.is_running()).then_some(action));
     };
     let target = app.target_name().map_or("la valeur".into(), |t| in_sentence(&t));
     let n_test = e.y_true.len();
     let classifier = m.is_classifier();
 
-    // la réponse d'abord, en une phrase
-    let (headline, detail) = match e.metrics {
-        Metrics::Regression { r2, .. } => (
-            if r2 >= 0.9 {
-                format!("Votre modèle prédit très bien {target}.")
-            } else if r2 >= 0.75 {
-                format!("Votre modèle prédit bien {target}.")
-            } else if r2 >= 0.5 {
-                format!("Votre modèle donne une première estimation de {target}.")
-            } else {
-                format!("Votre modèle ne prédit pas encore {target} de façon fiable.")
-            },
-            format!(
-                "Il explique {} des différences de {target} entre les lignes, sur {} lignes qu'il n'avait jamais vues.",
-                pct(r2),
-                fmt::int(n_test)
-            ),
-        ),
-        Metrics::Classification { accuracy, .. } => (
-            if accuracy >= 0.9 {
-                "Votre modèle prédit correctement la quasi-totalité des cas.".to_string()
-            } else if accuracy >= 0.75 {
-                "Votre modèle prédit correctement la majorité des cas.".to_string()
-            } else {
-                "Votre modèle commet encore de nombreuses erreurs.".to_string()
-            },
-            format!("Il répond correctement dans {} des cas, sur {} lignes qu'il n'avait jamais vues.", pct(accuracy), fmt::int(n_test)),
-        ),
+    let detail = match e.metrics {
+        Metrics::Regression { r2, .. } if r2 < 0.0 => {
+            format!("R² négatif sur {} lignes de test : prédire toujours la moyenne de {target} ferait mieux.", fmt::int(n_test))
+        }
+        Metrics::Regression { r2, .. } => {
+            format!("Explique {} de la variance de {target} sur {} lignes de test, jamais vues à l'entraînement.", pct(r2), fmt::int(n_test))
+        }
+        Metrics::Classification { accuracy, .. } => {
+            format!("Répond correctement dans {} des cas sur {} lignes de test, jamais vues à l'entraînement.", pct(accuracy), fmt::int(n_test))
+        }
     };
     let model_title = match app.model_id() {
         Some(id) if app.compared().len() > 1 || app.graph.kind(id) == Some(BlockType::GridSearch) => model_label(app, id),
         id => id.and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title).to_string(),
     };
-    let mut intro = column![kicker(format!("{model_title} · {target}")), h1(headline), text(detail).size(16).color(style::MUTED)].spacing(8);
+    let mut intro = column![kicker(format!("Cible : {target}")), h1(model_title), text(detail).size(15).color(style::MUTED)].spacing(6);
     if app.dirty {
         intro = intro.push(stale_note());
+    }
+    let mut scores = row![].spacing(12);
+    for (name, value) in e.metrics.all() {
+        let sub = if name == m.score_name() { format!("{} sur le train", fmt::num(m.train_score, 3)) } else { "test".into() };
+        scores = scores.push(stat_card(name, value, sub));
     }
 
     // ce qui compte le plus, et quelques prédictions
@@ -2447,7 +2537,7 @@ fn results_page(app: &App) -> El<'_> {
                 .size(14),
                 knn_plane(app, m, e).unwrap_or_else(|| Space::new().into()),
                 knn_curve(e).unwrap_or_else(|| column![
-                    kv("Voisins consultés", val(n.k.to_string())),
+                    kv("Voisins (k)", val(n.k.to_string())),
                     kv("Lignes mémorisées", val(fmt::int(n.y.len()))),
                     kv("Colonnes comparées", val(m.features.len().to_string())),
                 ]
@@ -2512,14 +2602,14 @@ fn results_page(app: &App) -> El<'_> {
     let predictions = card(predictions);
 
     let passes_sub = if m.kind.is_iterative() {
-        format!("sur {} maximum · {}", fmt::int(m.max_epochs), m.stop.label())
+        format!("sur {} max · {}", fmt::int(m.max_epochs), m.stop.label())
     } else {
         m.stop.label().into()
     };
     let first_stat = match (&m.neighbors, &m.tree) {
         (Some(n), _) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
         (_, Some(t)) => stat_card("Profondeur", t.depth().to_string(), format!("{} au bout des questions", fmt::count(leaves(t), "groupe"))),
-        _ => stat_card("Passes", fmt::int(m.epochs), passes_sub),
+        _ => stat_card("Epochs", fmt::int(m.epochs), passes_sub),
     };
     let stats = row![
         first_stat,
@@ -2552,15 +2642,15 @@ fn results_page(app: &App) -> El<'_> {
             "Résultats meilleurs sur les lignes de vérification que sur celles d'apprentissage."
         };
         let mut measures = column![section("Mesures"), gap(4.0)];
-        measures = measures.push(kv(format!("{} (apprentissage)", metric_label(m.score_name())), val(fmt::num(m.train_score, 3))));
+        measures = measures.push(kv(format!("{} (apprentissage)", m.score_name()), val(fmt::num(m.train_score, 3))));
         for (name, value) in e.metrics.all() {
-            measures = measures.push(kv(format!("{} (vérification)", metric_label(name)), val(value)));
+            measures = measures.push(kv(format!("{} (vérification)", name), val(value)));
         }
         measures = measures.push(gap(10.0)).push(text(gap_text).size(13).color(style::MUTED));
 
         let loss_card = card(
             column![
-                row![section("Erreur du modèle"), fill_x(), muted(format!("{} à chaque passe, échelle log", m.loss_name())).size(12)]
+                row![section("Loss"), fill_x(), muted(format!("{} à chaque epoch, échelle log", m.loss_name())).size(12)]
                     .align_y(Alignment::Center),
                 canvas(LossChart { losses: &m.losses, x_max: m.losses.len().max(1), live: false, early_stop: m.early_stopped() })
                     .width(Fill)
@@ -2569,7 +2659,7 @@ fn results_page(app: &App) -> El<'_> {
             .spacing(12),
         );
         let unit = app.target_name().map(|t| format!(" ({t})")).unwrap_or_default();
-        let hint = if classifier { "en cuivre : bonnes réponses" } else { "sur la diagonale : prédiction parfaite" };
+        let hint = if classifier { "en orange : bonnes réponses" } else { "sur la diagonale : prédiction parfaite" };
         let scatter = card(
             column![row![section(prediction_title(e)), fill_x(), muted(hint).size(12)].align_y(Alignment::Center), prediction_chart(e, unit, 240.0)]
                 .spacing(12),
@@ -2587,7 +2677,7 @@ fn results_page(app: &App) -> El<'_> {
         }
     }
 
-    let mut main = column![intro].spacing(32);
+    let mut main = column![intro, scores].spacing(24);
     if let Some(c) = comparison(app) {
         main = main.push(c);
     }
@@ -2601,13 +2691,24 @@ fn results_page(app: &App) -> El<'_> {
     if let Some(c) = tree_card(m) {
         main = main.push(c);
     }
-    let main = main.push(stats).push(details).push(history_block(app, classifier));
+    let main = main.push(stats).push(details);
 
     // essayer une prédiction
     let target_title = app.target_name().map_or("Valeur".into(), |t| pretty(&t));
     let mut side = column![section("Essayer une prédiction"), text("Modifiez les valeurs, puis cliquez sur Prédire.").size(13).color(style::MUTED), gap(6.0)].spacing(8);
+    let texts = m.text_inputs();
     for (i, f) in m.features.iter().enumerate() {
         let value = app.predict_inputs.get(i).map_or("", String::as_str);
+        if let Some((name, options)) = texts.iter().find(|(_, o)| o.iter().any(|o| o.feature == i)) {
+            // une seule liste, à la place de la première colonne 0 / 1
+            if options.iter().all(|o| o.feature >= i) {
+                let chosen = options.iter().find(|o| app.predict_inputs.get(o.feature).is_some_and(|v| v == "1")).cloned();
+                side = side.push(text(pretty(name)).size(13).color(style::MUTED)).push(
+                    pick_list(options.clone(), chosen, |o| Message::PredictCategory(o.feature)).padding(10).width(Fill).style(style::select),
+                );
+            }
+            continue;
+        }
         side = side.push(text(pretty(f)).size(13).color(style::MUTED)).push(
             text_input("0", value)
                 .on_input(move |s| Message::PredictInput(i, s))
@@ -2970,12 +3071,49 @@ fn path_card<'a>(p: &TreePath, classifier: bool) -> El<'a> {
 
 // ---------- page Données ----------
 
+/// Parcours guidé : la colonne à prédire, ce qui va être fait, et le bouton pour le faire.
+fn guide_panel<'a>(app: &'a App, headers: &'a [String], target: &str) -> El<'a> {
+    let choices = row(headers.iter().map(|h| {
+        let on = h == target;
+        button(text(pretty(h)).size(13))
+            .padding([6, 14])
+            .style(if on { style::btn_primary } else { style::btn_outline })
+            .on_press(Message::SetTarget(h.clone()))
+            .into()
+    }))
+    .spacing(8)
+    .wrap();
+    let mut col = column![muted("Cliquez sur une colonne. Les autres serviront à la deviner."), choices].spacing(12);
+    if app.data().is_some_and(|d| !d.dataset.text_columns().is_empty()) {
+        col = col.push(text("Une colonne de texte peut aider à prédire, mais pas être prédite. Pour prédire oui ou non, écrivez 1 ou 0 dans le fichier.").size(12).color(style::MUTED));
+    }
+    match app.guide_plan() {
+        None => {}
+        Some(Err(e)) => col = col.push(container(text(keep_quotes(&e)).size(13)).padding(14).width(Fill).style(style::card)),
+        Some(Ok(plan)) => {
+            let mut steps = column![field("Ce que Forge Lab va faire")].spacing(8);
+            for (i, step) in plan.steps().into_iter().enumerate() {
+                let number = text(format!("{}", i + 1)).size(13).font(BOLD).color(style::COPPER).width(14);
+                steps = steps.push(row![number, text(keep_quotes(&step)).size(13).width(Fill)].spacing(8));
+            }
+            for (name, why) in plan.ignored {
+                steps = steps.push(text(keep_quotes(&format!("« {name} » ne sera pas utilisée : {why}."))).size(12).color(style::MUTED));
+            }
+            col = col
+                .push(container(steps).padding(14).width(Fill).style(style::card))
+                .push(pill_wide("Construire et entraîner", Pill::Primary).on_press(Message::BuildGuide(true)))
+                .push(pill_wide("Construire sans entraîner", Pill::Outline).on_press(Message::BuildGuide(false)));
+        }
+    }
+    col.into()
+}
+
 fn data_page(app: &App) -> El<'_> {
     let Some(load) = app.load_node() else {
         return placeholder(
-            "Pas encore de bloc « Charger CSV »",
-            "Ajoutez-en un dans l'éditeur pour charger votre fichier.",
-            Some(("Ouvrir l'éditeur", Message::Nav(Page::Editeur))),
+            "Commencez par vos données",
+            "Un fichier CSV exporté de votre caisse, de votre boutique en ligne ou d'un tableur suffit.",
+            Some(("Choisir un fichier CSV", Message::OpenCsv)),
         );
     };
     let Some(d) = app.data() else {
@@ -2985,7 +3123,8 @@ fn data_page(app: &App) -> El<'_> {
             Some(("Choisir un fichier", Message::ChooseFile(load.id))),
         );
     };
-    let target = app.target_name().unwrap_or_default();
+    let guiding = app.guiding();
+    let target = app.target_name().or_else(|| app.guide_target.clone().filter(|_| guiding)).unwrap_or_default();
     let headers = d.dataset.headers();
 
     let intro = column![
@@ -3086,8 +3225,10 @@ fn data_page(app: &App) -> El<'_> {
     .spacing(32);
 
     // ce qu'on prédit, et avec quoi
-    let mut side = column![section("Ce que vous voulez prédire"), gap(2.0)].spacing(8);
-    side = if app.target_node().is_some() {
+    let mut side = column![section(if guiding { "Que voulez-vous prédire ?" } else { "Ce que vous voulez prédire" }), gap(2.0)].spacing(8);
+    side = if guiding {
+        side.push(guide_panel(app, headers, &target))
+    } else if app.target_node().is_some() {
         side.push(
             pick_list(headers.to_vec(), (!target.is_empty()).then(|| target.clone()), Message::SetTarget).padding(10).width(Fill).style(style::select),
         )
@@ -3115,7 +3256,7 @@ fn data_page(app: &App) -> El<'_> {
         .map(|s| s.max.abs().max(s.min.abs()))
         .collect();
     let (lo, hi) = ranges.iter().fold((f32::MAX, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
-    if hi > 0.0 && hi / lo.max(1e-3) > 50.0 {
+    if !guiding && hi > 0.0 && hi / lo.max(1e-3) > 50.0 {
         let has_norm = app.graph.nodes.iter().any(|n| n.kind == BlockType::Normalisation);
         let hint = format!(
             "Vos colonnes ont des échelles très différentes (de {} à {}) : {}",
@@ -3149,9 +3290,13 @@ fn data_page(app: &App) -> El<'_> {
         } else {
             "Elles sont ignorées : ajoutez « Encoder le texte » dans l'éditeur, entre « Charger CSV » et « Choisir la cible », pour les utiliser."
         };
-        side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
+        if !guiding {
+            side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
+        }
     }
-    side = side.push(gap(12.0)).push(pill_wide("Retour à l'éditeur", Pill::Primary).on_press(Message::Nav(Page::Editeur)));
+    if !guiding {
+        side = side.push(gap(12.0)).push(pill_wide("Retour à l'éditeur", Pill::Primary).on_press(Message::Nav(Page::Editeur)));
+    }
 
     page_frame(main, side.into())
 }
@@ -3168,6 +3313,39 @@ mod tests {
         scoring::Scoring,
     };
 
+    // ---------- mesures ----------
+
+    #[test]
+    fn the_best_run_is_chosen_per_measure_and_ignores_runs_without_a_score() {
+        use crate::runner::Metrics;
+        let run = |metrics| crate::RunRecord {
+            run: 1,
+            node: 1,
+            model: "",
+            settings: String::new(),
+            searched: false,
+            stop: None,
+            normalized: true,
+            epochs: 0,
+            metrics,
+            validation: None,
+        };
+        let r2 = |r2| Some(Metrics::Regression { r2, mae: 1.0, rmse: 1.0 });
+        let acc = |accuracy| Some(Metrics::Classification { accuracy, precision: 1.0, recall: 1.0, f1: 1.0, auc: None });
+        let history = [run(r2(-2.5)), run(None), run(acc(0.7)), run(r2(0.9)), run(acc(0.99)), run(r2(0.4))];
+        let mut best = super::best_runs(&history);
+        best.sort();
+        assert_eq!(best, [3, 4]);
+        assert!(super::best_runs(&[run(None)]).is_empty());
+    }
+
+    #[test]
+    fn a_negative_r2_is_not_read_as_a_share() {
+        let say = |r2| super::score_sentence(&crate::runner::Metrics::Regression { r2, mae: 1.0, rmse: 1.0 });
+        assert!(say(-2.573).contains("moins bien") && !say(-2.573).contains('%'));
+        assert!(say(0.994).contains("99,4"));
+    }
+
     // ---------- validation_sentence ----------
 
     #[test]
@@ -3175,7 +3353,7 @@ mod tests {
         let fold = FoldReport { score: 0.8, n_train: 40, n_test: 10, positive_share: Some(0.5) };
         let mut v = ValidationOut {
             model: BlockType::KNearestNeighbors,
-            settings: "voisins 3".into(),
+            settings: "k 3".into(),
             features: vec![],
             report: CrossValidationReport {
                 scoring: Scoring::Accuracy,

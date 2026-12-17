@@ -81,12 +81,13 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 > [!NOTE]
 > The interface is in French. Everything is computed locally: your data never leaves your machine.
 
-### Three pages
+### Four pages
 
 | Page | What it does |
 |---|---|
-| 🧩 **Éditeur** | Infinite canvas with pan, zoom, fit-to-view and a minimap. A searchable block library on the left, and an inspector on the right for the selected block's settings. |
-| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For a decision tree you get the drawing and the score by depth. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
+| 🧩 **Pipeline** | Infinite canvas with pan, zoom, fit-to-view and a minimap. Each block header has the colour of its family, and each wire the colour of the data it carries (dataset, features, target, model). A searchable block library on the left, and an inspector on the right for the selected block's settings. |
+| 📊 **Résultats** | The test metrics first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For a decision tree you get the drawing and the score by depth. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint) and a prediction form. |
+| 🧪 **Essais** | Every run of the session in one table: hyperparameters, test scores and how training ended, with the best run of each metric highlighted. |
 | 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and choose which features to use. |
 
 ### Blocks
@@ -114,8 +115,8 @@ that would create a cycle are refused.
 
 Add several model blocks to the same pipeline, each with its own **Évaluer** block. They all train
 on the same split, and **Résultats** opens with a comparison table: main score, second metric,
-train score and training time for each model. Click a row to see that model's details. The run
-history below it compares your successive runs, with each model's settings and how its training
+train score and training time for each model. Click a row to see that model's details. The **Essais**
+page compares your successive runs, with each model's settings and how its training
 ended; the Markdown report includes the same table.
 
 ### Tune and validate
@@ -134,7 +135,18 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
 > training rows only, even when they sit before **Séparer**: the scored rows never influence the
 > preparation. **Encoder le texte** still learns its categories from the whole file.
 
-### Workflow
+### Quick start
+
+1. Click **Choisir un fichier CSV** (or **Essayer avec un exemple**, which uses made-up data), or drop
+   a file onto the window.
+2. Click the column you want to predict. Forge Lab lists what it will do: encode text, fill empty
+   cells, scale, keep 20 % of the rows for checking, and train a multiple regression for a number or a
+   logistic regression for a 0/1 column. Columns that can't help (empty, constant, or with too many
+   different texts) are set aside and named.
+3. **Construire et entraîner** adds the blocks, wires them and trains the model. Every block can then
+   be changed, moved or replaced.
+
+### Building it yourself
 
 1. **Load a CSV**: file picker, drag and drop onto the window, a recent file, or another CSV from
    the same folder (one click, no dialog).

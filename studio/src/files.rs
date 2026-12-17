@@ -8,7 +8,8 @@ const MAX_RECENT: usize = 8;
 const RECENT_CSV: &str = "recent.txt";
 const RECENT_PROJECTS: &str = "recent_projects.txt";
 
-fn recent_file(name: &str) -> Option<PathBuf> {
+/// Un fichier du dossier de l'application.
+pub fn app_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
@@ -20,7 +21,7 @@ pub fn is_csv(path: &Path) -> bool {
 }
 
 fn load_list(name: &str) -> Vec<String> {
-    let Some(content) = recent_file(name).and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    let Some(content) = app_file(name).and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
     content.lines().filter(|l| Path::new(l).is_file()).take(MAX_RECENT).map(str::to_owned).collect()
 }
 
@@ -28,7 +29,11 @@ fn remember_in(name: &str, recent: &mut Vec<String>, path: &str) {
     recent.retain(|p| p != path);
     recent.insert(0, path.to_string());
     recent.truncate(MAX_RECENT);
-    if let Some(file) = recent_file(name) {
+    // ni les tests ni les captures scriptées ne touchent à la vraie liste de l'utilisateur
+    if cfg!(test) || std::env::var_os("FORGE_SHOTS").is_some() {
+        return;
+    }
+    if let Some(file) = app_file(name) {
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

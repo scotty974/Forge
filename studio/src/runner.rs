@@ -240,7 +240,7 @@ impl SearchOut {
         (self.model.stop == StopReason::Manual).then(|| {
             format!(
                 "Son ré-entraînement a été arrêté à la main après {} sur {}.",
-                crate::fmt::count(self.model.epochs, "passe"),
+                crate::fmt::count(self.model.epochs, "epoch"),
                 crate::fmt::int(self.model.max_epochs)
             )
         })
@@ -255,10 +255,10 @@ impl SearchOut {
 /// Nom d'un réglage en mots simples.
 pub fn param_name(name: &str) -> &str {
     match name {
-        LR => "vitesse",
-        EPOCHS => "passes",
-        ALPHA => "pénalité",
-        K => "voisins",
+        LR => "lr",
+        EPOCHS => "epochs",
+        ALPHA => "alpha",
+        K => "k",
         MAX_DEPTH => "profondeur",
         MIN_SAMPLES_SPLIT => "découpe dès",
         other => other,
@@ -308,7 +308,7 @@ pub fn settings_label(node: &Node) -> String {
     if kind.is_iterative()
         && let Some(tol) = p.tol()
     {
-        s.push_str(&format!(" · arrêt automatique {}", crate::fmt::exact(tol)));
+        s.push_str(&format!(" · early stopping {}", crate::fmt::exact(tol)));
     }
     s
 }
@@ -348,7 +348,7 @@ pub fn score_pm(scoring: Scoring, mean: f32, std: f32) -> String {
 /// Raison d'échec d'une combinaison (texte du moteur) en français, pour les cas connus.
 pub fn candidate_error(text: &str) -> String {
     if text.contains("diverged") {
-        "l'apprentissage a divergé : vitesse (ou vitesse × pénalité) trop élevée".into()
+        "l'apprentissage a divergé : learning rate (ou learning rate × alpha) trop élevé".into()
     } else if text.contains("invalid k") {
         "plus de voisins que de lignes d'apprentissage dans un pli".into()
     } else if text.contains("R² is undefined") {
@@ -371,8 +371,8 @@ pub enum StopReason {
 impl StopReason {
     pub fn label(self) -> &'static str {
         match self {
-            StopReason::Tolerance => "arrêt automatique",
-            StopReason::MaxEpochs => "nombre maximal de passes atteint",
+            StopReason::Tolerance => "early stopping",
+            StopReason::MaxEpochs => "limite atteinte",
             StopReason::Manual => "arrêt manuel",
             StopReason::Direct => "calcul direct",
         }
@@ -479,7 +479,37 @@ pub struct Voter {
     pub values: Vec<f32>,
 }
 
+/// Une catégorie d'une colonne de texte, proposée dans le formulaire de prédiction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategoryOption {
+    pub label: String,
+    /// Sa colonne 0 / 1 parmi celles du modèle.
+    pub feature: usize,
+}
+
+impl std::fmt::Display for CategoryOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 impl ModelOut {
+    /// Les colonnes de texte et leurs catégories, au lieu d'une colonne 0 / 1 chacune.
+    pub fn text_inputs(&self) -> Vec<(String, Vec<CategoryOption>)> {
+        let Ok(file) = &self.file else { return Vec::new() };
+        file.text_columns
+            .iter()
+            .map(|t| {
+                let find = |c: &String| {
+                    let name = format!("{}_{c}", t.name);
+                    let feature = self.features.iter().position(|f| *f == name)?;
+                    Some(CategoryOption { label: c.clone(), feature })
+                };
+                (t.name.clone(), t.categories.iter().filter_map(find).collect())
+            })
+            .collect()
+    }
+
     pub fn early_stopped(&self) -> bool {
         self.stop == StopReason::Tolerance
     }
@@ -1273,14 +1303,14 @@ fn err(e: ml::error::error::ForgeError) -> String {
     use ml::error::error::ForgeError;
     match e {
         ForgeError::TooManyCategories { column, count, max, .. } => format!(
-            "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans l'onglet Données."
+            "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans la page Données."
         ),
         ForgeError::InvalidParameter { name: "class label", expected, .. } if expected == BINARY_LABEL_EXPECTED => {
             "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
                 .to_string()
         }
         ForgeError::InvalidParameter { name: "feature value", .. } => {
-            "Une colonne contient une case vide ou un nombre illisible. Ajoutez « Compléter les manques » après « Choisir la cible », ou excluez la colonne dans l'onglet Données.".to_string()
+            "Une colonne contient une case vide ou un nombre illisible. Ajoutez « Compléter les manques » après « Choisir la cible », ou excluez la colonne dans la page Données.".to_string()
         }
         ForgeError::Cancelled { context: "GridSearch::fit" } => "Recherche arrêtée avant qu'une seule combinaison ait été évaluée sur tous ses plis : aucun réglage à garder. Relancez-la et laissez-la avancer davantage.".to_string(),
         ForgeError::Cancelled { context: "cross_validate" } => "Validation croisée arrêtée trop tôt : il faut au moins 2 plis notés pour donner une moyenne et un écart. Relancez-la et laissez-la avancer davantage.".to_string(),
@@ -1315,12 +1345,12 @@ fn folds_err(e: ml::error::error::ForgeError, block: BlockType, model: BlockType
     let ridge = model == BlockType::RidgeRegression;
     match e {
         ForgeError::Diverged { .. } if search => format!(
-            "« {title} » : l'apprentissage a divergé pour toutes les combinaisons. Essayez des vitesses plus faibles{}.",
-            if ridge { " ou des pénalités plus petites" } else { "" }
+            "« {title} » : l'apprentissage a divergé pour toutes les combinaisons. Essayez des learning rates plus faibles{}.",
+            if ridge { " ou des alphas plus petits" } else { "" }
         ),
         ForgeError::Diverged { .. } => format!(
-            "« {title} » : l'apprentissage a divergé sur un pli. Choisissez une vitesse plus faible{}.",
-            if ridge { " ou une pénalité plus petite" } else { "" }
+            "« {title} » : l'apprentissage a divergé sur un pli. Choisissez un learning rate plus faible{}.",
+            if ridge { " ou un alpha plus petit" } else { "" }
         ),
         ForgeError::InvalidParameter { context: "KNearestNeighbors::fit", name: "k", .. } if search => format!(
             "« {title} » : chaque nombre de voisins essayé dépasse les lignes d'apprentissage d'un pli. Essayez des valeurs plus petites."
@@ -1333,7 +1363,7 @@ fn folds_err(e: ml::error::error::ForgeError, block: BlockType, model: BlockType
             param_name(name)
         ),
         ForgeError::EmptyData { context: "Imputer::fit" } => format!(
-            "« {title} » : une colonne n'a aucune valeur dans les lignes d'apprentissage d'un pli. Réduisez le nombre de plis ou excluez cette colonne dans l'onglet Données."
+            "« {title} » : une colonne n'a aucune valeur dans les lignes d'apprentissage d'un pli. Réduisez le nombre de plis ou excluez cette colonne dans la page Données."
         ),
         // se suffit à lui-même : il nomme déjà le bloc
         e @ ForgeError::Cancelled { .. } => err(e),
@@ -2289,7 +2319,7 @@ mod tests {
         });
         assert_eq!(
             e,
-            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans la page Données."
         );
     }
 
@@ -2313,7 +2343,7 @@ mod tests {
         let e = run_sync(g).unwrap_err();
         assert_eq!(
             e,
-            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans la page Données."
         );
     }
 
@@ -2764,7 +2794,7 @@ mod tests {
 
     /// Les numéros des candidats, dans l'ordre du classement.
     fn order(s: &SearchOut) -> Vec<usize> {
-        s.ranked.iter().map(|c| c.params.strip_prefix("voisins ").unwrap().parse().unwrap()).collect()
+        s.ranked.iter().map(|c| c.params.strip_prefix("k ").unwrap().parse().unwrap()).collect()
     }
 
     #[test]
@@ -2818,7 +2848,7 @@ mod tests {
             let scores: Vec<f32> = sr.ranked.iter().map(|c| c.score.unwrap().0).collect();
             assert!(scores.windows(2).all(|w| w[0] <= w[1]), "{scores:?}");
             assert_eq!(scores[0], sr.report.best_score);
-            assert!(sr.ranked[0].best && sr.ranked[0].params.contains("vitesse 0,05"), "{:?}", sr.ranked[0]);
+            assert!(sr.ranked[0].best && sr.ranked[0].params.contains("lr 0,05"), "{:?}", sr.ranked[0]);
             assert!(r.eval(eval).is_some());
         }
     }
@@ -3045,7 +3075,7 @@ mod tests {
         let mut sr = run_sync(g).unwrap().search(gs).unwrap().clone();
         assert_eq!(sr.refit_cut(), None);
         (sr.model.stop, sr.model.epochs) = (StopReason::Manual, 12);
-        assert_eq!(sr.refit_cut().unwrap(), "Son ré-entraînement a été arrêté à la main après 12 passes sur 300.");
+        assert_eq!(sr.refit_cut().unwrap(), "Son ré-entraînement a été arrêté à la main après 12 epochs sur 300.");
     }
 
     #[test]
@@ -3105,7 +3135,7 @@ mod tests {
         assert_eq!(sr.ranked.len(), 4);
         assert!(sr.ranked[..2].iter().all(|c| c.score.is_some() && c.error.is_none()));
         for c in &sr.ranked[2..] {
-            assert!(c.params.starts_with("vitesse 1000 "), "{}", c.params);
+            assert!(c.params.starts_with("lr 1000 "), "{}", c.params);
             assert!(c.score.is_none() && !c.best);
             assert!(c.error.as_deref().unwrap().contains("a divergé"), "{:?}", c.error);
         }

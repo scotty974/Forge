@@ -14,10 +14,15 @@ use crate::style;
 
 // ---------- icônes de blocs ----------
 
-/// Icône d'un bloc, trait encre sur un carré doux, centrée sur `c`, côté `side`.
-/// Un bloc actif (sélectionné, en cours) passe en cuivre sur cuivre doux.
+/// Icône d'un bloc à la couleur de sa famille, centrée sur `c`, côté `side`.
+/// Active (choisie, en cours de pose), elle passe en cuivre.
 pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active: bool) {
-    let (color, tile) = if active { (style::COPPER, style::COPPER_SOFT) } else { (style::INK, style::SURFACE) };
+    let (color, tile) = if active { (style::COPPER, style::COPPER_SOFT) } else { (style::category(kind.category()), style::SURFACE) };
+    draw_icon_in(frame, kind, c, side, color, tile);
+}
+
+/// La même, trait `color` sur un carré `tile`.
+pub fn draw_icon_in(frame: &mut Frame, kind: BlockType, c: Point, side: f32, color: Color, tile: Color) {
     let k = side / 24.0;
     let tl = c - Vector::new(side / 2.0, side / 2.0);
     frame.fill(&Path::rounded_rectangle(tl, Size::new(side, side), border::Radius::from(6.0 * k)), tile);
@@ -350,7 +355,7 @@ impl<Message> canvas::Program<Message> for LossChart<'_> {
             frame.fill_text(Text {
                 color: style::INK,
                 size: 13.0.into(),
-                ..small("Arrêt automatique".into(), Point::new(plot.x + plot.width - 4.0, plot.y + 10.0), alignment::Horizontal::Right)
+                ..small("Early stopping".into(), Point::new(plot.x + plot.width - 4.0, plot.y + 10.0), alignment::Horizontal::Right)
             });
         }
         vec![frame.into_geometry()]
@@ -775,7 +780,7 @@ impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
             frame.fill(&Path::circle(to_p(r[ax], r[ay]), 2.0), Color { a: 0.28, ..class_color(*y >= 0.5) });
         }
         // lignes de vérification : classe réelle, cerclées si le modèle se trompe
-        let ring = Stroke::default().with_color(style::WHITE).with_width(2.0);
+        let ring = Stroke::default().with_color(style::PANEL).with_width(2.0);
         let miss = Stroke::default().with_color(style::INK).with_width(1.5);
         let step = (self.x_test.len() / 600).max(1);
         for ((r, t), p) in self.x_test.iter().zip(self.y_true).zip(self.y_pred).step_by(step) {
@@ -824,7 +829,7 @@ impl<Message> canvas::Program<Message> for Minimap<'_> {
             let r = n.rect();
             let p = Point::new(ox + (r.x - b.x) * k, oy + (r.y - b.y) * k);
             let size = Size::new((r.width * k - 6.0).max(4.0), (r.height * k * 0.55).max(4.0));
-            let color = if self.highlight == Some(n.id) { style::COPPER } else { style::FAINT };
+            let color = if self.highlight == Some(n.id) { style::COPPER } else { Color { a: 0.7, ..style::category(n.kind.category()) } };
             frame.fill(&Path::rounded_rectangle(p, size, border::Radius::from(2.0)), color);
         }
         vec![frame.into_geometry()]
@@ -834,8 +839,8 @@ impl<Message> canvas::Program<Message> for Minimap<'_> {
 // ---------- monogramme FL ----------
 
 /// Le symbole Forge Lab : un F encre et un L cuivre qui ferment le carré ensemble,
-/// traits arrondis d'un sixième du côté. `light` : F en blanc (fond sombre).
-pub fn draw_monogram(frame: &mut Frame, tl: Point, side: f32, light: bool) {
+/// traits arrondis d'un sixième du côté.
+pub fn draw_monogram(frame: &mut Frame, tl: Point, side: f32) {
     let w = side / 6.0;
     let h = w / 2.0;
     let p = |x: f32, y: f32| tl + Vector::new(x * side, y * side);
@@ -847,7 +852,7 @@ pub fn draw_monogram(frame: &mut Frame, tl: Point, side: f32, light: bool) {
         b.move_to(p(h / side, 0.47));
         b.line_to(p(0.74, 0.47));
     });
-    frame.stroke(&f, pen(if light { style::WHITE } else { style::INK }));
+    frame.stroke(&f, pen(style::INK));
     let l = Path::new(|b| {
         b.move_to(p(0.40, 1.0 - h / side));
         b.line_to(p(1.0 - h / side, 1.0 - h / side));
@@ -866,7 +871,7 @@ impl<Message> canvas::Program<Message> for Logo {
         let mut frame = Frame::new(renderer, bounds.size());
         let side = bounds.width.min(bounds.height);
         let tl = Point::new((bounds.width - side) / 2.0, (bounds.height - side) / 2.0);
-        draw_monogram(&mut frame, tl, side, false);
+        draw_monogram(&mut frame, tl, side);
         vec![frame.into_geometry()]
     }
 }
@@ -886,7 +891,7 @@ impl<Message> canvas::Program<Message> for Play {
             b.line_to(Point::new(w * 0.15, h * 0.9));
             b.close();
         });
-        frame.fill(&tri, style::WHITE);
+        frame.fill(&tri, style::ON_ACCENT);
         vec![frame.into_geometry()]
     }
 }

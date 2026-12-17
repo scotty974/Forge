@@ -7,6 +7,7 @@ mod editor;
 mod files;
 mod fmt;
 mod graph;
+mod guide;
 mod icon;
 mod project;
 mod runner;
@@ -66,6 +67,7 @@ pub enum Page {
     Editeur,
     Resultats,
     Donnees,
+    Essais,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,14 @@ impl DataInfo {
     fn load(path: &str) -> Result<DataInfo, String> {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let dataset = ml::input_treat::loader::parse_csv(&content).map_err(|e| e.to_string())?;
-        let stats = describe(&dataset).map_err(|e| e.to_string())?;
+        let mut stats = describe(&dataset).map_err(|e| e.to_string())?;
+        // une case vide ne doit pas rendre toute la moyenne illisible
+        for (j, s) in stats.iter_mut().enumerate() {
+            let known: Vec<f32> = dataset.rows().iter().map(|r| r[j]).filter(|v| v.is_finite()).collect();
+            if known.len() < s.count && !known.is_empty() {
+                s.mean = known.iter().sum::<f32>() / known.len() as f32;
+            }
+        }
         let first_line = content.lines().next().unwrap_or_default();
         let separator = if first_line.contains(';') {
             "point-virgule"
@@ -105,7 +114,7 @@ impl DataInfo {
             .map(|(j, s)| {
                 let mut bins = vec![0u32; 8];
                 let span = (s.max - s.min).max(1e-9);
-                for row in dataset.rows() {
+                for row in dataset.rows().iter().filter(|r| r[j].is_finite()) {
                     let b = (((row[j] - s.min) / span) * 8.0) as usize;
                     bins[b.min(7)] += 1;
                 }
@@ -219,9 +228,9 @@ impl Draft {
     /// Relit les listes de valeurs à essayer.
     pub fn grid(&self) -> GridDraft {
         GridDraft {
-            lr: check_list(fmt::parse_list(&self.grid_lr), |v: f32| v > 0.0, fmt::exact, "la vitesse doit être supérieure à 0"),
-            epochs: check_list(fmt::parse_int_list(&self.grid_epochs), |v: usize| v > 0, fmt::int, "il faut au moins 1 passe"),
-            alpha: check_list(fmt::parse_list(&self.grid_alpha), |v: f32| v >= 0.0, fmt::exact, "la pénalité doit être positive ou nulle"),
+            lr: check_list(fmt::parse_list(&self.grid_lr), |v: f32| v > 0.0, fmt::exact, "le learning rate doit être supérieur à 0"),
+            epochs: check_list(fmt::parse_int_list(&self.grid_epochs), |v: usize| v > 0, fmt::int, "il faut au moins 1 epoch"),
+            alpha: check_list(fmt::parse_list(&self.grid_alpha), |v: f32| v >= 0.0, fmt::exact, "alpha doit être positif ou nul"),
             k: check_list(fmt::parse_int_list(&self.grid_k), |v: usize| v > 0, fmt::int, "il faut au moins 1 voisin"),
             depth: check_list(fmt::parse_int_list(&self.grid_depth), |v: usize| v > 0, fmt::int, "il faut au moins 1 niveau"),
             split: check_list(fmt::parse_int_list(&self.grid_split), |v: usize| v > 1, fmt::int, "il faut au moins 2 lignes"),
@@ -240,8 +249,8 @@ impl Draft {
                 (p.lr, p.epochs, p.early_stop, p.tol, p.alpha) = (lr, e, self.early_stop, t, a);
                 Ok(())
             }
-            _ if ridge => Err("Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6), pénalité positive ou nulle (ex. 1).".into()),
-            _ => Err("Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into()),
+            _ if ridge => Err("Valeurs attendues : learning rate supérieur à 0, nombre d'epochs entier, seuil d'arrêt positif (ex. 1e-6), alpha positif ou nul (ex. 1).".into()),
+            _ => Err("Valeurs attendues : learning rate supérieur à 0, nombre d'epochs entier, seuil d'arrêt positif (ex. 1e-6).".into()),
         }
     }
 
@@ -371,7 +380,7 @@ impl RunRecord {
             (Some(v), _) => {
                 format!("{} sur {}{}", fmt::count(v.folds.len(), "pli"), v.n_splits, if v.stopped_early { ", arrêt manuel" } else { "" })
             }
-            (None, Some(s)) if self.epochs > 0 => format!("{}, {s}", fmt::count(self.epochs, "passe")),
+            (None, Some(s)) if self.epochs > 0 => format!("{}, {s}", fmt::count(self.epochs, "epoch")),
             (None, Some(s)) => s.to_string(),
             (None, None) => "—".into(),
         }
@@ -440,11 +449,16 @@ pub enum Message {
     ChooseFile(usize),
     FileChosen(usize, Option<PathBuf>),
     LoadPath(usize, String),
+    /// Choisir un CSV sans passer par un bloc : même suite qu'un fichier déposé.
+    OpenCsv,
+    OpenExample,
     FileHovered(bool),
     FileDropped(PathBuf),
     // page Données
     SetTarget(String),
     ToggleFeature(String, bool),
+    /// Construire le pipeline proposé ; `true` : puis l'entraîner.
+    BuildGuide(bool),
     // exécution
     Launch,
     TogglePause,
@@ -457,6 +471,8 @@ pub enum Message {
     KnnAxisX(String),
     KnnAxisY(String),
     PredictInput(usize, String),
+    /// Choisir une catégorie de texte, par sa colonne 0 / 1.
+    PredictCategory(usize),
     /// Ouvre l'explication d'une ligne de vérification, ou la ferme si elle est ouverte.
     ExplainRow(usize),
     ShowErrors(bool),
@@ -484,6 +500,10 @@ pub struct App {
     pub offset: Vector,
     pub zoom: f32,
     pub canvas_size: Size,
+    /// Recentrer quand la toile change de taille, tant que l'utilisateur n'a rien déplacé.
+    refit: bool,
+    /// Colonne choisie dans le parcours guidé, avant que les blocs existent.
+    pub guide_target: Option<String>,
     pub selected: Option<usize>,
     pub library_query: String,
     pub library_pick: Option<BlockType>,
@@ -575,6 +595,8 @@ impl App {
             offset: Vector::new(0.0, 0.0),
             zoom: 1.0,
             canvas_size: Size::new(900.0, 700.0),
+            refit: false,
+            guide_target: None,
             selected: None,
             library_query: String::new(),
             library_pick: None,
@@ -672,6 +694,34 @@ impl App {
     /// Le fichier du premier bloc « Charger CSV ».
     pub fn data(&self) -> Option<&DataInfo> {
         self.datasets.get(&self.load_node()?.params.path)
+    }
+
+    /// Un fichier est chargé et rien n'est encore construit : on propose de le faire.
+    pub fn guiding(&self) -> bool {
+        self.graph.nodes.len() == 1 && self.data().is_some()
+    }
+
+    /// Le pipeline proposé pour la colonne choisie, ou ce qui l'empêche.
+    pub fn guide_plan(&self) -> Option<Result<guide::Plan, String>> {
+        let target = self.guide_target.as_ref().filter(|_| self.guiding())?;
+        Some(guide::plan(self.data()?, &self.load_node()?.params.excluded, target))
+    }
+
+    fn build_guide(&mut self, train: bool) -> Task<Message> {
+        if self.is_running() {
+            return Task::none();
+        }
+        let Some(Ok(plan)) = self.guide_plan() else { return Task::none() };
+        let Some(load) = self.load_node().map(|n| n.params.clone()) else { return Task::none() };
+        self.graph = plan.build(load.path, load.excluded);
+        self.guide_target = None;
+        self.selected = None;
+        self.active_model = None;
+        self.page = Page::Editeur;
+        self.refit = true;
+        self.touch();
+        let fit = Task::done(Message::Fit);
+        if train { Task::batch([fit, self.launch()]) } else { fit }
     }
 
     /// Colonnes du fichier qui alimente un bloc (en remontant les fils).
@@ -870,6 +920,9 @@ impl App {
                 out.push(format!("« {title} » : aucune colonne à prédire"));
             }
         }
+        if !self.graph.nodes.iter().any(|n| n.kind.trains()) {
+            out.push("Aucun modèle à entraîner".into());
+        }
         out
     }
 
@@ -877,6 +930,9 @@ impl App {
     pub fn validation(&self) -> (String, Color) {
         if self.graph.nodes.is_empty() {
             return ("Plan de travail vide".into(), style::MUTED);
+        }
+        if self.guiding() {
+            return ("Choisissez quoi prédire".into(), style::MUTED);
         }
         match self.issues().len() {
             0 => ("Vérification : tous les blocs sont reliés".into(), style::INK),
@@ -950,6 +1006,7 @@ impl App {
                     node.params.path = path;
                     node.params.excluded.clear();
                 }
+                self.guide_target = None;
                 // une cible vide en aval prend la dernière colonne
                 let targets: Vec<usize> = self
                     .graph
@@ -1007,6 +1064,10 @@ impl App {
 
     fn launch(&mut self) -> Task<Message> {
         if self.is_running() {
+            return Task::none();
+        }
+        if self.guiding() {
+            self.page = Page::Donnees;
             return Task::none();
         }
         if let Err(e) = self.ready() {
@@ -1107,8 +1168,8 @@ impl App {
                     if e % step == 0 {
                         let loss = self.live_losses[&node][e - 1];
                         self.journal.push(JournalLine {
-                            label: format!("passe {}", fmt::int(e)),
-                            status: format!("erreur {}", fmt::num(loss, 1)),
+                            label: format!("epoch {}", fmt::int(e)),
+                            status: format!("loss {}", fmt::num(loss, 1)),
                             color: style::MUTED,
                             sub: true,
                         });
@@ -1180,7 +1241,7 @@ impl App {
 
     fn reset_prediction_inputs(&mut self) {
         let Some(m) = self.model_out() else { return };
-        let inputs = m
+        let mut inputs: Vec<String> = m
             .features
             .iter()
             .enumerate()
@@ -1194,6 +1255,14 @@ impl App {
                 fmt::num(mean, decimals).replace('\u{a0}', "")
             })
             .collect();
+        // colonne de texte : la catégorie la plus fréquente, pas « 0,2 Paris et 0,3 Lyon »
+        let share = |i: usize| m.scaling.as_ref().map_or(0.0, |(mu, _)| mu[i]);
+        for (_, options) in m.text_inputs() {
+            let usual = options.iter().map(|o| o.feature).reduce(|a, b| if share(b) > share(a) { b } else { a });
+            for o in &options {
+                inputs[o.feature] = if Some(o.feature) == usual { "1" } else { "0" }.into();
+            }
+        }
         self.predict_inputs = inputs;
         self.prediction = None;
         self.explained_row = None;
@@ -1229,15 +1298,25 @@ impl App {
             }
 
             // ---------- toile ----------
-            Message::CanvasResized(size) => self.canvas_size = size,
+            Message::CanvasResized(size) => {
+                self.canvas_size = size;
+                if self.refit {
+                    return Task::done(Message::Fit);
+                }
+            }
             Message::NodeMoved(id, pos) => {
+                self.refit = false;
                 if let Some(n) = self.graph.node_mut(id) {
                     n.pos = pos;
                     self.unsaved = true;
                 }
             }
-            Message::Pan(delta) => self.offset = self.offset + delta,
+            Message::Pan(delta) => {
+                self.refit = false;
+                self.offset = self.offset + delta;
+            }
             Message::ZoomAt(factor, screen) => {
+                self.refit = false;
                 let zoom = (self.zoom * factor).clamp(0.4, 2.0);
                 // le point sous le curseur reste immobile
                 let world = Point::new((screen.x - self.offset.x) / self.zoom, (screen.y - self.offset.y) / self.zoom);
@@ -1250,7 +1329,7 @@ impl App {
             }
             Message::Fit => {
                 if let Some(b) = self.graph.bounds() {
-                    let pad = 60.0;
+                    let pad = 36.0;
                     let zoom = ((self.canvas_size.width - pad * 2.0) / b.width)
                         .min((self.canvas_size.height - pad * 2.0) / b.height)
                         .clamp(0.4, 1.0);
@@ -1419,16 +1498,16 @@ impl App {
             }
             Message::ChooseFile(id) => {
                 let dir = self.recent.first().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-                return file_dialog(move |dialog| {
-                    let dialog = dialog.add_filter("CSV", &["csv", "txt"]).set_title("Choisir un fichier CSV");
-                    match dir {
-                        Some(d) => dialog.set_directory(d),
-                        None => dialog,
-                    }
-                    .pick_file()
-                })
-                .map(move |f| Message::FileChosen(id, f.map(|h| h.path().to_path_buf())));
+                return pick_csv(dir).map(move |f| Message::FileChosen(id, f));
             }
+            Message::OpenCsv => {
+                let dir = self.recent.first().and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
+                return pick_csv(dir).then(|f| f.map_or_else(Task::none, |p| Task::done(Message::FileDropped(p))));
+            }
+            Message::OpenExample => match guide::example_file() {
+                Ok(path) => return self.update(Message::FileDropped(path)),
+                Err(e) => self.error = Some(format!("Impossible de créer le fichier d'exemple : {e}")),
+            },
             Message::LoadPath(id, path) => self.load_file(id, path),
             Message::FileHovered(on) => self.drop_hover = on,
             Message::FileDropped(path) => {
@@ -1441,15 +1520,32 @@ impl App {
                 } else if !self.is_running() {
                     let id = self.drop_target();
                     self.load_file(id, path.to_string_lossy().to_string());
+                    // fichier illisible : ne pas laisser un bloc vide derrière l'erreur
+                    if self.graph.nodes.len() == 1 && self.graph.node(id).is_some_and(|n| n.params.path.is_empty()) {
+                        self.graph.remove(id);
+                        self.selected = None;
+                        return Task::none();
+                    }
                     self.selected = Some(id);
                     self.open_draft(id);
+                    if self.guiding() {
+                        self.page = Page::Donnees;
+                    }
                 }
             }
             Message::FileChosen(id, Some(path)) => self.load_file(id, path.to_string_lossy().to_string()),
             Message::FileChosen(_, None) => {}
 
             // ---------- page Données ----------
+            Message::BuildGuide(train) => return self.build_guide(train),
             Message::SetTarget(t) => {
+                if self.guiding() {
+                    if let Some(n) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
+                        n.params.excluded.retain(|c| *c != t);
+                    }
+                    self.guide_target = Some(t);
+                    return Task::none();
+                }
                 if let Some(id) = self.target_node().map(|n| n.id) {
                     if let Some(n) = self.graph.node_mut(id) {
                         n.params.target = t.clone();
@@ -1470,7 +1566,8 @@ impl App {
                 let n_features = self.features().len() + encoded_texts.len();
                 // une colonne de texte qui ne produit aucune variable (pas d'encodeur sur le
                 // chemin, constante, trop de valeurs…) peut toujours être exclue
-                let counts = !is_text || encoded_texts.contains(&col);
+                // avant la construction, c'est le plan proposé qui vérifie qu'il en reste une
+                let counts = !self.guiding() && (!is_text || encoded_texts.contains(&col));
                 if let Some(load) = load_id.and_then(|l| self.graph.node_mut(l)) {
                     if on {
                         load.params.excluded.retain(|c| *c != col);
@@ -1525,6 +1622,16 @@ impl App {
             Message::PredictInput(i, s) => {
                 if let Some(v) = self.predict_inputs.get_mut(i) {
                     *v = s;
+                }
+            }
+            Message::PredictCategory(chosen) => {
+                let groups = self.model_out().map(ModelOut::text_inputs).unwrap_or_default();
+                if let Some((_, options)) = groups.iter().find(|(_, o)| o.iter().any(|o| o.feature == chosen)) {
+                    for o in options {
+                        if let Some(v) = self.predict_inputs.get_mut(o.feature) {
+                            *v = if o.feature == chosen { "1" } else { "0" }.into();
+                        }
+                    }
                 }
             }
             Message::Predict => {
@@ -1694,6 +1801,8 @@ impl App {
         }
 
         self.graph = loaded.graph;
+        self.guide_target = None;
+        self.refit = false;
         self.selected = None;
         self.placing = None;
         self.library_pick = None;
@@ -1849,7 +1958,7 @@ impl App {
     /// Le modèle affiché : entraînement, scores, recherche éventuelle et poids.
     fn model_markdown(&self, m: &ModelOut) -> String {
         let mut s = format!("- Variables : {}\n", m.features.join(", "));
-        s += &format!("- Passes : {} (maximum {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
+        s += &format!("- Epochs : {} (maximum {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
         s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
         s += &format!("- Modèle : {}\n", m.kind.title());
         s += &format!("- {} (apprentissage) : {}\n", m.score_name(), fmt::num(m.train_score, 4));
@@ -1960,12 +2069,105 @@ where
     Task::future(build(rfd::AsyncFileDialog::new()))
 }
 
+/// Le sélecteur de CSV, ouvert dans `dir`.
+fn pick_csv(dir: Option<PathBuf>) -> Task<Option<PathBuf>> {
+    file_dialog(move |dialog| {
+        let dialog = dialog.add_filter("CSV", &["csv", "txt"]).set_title("Choisir un fichier CSV");
+        match dir {
+            Some(d) => dialog.set_directory(d),
+            None => dialog,
+        }
+        .pick_file()
+    })
+    .map(|f| f.map(|h| h.path().to_path_buf()))
+}
+
 pub type El<'a> = Element<'a, Message>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ml::pipelines::block::DATASET;
+
+    // ---------- parcours guidé ----------
+
+    #[test]
+    fn a_dropped_file_leads_to_a_trained_model_in_three_clicks() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(text_csv("forge_main_guide.csv").into()));
+        assert!(app.page == Page::Donnees && app.guiding() && app.guide_plan().is_none());
+        let _ = views::view(&app);
+        // rien à entraîner : on ne fait plus semblant d'être prêt
+        assert_ne!(app.status().0, "Prêt");
+        send(&mut app, Message::Nav(Page::Editeur));
+        let _ = views::view(&app);
+        send(&mut app, Message::Launch);
+        assert!(!app.is_running() && app.page == Page::Donnees);
+
+        send(&mut app, Message::ToggleFeature("pays".into(), false));
+        send(&mut app, Message::SetTarget("y".into()));
+        assert_eq!(app.guide_plan().unwrap().unwrap().texts, ["ville"]);
+        let _ = views::view(&app);
+        send(&mut app, Message::BuildGuide(false));
+        assert!(app.page == Page::Editeur && !app.guiding() && app.issues().is_empty(), "{:?}", app.issues());
+        assert_eq!(excluded(&app), ["pays"]);
+        assert_eq!(app.target_name().as_deref(), Some("y"));
+        launch_sync(&mut app);
+        let _ = views::view(&app);
+
+        // le formulaire demande la ville, pas trois colonnes 0 / 1
+        let m = app.model_out().unwrap();
+        let (name, options) = m.text_inputs().remove(0);
+        assert_eq!((name.as_str(), options.len()), ("ville", 3));
+        let nice = options.iter().find(|o| o.label == "Nice").unwrap().feature;
+        let chosen = |app: &App| options.iter().filter(|o| app.predict_inputs[o.feature] == "1").map(|o| o.label.clone()).collect::<Vec<_>>();
+        assert_eq!(chosen(&app).len(), 1);
+        send(&mut app, Message::PredictCategory(nice));
+        assert_eq!(chosen(&app), ["Nice"]);
+        let a = app.model_out().unwrap().features.iter().position(|f| f == "a").unwrap();
+        send(&mut app, Message::PredictInput(a, "4".into()));
+        send(&mut app, Message::Predict);
+        // même réponse que le modèle exporté, interrogé avec la ligne d'origine
+        let file = app.model_out().unwrap().file.clone().unwrap();
+        let row = file.row(&HashMap::from([("a".to_string(), "4".to_string()), ("ville".to_string(), "Nice".to_string())])).unwrap();
+        assert_eq!(app.prediction.as_ref().unwrap().value, ml::model::model::Model::predict(&file.build().unwrap(), &[row]).unwrap()[0]);
+    }
+
+    #[test]
+    fn the_guide_explains_an_unusable_target_and_builds_nothing() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(text_csv("forge_main_guide_refused.csv").into()));
+        send(&mut app, Message::SetTarget("ville".into()));
+        assert!(app.guide_plan().unwrap().is_err());
+        let _ = views::view(&app);
+        send(&mut app, Message::BuildGuide(true));
+        assert!(app.guiding() && !app.is_running());
+    }
+
+    #[test]
+    fn an_unreadable_file_leaves_no_empty_block() {
+        let path = std::env::temp_dir().join("forge_main_guide_bad.csv");
+        std::fs::write(&path, "a,b\n1\n").unwrap();
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(path));
+        assert!(app.error.is_some() && app.graph.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_file_dropped_on_an_existing_pipeline_keeps_it() {
+        let mut app = app("forge_main_guide_keep.csv");
+        send(&mut app, Message::FileDropped(text_csv("forge_main_guide_keep2.csv").into()));
+        assert!(app.page == Page::Editeur && app.graph.nodes.len() == 6);
+    }
+
+    #[test]
+    fn empty_cells_do_not_hide_the_mean() {
+        let path = std::env::temp_dir().join("forge_main_mean.csv");
+        std::fs::write(&path, "a,y\n1,2\n,3\n3,4\n").unwrap();
+        let d = DataInfo::load(&path.to_string_lossy()).unwrap();
+        assert_eq!(d.mean_of("a"), Some(2.0));
+        assert_eq!(d.hist[0].iter().sum::<u32>(), 2);
+    }
 
     // ---------- text_is_encoded / ToggleFeature ----------
 
@@ -2303,9 +2505,9 @@ mod tests {
     fn list_errors_are_explained_in_french() {
         let d = Draft { grid_lr: "0 ; 1".into(), grid_alpha: "-1".into(), grid_k: "0".into(), ..Draft::default() };
         let g = d.grid();
-        assert_eq!(g.lr, Err("« 0 » : la vitesse doit être supérieure à 0.".into()));
+        assert_eq!(g.lr, Err("« 0 » : le learning rate doit être supérieur à 0.".into()));
         assert_eq!(g.epochs, Err("Indiquez au moins une valeur.".into()));
-        assert_eq!(g.alpha, Err("« -1 » : la pénalité doit être positive ou nulle.".into()));
+        assert_eq!(g.alpha, Err("« -1 » : alpha doit être positif ou nul.".into()));
         assert_eq!(g.k, Err("« 0 » : il faut au moins 1 voisin.".into()));
         assert!(SearchModel::ALL.iter().all(|m| g.combinations(*m).is_none()));
     }
@@ -2597,14 +2799,14 @@ mod tests {
 
         let md = app.report_markdown().unwrap();
         assert!(md.contains("- Modèle : Régression ridge\n"), "{md}");
-        assert!(md.contains("- Meilleurs réglages : vitesse 0,05 · passes 300 · pénalité 0\n"), "{md}");
+        assert!(md.contains("- Meilleurs réglages : lr 0,05 · epochs 300 · alpha 0\n"), "{md}");
         assert!(md.contains("- Combinaisons évaluées : 3 sur 3\n"), "{md}");
         assert!(!md.contains("arrêtée"), "{md}");
         let rows = search_rows(&md);
         assert_eq!(rows.len(), 3, "{md}");
-        assert!(rows[0].starts_with("| vitesse 0,05 · passes 300 · pénalité 0 (retenu) | "), "{}", rows[0]);
+        assert!(rows[0].starts_with("| lr 0,05 · epochs 300 · alpha 0 (retenu) | "), "{}", rows[0]);
         assert!(rows[0].contains(" ± ") && !rows[0].contains('%'), "{}", rows[0]);
-        assert!(rows[1].contains("vitesse 0,001"), "{}", rows[1]);
+        assert!(rows[1].contains("lr 0,001"), "{}", rows[1]);
         assert!(rows[2].contains("échec : l'apprentissage a divergé"), "{}", rows[2]);
         assert_eq!(md.matches("(retenu)").count(), 1);
         // chaque ligne a bien deux cellules
@@ -2694,7 +2896,7 @@ mod tests {
         assert!(md.contains(&format!("- Écart moyen (MAE), moyenne ± écart-type : {score}\n")), "{md}");
         assert!(md.contains("- Découpage : 5 plis k-fold\n") && md.contains("- Variables : a, b\n"), "{md}");
         assert!(md.contains("| 5 | ") && md.contains(" | 32 | 8 |\n"), "{md}");
-        assert!(md.contains("(validation croisée) | vitesse ") && md.contains(" | 5 plis sur 5 | "), "{md}");
+        assert!(md.contains("(validation croisée) | lr ") && md.contains(" | 5 plis sur 5 | "), "{md}");
         assert!(!md.contains("Poids appris"), "{md}");
         // les vues se construisent sans modèle
         app.page = Page::Resultats;
@@ -2717,15 +2919,15 @@ mod tests {
             let r = app.history.last().unwrap();
             (r.settings.clone(), r.end())
         };
-        let max = "300 passes, nombre maximal de passes atteint".to_string();
-        assert_eq!(launch(BlockType::MultipleRegression, |_| ()), ("vitesse 0,05 · passes 300".into(), max.clone()));
-        assert_eq!(launch(BlockType::RidgeRegression, |p| p.alpha = 0.1), ("vitesse 0,05 · passes 300 · pénalité 0,1".into(), max));
+        let max = "300 epochs, limite atteinte".to_string();
+        assert_eq!(launch(BlockType::MultipleRegression, |_| ()), ("lr 0,05 · epochs 300".into(), max.clone()));
+        assert_eq!(launch(BlockType::RidgeRegression, |p| p.alpha = 0.1), ("lr 0,05 · epochs 300 · alpha 0,1".into(), max));
         let (settings, end) = launch(BlockType::MultipleRegression, |p| (p.epochs, p.early_stop, p.tol) = (50_000, true, 1e-3));
-        assert!(settings.contains(" · arrêt automatique 0,001"), "{settings}");
-        assert!(end.ends_with(" passes, arrêt automatique"), "{end}");
+        assert!(settings.contains(" · early stopping 0,001"), "{settings}");
+        assert!(end.ends_with(" epochs, early stopping"), "{end}");
 
         let md = app.report_markdown().unwrap();
-        assert!(md.contains("| 2 | Régression ridge | vitesse 0,05 · passes 300 · pénalité 0,1 | Oui | 300 passes, "), "{md}");
+        assert!(md.contains("| 2 | Régression ridge | lr 0,05 · epochs 300 · alpha 0,1 | Oui | 300 epochs, "), "{md}");
         app.page = Page::Resultats;
         let _ = views::view(&app);
     }
