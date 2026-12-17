@@ -63,15 +63,19 @@ fn main() -> Result<(), ForgeError> {
     // 5. Résultats
     let report = get(&shop, eval, REPORT)?.as_report()?;
     match report {
-    EvaluationReport::Regression { r2, mae, .. } => {
+    EvaluationReport::Regression { r2, mae, rmse, .. } => {
         println!("R2  (test)         : {r2:.4}");
         println!("MAE (test)         : {mae:.4}");
+        println!("RMSE (test)        : {rmse:.4}");
     }
-    EvaluationReport::Classification { accuracy, precision, recall, f1, .. } => {
+    EvaluationReport::Classification { accuracy, precision, recall, f1, roc, .. } => {
         println!("Accuracy (test)    : {accuracy:.4}");
         println!("Precision          : {precision:.4}");
         println!("Recall             : {recall:.4}");
         println!("F1                 : {f1:.4}");
+        if let Some(roc) = roc {
+            println!("AUC                : {:.4}", roc.auc());
+        }
     }
 }
 

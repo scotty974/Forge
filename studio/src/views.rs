@@ -12,7 +12,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
-use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, ScatterChart};
+use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
 use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, score_pm, score_text, scoring_label, split_text};
@@ -1354,6 +1354,8 @@ fn metric_label(name: &str) -> String {
     match name {
         "R²" => "Part expliquée (R²)".into(),
         "MAE" => "Écart moyen".into(),
+        "RMSE" => "Écart quadratique (RMSE)".into(),
+        "AUC" => "Aire sous la courbe ROC (AUC)".into(),
         "Accuracy" => "Bonnes réponses".into(),
         "Précision" => "Précision des « oui »".into(),
         "Rappel" => "« Oui » retrouvés".into(),
@@ -1540,6 +1542,50 @@ fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     )
 }
 
+<<<<<<< HEAD
+/// Courbe ROC d'un classifieur et ce que veut dire son aire.
+fn roc_card(e: &EvalOut) -> Option<El<'_>> {
+    let roc = e.roc.as_ref()?;
+    let [[tn, fp], [fn_, tp]] = e.confusion();
+    let (fpr, tpr) = (fp as f32 / (fp + tn).max(1) as f32, tp as f32 / (tp + fn_).max(1) as f32);
+    let auc = roc.auc();
+    let verdict = if auc >= 0.9 {
+        "Le modèle distingue très bien les « oui » des « non »."
+    } else if auc >= 0.75 {
+        "Le modèle distingue bien les « oui » des « non »."
+    } else if auc >= 0.6 {
+        "Le modèle distingue un peu les « oui » des « non »."
+    } else if auc >= 0.4 {
+        "Le modèle ne fait guère mieux que le hasard pour classer les lignes."
+    } else {
+        "Le modèle classe les lignes à l'envers : les « non » reçoivent souvent une probabilité plus élevée que les « oui »."
+    };
+    let explain = column![
+        text(fmt::num(auc, 3)).size(26).font(BOLD).color(style::COPPER),
+        muted("aire sous la courbe (AUC) : 1 = parfait, 0,5 = hasard").size(12),
+        gap(4.0),
+        text(verdict).size(14),
+        text(format!("Pour un « oui » et un « non » tirés au hasard, le « oui » reçoit la probabilité la plus élevée dans {} des cas.", pct(auc)))
+            .size(13)
+            .color(style::MUTED),
+        text(format!("Point en cuivre : le seuil actuel de 50 % retrouve {} des « oui », avec {} de fausses alertes parmi les « non ».", pct(tpr), pct(fpr)))
+            .size(13)
+            .color(style::MUTED),
+    ]
+    .spacing(8);
+    Some(
+        card(
+            column![
+                row![section("Courbe ROC"), fill_x(), muted("pointillé : réponses au hasard").size(12)].align_y(Alignment::Center),
+                row![canvas(RocChart { points: &roc.points, current: (fpr, tpr) }).width(FillPortion(3)).height(280), container(explain).width(FillPortion(2))]
+                    .spacing(24)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .into(),
+    )
+=======
 // ---------- optimiser les paramètres ----------
 
 /// Réglages d'« Optimiser les paramètres » dans l'inspecteur : modèle, valeurs à
@@ -1942,6 +1988,7 @@ fn search_card<'a>(sr: &'a SearchOut, held_out: bool) -> El<'a> {
     // au-delà, la page deviendrait lente à afficher
     col = col.push(search_table(sr, 50, "toutes dans le rapport exporté")).push(text(note).size(12).color(style::MUTED));
     card(col).into()
+>>>>>>> origin/dev
 }
 
 /// Nom d'un modèle dans la comparaison, avec le réglage qui le distingue.
@@ -2280,6 +2327,9 @@ fn results_page(app: &App) -> El<'_> {
                 details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16))
             }
         };
+        if let Some(roc) = roc_card(e) {
+            details = details.push(roc);
+        }
     }
 
     let mut main = column![intro].spacing(32);

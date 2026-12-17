@@ -46,6 +46,23 @@ impl LogisticRegression {
     pub fn loss_history(&self) -> &[f32] {
         &self.loss_history
     }
+
+    // Probabilité de la classe 1 pour chaque ligne
+    fn probabilities(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+        x.iter()
+            .map(|item| {
+                if item.len() != self.weights.len() {
+                    return Err(ForgeError::LengthMismatch {
+                        context: "LogisticRegression::predict",
+                        left: item.len(),
+                        right: self.weights.len(),
+                    });
+                }
+                let z = item.iter().zip(&self.weights).map(|(i, w)| i * w).sum::<f32>() + self.bias;
+                Ok(sigmoid(z))
+            })
+            .collect()
+    }
 }
 
 impl Model for LogisticRegression {
@@ -58,33 +75,12 @@ impl Model for LogisticRegression {
     }
 
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
-        let mut pred: Vec<f32> = Vec::new();
+        let proba = self.probabilities(x)?;
+        Ok(proba.into_iter().map(|p| if p > 0.5 { 1.0 } else { 0.0 }).collect())
+    }
 
-        for item in x {
-            if item.len() != self.weights.len() {
-                return Err(ForgeError::LengthMismatch {
-                    context: "LogisticRegression::predict",
-                    left: item.len(),
-                    right: self.weights.len(),
-                });
-            }
-            let mut y = item
-                .iter()
-                .zip(&self.weights)
-                .map(|(i, w)| i * w)
-                .sum::<f32>()
-                + self.bias;
-
-            y = sigmoid(y);
-
-            if y > 0.5 {
-                y = 1.0
-            } else {
-                y = 0.0
-            }
-            pred.push(y);
-        }
-        Ok(pred)
+    fn predict_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
+        self.probabilities(x).map(Some)
     }
 
     fn fit_with_callback(
@@ -204,6 +200,19 @@ mod tests {
         let mut model = LogisticRegression::new(0.1, 5_000);
         model.fit(&x, &y).unwrap();
         model
+    }
+
+    // ---------- probabilités ----------
+
+    #[test]
+    fn probabilities_are_ordered_and_agree_with_predict() {
+        let (x, _) = separable();
+        let model = trained();
+        let proba = model.predict_proba(&x).unwrap().unwrap();
+        assert!(proba.windows(2).all(|w| w[0] <= w[1]), "x croissant, poids positif");
+        let pred = model.predict(&x).unwrap();
+        assert!(proba.iter().zip(&pred).all(|(p, c)| (0.0..=1.0).contains(p) && (*p > 0.5) == (*c == 1.0)));
+        assert!(matches!(model.predict_proba(&[vec![1.0, 2.0]]), Err(ForgeError::LengthMismatch { .. })));
     }
 
     // ---------- apprentissage ----------

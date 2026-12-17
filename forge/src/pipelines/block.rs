@@ -487,6 +487,7 @@ mod tests {
             ValueType::Report => Value::Report(EvaluationReport::Regression {
                 r2: 1.0,
                 mae: 0.0,
+                rmse: 0.0,
                 predictions: vec![],
             }),
             ValueType::Validation => Value::Validation(CrossValidationReport {
@@ -816,6 +817,7 @@ mod tests {
                 r2,
                 mae,
                 predictions,
+                ..
             } = report
             else {
                 panic!("rapport de régression attendu");

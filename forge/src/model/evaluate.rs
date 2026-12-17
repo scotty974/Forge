@@ -1,8 +1,8 @@
 use crate::{
     error::error::ForgeError, metrics::{
         classification::{
-            accuracy::accuracy, confusion_matrix::{confusion_matrix}, f1::f1_score, precision::precision, recall::recall,
-        }, error::{mae::mae, r2::r2},
+            accuracy::accuracy, confusion_matrix::{confusion_matrix}, f1::f1_score, precision::precision, recall::recall, roc::{RocCurve, roc_curve},
+        }, error::{mae::mae, mse::mean_squared_error, r2::r2, rmse::rmse},
     }, model::model::{Model, Task},
 };
 
@@ -10,6 +10,8 @@ pub enum EvaluationReport {
     Regression {
         r2: f32,
         mae: f32,
+        /// Comme la MAE, dans l'unité de la cible, mais les grosses erreurs pèsent plus.
+        rmse: f32,
         predictions: Vec<f32>,
     },
     Classification {
@@ -17,6 +19,9 @@ pub enum EvaluationReport {
         precision: f32,
         recall: f32,
         f1: f32,
+        /// Courbe ROC (son aire : `RocCurve::auc`). `None` si le modèle ne donne pas de
+        /// probabilités, ou si les lignes évaluées sont toutes de la même classe.
+        roc: Option<RocCurve>,
         predictions: Vec<f32>,
     },
 }
@@ -56,6 +61,7 @@ pub fn evaluate(
             EvaluationReport::Regression {
                 r2: r2_value,
                 mae: mae_value,
+                rmse: rmse(mean_squared_error(y_test, &y_pred)?),
                 predictions: y_pred,
             }
         }
@@ -64,12 +70,18 @@ pub fn evaluate(
             let cm = confusion_matrix(&y_pred, y_test)?;
             let precision = precision(cm);
             let recall = recall(cm);
+            let roc = match model.predict_proba(x_test)?.map(|scores| roc_curve(y_test, &scores)) {
+                // une seule classe : la courbe n'est pas définie, les autres mesures si
+                None | Some(Err(ForgeError::ConstantTarget { .. })) => None,
+                Some(curve) => Some(curve?),
+            };
 
             EvaluationReport::Classification {
                 accuracy: accuracy(cm),
                 precision: precision,
                 recall: recall,
                 f1: f1_score(precision, recall),
+                roc,
                 predictions: y_pred,
             }
         }
@@ -190,6 +202,7 @@ mod tests {
             precision: 0.6,
             recall: 0.75,
             f1: 0.67,
+            roc: None,
             predictions: vec![1.0, 0.0, 1.0],
         };
 
@@ -242,6 +255,43 @@ mod tests {
         let result = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test);
 
         assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
+    }
+
+    // ---------- RMSE et ROC ----------
+
+    #[test]
+    fn rmse_matches_hand_computation() {
+        // modèle y = 2x + 1 ; cibles décalées de 0, 0 et 3 : erreurs au carré 0, 0, 9
+        let (x_train, y_train, x_test, y_test) = data();
+        let mut model = LinearRegression::new();
+        let y_test = vec![y_test[0], y_test[1], y_test[2] + 3.0];
+        let report = train_evaluate(&mut model, &x_train, &y_train, &x_test, &y_test).unwrap();
+        let EvaluationReport::Regression { rmse, mae, .. } = report else { panic!("rapport de régression attendu") };
+        assert!((rmse - 3.0_f32.sqrt()).abs() < 1e-3, "rmse = {rmse}");
+        assert!((mae - 1.0).abs() < 1e-3, "mae = {mae}");
+    }
+
+    /// La courbe du rapport d'un k-NN (k = 1) entraîné sur x = y.
+    fn knn_roc(x_test: &[Vec<f32>], y_test: &[f32]) -> Option<RocCurve> {
+        let mut model = crate::classification::knn::KNearestNeighbors::new(1);
+        let report = train_evaluate(&mut model, &[vec![0.0], vec![1.0]], &[0.0, 1.0], x_test, y_test).unwrap();
+        let EvaluationReport::Classification { roc, .. } = report else { panic!("rapport de classification attendu") };
+        roc
+    }
+
+    #[test]
+    fn classifier_with_probabilities_gives_a_roc_curve() {
+        let x = [vec![0.1], vec![0.9], vec![0.2], vec![0.8]];
+        assert_eq!(knn_roc(&x, &[0.0, 1.0, 0.0, 1.0]).unwrap().auc(), 1.0);
+        assert_eq!(knn_roc(&x, &[0.0, 1.0, 1.0, 0.0]).unwrap().auc(), 0.5);
+    }
+
+    #[test]
+    fn no_roc_with_a_single_class_or_without_probabilities() {
+        assert_eq!(knn_roc(&[vec![0.1], vec![0.9]], &[1.0, 1.0]), None);
+        let (model, x_test, y_test) = classification_data();
+        let report = evaluate(&model, &x_test, &y_test).unwrap();
+        assert!(matches!(report, EvaluationReport::Classification { roc: None, .. }));
     }
 
     struct FakeClassifier {

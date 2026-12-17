@@ -1666,9 +1666,9 @@ impl App {
             }),
             "evaluation": self.eval_out().map(|e| {
                 let mut v = match e.metrics {
-                    runner::Metrics::Regression { r2, mae } => serde_json::json!({ "r2": r2, "mae": mae }),
-                    runner::Metrics::Classification { accuracy, precision, recall, f1 } => serde_json::json!({
-                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1,
+                    runner::Metrics::Regression { r2, mae, rmse } => serde_json::json!({ "r2": r2, "mae": mae, "rmse": rmse }),
+                    runner::Metrics::Classification { accuracy, precision, recall, f1, auc } => serde_json::json!({
+                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1, "auc": auc,
                     }),
                 };
                 v["n_test"] = e.y_true.len().into();

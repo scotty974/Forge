@@ -60,13 +60,13 @@ machine learning?**
 |---|---|
 | 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
 | 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
-| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
+| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
 | 🧪 **`preprocessing`** | `StandardScaler` (z-score, fitted on train only) |
 | 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target` · per-column statistics with `describe` |
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
-| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · Euclidean distance |
+| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · Euclidean distance |
 | 📊 **`plot`** | Loss curve (log scale) and *true vs predicted* scatter plot, rendered with `plotters` |
 | ⏱️ **`bench`** | Per-phase timing, a tracking global allocator for heap peaks, RSS sampling, JSON export |
 | 🚨 **`error`** | A single `ForgeError` enum: no panics, every failure comes back as a `Result` |
@@ -85,7 +85,7 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | Page | What it does |
 |---|---|
 | 🧩 **Éditeur** | Infinite canvas with pan, zoom, fit-to-view and a minimap. A searchable block library on the left, and an inspector on the right for the selected block's settings. |
-| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R² and MAE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1 and a confusion matrix. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
+| 📊 **Résultats** | A plain-language verdict first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint), a prediction form and a history of your runs. |
 | 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and choose which features to use. |
 
 ### Blocks
@@ -447,7 +447,7 @@ Forge/
 │       ├── input_treat/      CSV loader, Dataset, column statistics
 │       ├── utils/            split, shuffle, statistics, sigmoid
 │       ├── metrics/          MSE, RMSE, MAE, R² · confusion matrix, accuracy,
-│       │                     precision, recall, F1, distance
+│       │                     precision, recall, F1, ROC & AUC, distance
 │       ├── plot/             loss & prediction charts
 │       ├── bench/            timer, tracking allocator, JSON report
 │       └── error/            ForgeError
@@ -521,6 +521,7 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] Save and reopen a project (`.forge`)
 - [x] Logistic regression & classification metrics (confusion matrix, accuracy, precision, recall, F1)
 - [x] k-Nearest Neighbors
+- [x] RMSE in reports, ROC curve and AUC
 - [x] Compare several models on the same split
 - [x] Cross-validation and grid search
 - [ ] Load an exported model back for prediction
