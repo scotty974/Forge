@@ -17,7 +17,7 @@ use ml::model::evaluate::EvaluationReport;
 use ml::{
     classification::regression_logistic::LogisticRegression,
     input_treat::loader::load_csv,
-    metrics::error::r2::r2,
+    metrics::{classification::roc::RocCurve, error::r2::r2},
     model::{callback::Control, model::Model},
     pipelines::{
         block::{MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
@@ -196,8 +196,9 @@ pub fn loss_name(kind: BlockType) -> &'static str {
 /// Métriques d'un bloc « Évaluer », selon le type de modèle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Metrics {
-    Regression { r2: f32, mae: f32 },
-    Classification { accuracy: f32, precision: f32, recall: f32, f1: f32 },
+    Regression { r2: f32, mae: f32, rmse: f32 },
+    /// `auc` : absente si les lignes de vérification sont toutes de la même classe.
+    Classification { accuracy: f32, precision: f32, recall: f32, f1: f32, auc: Option<f32> },
 }
 
 impl Metrics {
@@ -220,13 +221,17 @@ impl Metrics {
     pub fn all(&self) -> Vec<(&'static str, String)> {
         use crate::fmt::num;
         match *self {
-            Metrics::Regression { r2, mae } => vec![("R²", num(r2, 3)), ("MAE", num(mae, 2))],
-            Metrics::Classification { accuracy, precision, recall, f1 } => vec![
-                ("Accuracy", num(accuracy, 3)),
-                ("Précision", num(precision, 3)),
-                ("Rappel", num(recall, 3)),
-                ("F1", num(f1, 3)),
-            ],
+            Metrics::Regression { r2, mae, rmse } => vec![("R²", num(r2, 3)), ("MAE", num(mae, 2)), ("RMSE", num(rmse, 2))],
+            Metrics::Classification { accuracy, precision, recall, f1, auc } => {
+                let mut all = vec![
+                    ("Accuracy", num(accuracy, 3)),
+                    ("Précision", num(precision, 3)),
+                    ("Rappel", num(recall, 3)),
+                    ("F1", num(f1, 3)),
+                ];
+                all.extend(auc.map(|a| ("AUC", num(a, 3))));
+                all
+            }
         }
     }
 
@@ -247,6 +252,8 @@ pub struct EvalOut {
     pub y_pred: Vec<f32>,
     /// Plus proches voisins : taux de bonnes réponses selon le nombre de voisins.
     pub k_curve: Option<KCurve>,
+    /// Classifieurs : la courbe ROC sur les lignes de vérification.
+    pub roc: Option<RocCurve>,
 }
 
 /// Taux de bonnes réponses pour k = 1, 2, … voisins (indice `i` ↔ `k = i + 1`).
@@ -565,10 +572,11 @@ fn run_inner(
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
-                let metrics = match *report {
-                    EvaluationReport::Regression { r2, mae, .. } => Metrics::Regression { r2, mae },
-                    EvaluationReport::Classification { accuracy, precision, recall, f1, .. } => {
-                        Metrics::Classification { accuracy, precision, recall, f1 }
+                let (metrics, roc) = match report {
+                    &EvaluationReport::Regression { r2, mae, rmse, .. } => (Metrics::Regression { r2, mae, rmse }, None),
+                    &EvaluationReport::Classification { accuracy, precision, recall, f1, ref roc, .. } => {
+                        let auc = roc.as_ref().map(RocCurve::auc);
+                        (Metrics::Classification { accuracy, precision, recall, f1, auc }, roc.clone())
                     }
                 };
                 let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
@@ -594,6 +602,7 @@ fn run_inner(
                     y_true: y_test.to_vec(),
                     y_pred: report.predictions().to_vec(),
                     k_curve,
+                    roc,
                 })
             }
         };
@@ -913,6 +922,12 @@ mod tests {
             panic!("métriques de classification attendues : {:?}", e.metrics);
         };
         assert!(accuracy > 0.9, "accuracy = {accuracy}");
+        // la courbe ROC passe par le point donné par les réponses du modèle (seuil de 50 %)
+        let [[tn, fp], [fn_, tp]] = e.confusion();
+        let (fpr, tpr) = (fp as f32 / (fp + tn) as f32, tp as f32 / (tp + fn_) as f32);
+        let roc = e.roc.as_ref().expect("courbe ROC attendue");
+        assert!(roc.points.iter().any(|p| (p.fpr, p.tpr) == (fpr, tpr)), "({fpr}, {tpr})");
+        assert!(e.metrics.all().iter().any(|(name, _)| *name == "AUC"));
         let total: usize = e.confusion().iter().flatten().sum();
         assert_eq!(total, e.y_true.len());
 

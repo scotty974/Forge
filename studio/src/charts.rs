@@ -5,6 +5,8 @@ use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke, Text, path::Arc};
 use iced::{Color, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, alignment, border};
 
+use ml::metrics::classification::roc::RocPoint;
+
 use crate::fmt;
 use crate::graph::{BlockType, Graph};
 use crate::runner::Neighbors;
@@ -388,6 +390,54 @@ impl<Message> canvas::Program<Message> for ConfusionChart {
                 });
             }
         }
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------- courbe ROC ----------
+
+/// Courbe ROC : « oui » retrouvés selon les fausses alertes, la diagonale du hasard
+/// en pointillé, et en cuivre le point du modèle (son seuil de 50 %).
+pub struct RocChart<'a> {
+    pub points: &'a [RocPoint],
+    /// (fausses alertes, « oui » retrouvés) avec les réponses du modèle.
+    pub current: (f32, f32),
+}
+
+impl<Message> canvas::Program<Message> for RocChart<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let plot = Rectangle::new(Point::new(52.0, 22.0), Size::new(bounds.width - 68.0, bounds.height - 66.0));
+        let at = |fpr: f32, tpr: f32| Point::new(plot.x + fpr * plot.width, plot.y + (1.0 - tpr) * plot.height);
+
+        let grid = Stroke::default().with_color(style::LINE).with_width(1.0);
+        for t in 0..=4 {
+            let v = t as f32 / 4.0;
+            let label = format!("{} %", v * 100.0);
+            frame.stroke(&Path::line(at(0.0, v), at(1.0, v)), grid);
+            frame.fill_text(small(label.clone(), at(0.0, v) - Vector::new(8.0, 0.0), alignment::Horizontal::Right));
+            frame.fill_text(small(label, at(v, 0.0) + Vector::new(0.0, 14.0), alignment::Horizontal::Center));
+        }
+        frame.fill_text(small("« oui » retrouvés".into(), Point::new(0.0, 6.0), alignment::Horizontal::Left));
+        frame.fill_text(small("fausses alertes".into(), at(1.0, 0.0) + Vector::new(0.0, 34.0), alignment::Horizontal::Right));
+
+        let mut chance = Stroke::default().with_color(Color { a: 0.4, ..style::INK }).with_width(1.5);
+        chance.line_dash = LineDash { segments: &[5.0, 4.0], offset: 0 };
+        frame.stroke(&Path::line(at(0.0, 0.0), at(1.0, 1.0)), chance);
+
+        let curve = Path::new(|b| {
+            b.move_to(at(0.0, 0.0));
+            for p in self.points {
+                b.line_to(at(p.fpr, p.tpr));
+            }
+        });
+        frame.stroke(&curve, Stroke::default().with_color(style::INK).with_width(2.0).with_line_join(LineJoin::Round));
+
+        let p = at(self.current.0, self.current.1);
+        frame.fill(&Path::circle(p, 9.0), style::COPPER_SOFT);
+        frame.fill(&Path::circle(p, 5.0), style::COPPER);
         vec![frame.into_geometry()]
     }
 }
