@@ -1049,6 +1049,37 @@ impl Graph {
         Some(self.edges.remove(i))
     }
 
+    /// Ce qui empêche d'entraîner, en phrases simples (vide : tout est prêt).
+    pub fn issues(&self) -> Vec<String> {
+        if self.nodes.is_empty() {
+            return vec!["Le plan de travail est vide".into()];
+        }
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            let inputs = n.kind.inputs();
+            let free: Vec<&str> = inputs.iter().map(|p| p.name).filter(|p| self.input_link(n.id, p).is_none()).collect();
+            let title = n.kind.title();
+            let feeds_others = self.edges.iter().any(|e| e.from == n.id);
+            if !free.is_empty() && free.len() == inputs.len() && feeds_others {
+                out.push(format!("« {title} » n'a aucune entrée reliée"));
+            } else if !free.is_empty() && free.len() == inputs.len() {
+                out.push(format!("« {title} » n'est relié à aucun bloc"));
+            } else if !free.is_empty() {
+                out.push(format!("« {title} » attend {}", free.join(", ")));
+            }
+            if n.kind == BlockType::LoadCsv && n.params.path.is_empty() {
+                out.push(format!("« {title} » : aucun fichier sélectionné"));
+            }
+            if n.kind == BlockType::SelectTarget && n.params.target.is_empty() {
+                out.push(format!("« {title} » : aucune colonne à prédire"));
+            }
+        }
+        if !self.nodes.iter().any(|n| n.kind.trains()) {
+            out.push("Aucun modèle à entraîner".into());
+        }
+        out
+    }
+
     /// Les entrées sans fil : ce qui empêche le lancement.
     pub fn unconnected_inputs(&self) -> Vec<(usize, &'static str)> {
         self.nodes

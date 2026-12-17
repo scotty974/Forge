@@ -119,6 +119,70 @@ impl RunResult {
             _ => None,
         }
     }
+
+    /// L'évaluation du modèle du bloc `model`.
+    pub fn eval_of(&self, graph: &Graph, model: usize) -> Option<&EvalOut> {
+        graph.nodes.iter().find_map(|n| self.eval(n.id).filter(|e| e.model == model))
+    }
+
+    /// Le fichier du modèle (format du moteur, relu par `ModelFile::load`), et comment il a
+    /// été obtenu : ces champs en plus sont ignorés à la lecture.
+    pub fn model_json(&self, graph: &Graph, id: usize) -> Result<String, String> {
+        #[derive(serde::Serialize)]
+        struct Export<'a> {
+            #[serde(flatten)]
+            file: &'a ml::model::persist::ModelFile,
+            #[serde(flatten)]
+            about: serde_json::Value,
+        }
+        let m = self.model(id).ok_or("aucun modèle entraîné")?;
+        let file = m.file.as_deref().map_err(String::clone)?;
+        let about = serde_json::json!({
+            "training": {
+                "block": m.kind.key(),
+                "epochs": m.epochs,
+                "max_epochs": m.max_epochs,
+                "stop": m.stop.label(),
+                "score_train": { "name": m.score_name(), "value": m.train_score },
+                "n_train": m.n_train,
+            },
+            "search": self.search(id).map(|s| {
+                use ml::model_selection::grid_search::ParamValue;
+                let best: serde_json::Map<String, serde_json::Value> = s
+                    .report
+                    .best_params
+                    .iter()
+                    .map(|(name, v)| {
+                        let v = match v {
+                            ParamValue::F32(v) => serde_json::json!(v),
+                            ParamValue::Usize(v) => serde_json::json!(v),
+                        };
+                        (name.to_string(), v)
+                    })
+                    .collect();
+                serde_json::json!({
+                    "best_params": best,
+                    "scoring": format!("{:?}", s.report.scoring).to_lowercase(),
+                    "best_score": s.report.best_score,
+                    "n_splits": s.report.n_splits,
+                    "evaluated": s.report.candidates.len(),
+                    "candidates": s.report.n_candidates,
+                    "stopped_early": s.report.stopped_early,
+                })
+            }),
+            "evaluation": self.eval_of(graph, id).map(|e| {
+                let mut v = match e.metrics {
+                    Metrics::Regression { r2, mae, rmse } => serde_json::json!({ "r2": r2, "mae": mae, "rmse": rmse }),
+                    Metrics::Classification { accuracy, precision, recall, f1, auc } => serde_json::json!({
+                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1, "auc": auc,
+                    }),
+                };
+                v["n_test"] = e.y_true.len().into();
+                v
+            }),
+        });
+        serde_json::to_string_pretty(&Export { file, about }).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -1050,7 +1114,7 @@ fn run_inner(
 
 /// Exécute le graphe ; `send` reçoit chaque événement sur le thread du moteur,
 /// avant que les commandes (pause, arrêt, annulation) soient relues.
-fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Result<RunResult, String> {
+pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Result<RunResult, String> {
     let c = compile(graph)?;
 
     let mut started: HashMap<LibId, Instant> = HashMap::new();

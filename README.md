@@ -174,6 +174,27 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
 Because the library returns a `ForgeError` instead of panicking, errors show up as readable
 messages (for example *"Line 12, Column 3: value abc is not a number"*) instead of a crash.
 
+### Run a pipeline without the window
+
+Save a pipeline in Forge Lab, then train it from a terminal, a scheduler or a CI job:
+
+```bash
+cd studio
+cargo build --release                       # builds target/release/forge
+target/release/forge run prix.forge         # writes prix.modele.json next to the pipeline
+target/release/forge run prix.forge --out models/prix.json
+```
+
+- The command trains exactly what the **Entraîner** button trains, on the CSV named in the pipeline,
+  and prints the test and train scores. The model file is the one Forge Lab exports, so the library can
+  [load it back to predict](#save-a-model-and-load-it-back).
+- The model is replaced in one step once training has succeeded. If anything fails, the previous file
+  is left as it was.
+- A pipeline with an unknown block, a missing link or no target is refused, never partly trained.
+- With several model blocks, each one gets its own file, with the block's name added to it.
+- Scores go to standard output, progress and errors to standard error. Exit code: `0` success,
+  `1` failure, `2` wrong command.
+
 ### Keyboard shortcuts
 
 | Key | Action |
@@ -505,6 +526,8 @@ Forge/
 │   ├── build.rs              generates the icon, embeds it in the Windows .exe
 │   ├── assets/fonts/         Inter (bundled UI font)
 │   └── src/
+│       ├── bin/forge.rs · cli.rs   `forge run`: train a pipeline without the window
+│       ├── lib.rs            what the app and `forge` share
 │       ├── main.rs           app state, messages, update loop
 │       ├── views.rs          pages, library, inspector, results panels
 │       ├── editor.rs         canvas: drag, pan, zoom, wiring

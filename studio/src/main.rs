@@ -5,12 +5,8 @@
 mod charts;
 mod editor;
 mod files;
-mod fmt;
-mod graph;
 mod guide;
 mod icon;
-mod project;
-mod runner;
 #[cfg(debug_assertions)]
 mod shots;
 mod style;
@@ -29,6 +25,7 @@ use ml::model_selection::cross_validation::CrossValidationReport;
 use ml::pipelines::value::ValueType;
 use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
+use forge_studio::{fmt, graph, project, runner};
 use graph::{BlockType, Fill, Graph, Preset, ScoreChoice, SearchModel, SplitChoice};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
 
@@ -838,9 +835,7 @@ impl App {
     }
 
     pub fn eval_out(&self) -> Option<&runner::EvalOut> {
-        let r = self.result.as_deref()?;
-        let model = self.model_id()?;
-        self.graph.nodes.iter().find_map(|n| r.eval(n.id).filter(|e| e.model == model))
+        self.result.as_deref()?.eval_of(&self.graph, self.model_id()?)
     }
 
     pub fn node_run(&self, id: usize) -> NodeRun {
@@ -897,33 +892,7 @@ impl App {
 
     /// Ce qui empêche d'entraîner, en phrases simples (vide : tout est prêt).
     pub fn issues(&self) -> Vec<String> {
-        if self.graph.nodes.is_empty() {
-            return vec!["Le plan de travail est vide".into()];
-        }
-        let mut out = Vec::new();
-        for n in &self.graph.nodes {
-            let inputs = n.kind.inputs();
-            let free: Vec<&str> = inputs.iter().map(|p| p.name).filter(|p| self.graph.input_link(n.id, p).is_none()).collect();
-            let title = n.kind.title();
-            let feeds_others = self.graph.edges.iter().any(|e| e.from == n.id);
-            if !free.is_empty() && free.len() == inputs.len() && feeds_others {
-                out.push(format!("« {title} » n'a aucune entrée reliée"));
-            } else if !free.is_empty() && free.len() == inputs.len() {
-                out.push(format!("« {title} » n'est relié à aucun bloc"));
-            } else if !free.is_empty() {
-                out.push(format!("« {title} » attend {}", free.join(", ")));
-            }
-            if n.kind == BlockType::LoadCsv && n.params.path.is_empty() {
-                out.push(format!("« {title} » : aucun fichier sélectionné"));
-            }
-            if n.kind == BlockType::SelectTarget && n.params.target.is_empty() {
-                out.push(format!("« {title} » : aucune colonne à prédire"));
-            }
-        }
-        if !self.graph.nodes.iter().any(|n| n.kind.trains()) {
-            out.push("Aucun modèle à entraîner".into());
-        }
-        out
+        self.graph.issues()
     }
 
     /// État de vérification pour la barre du bas : encre si tout va bien, cuivre sinon.
@@ -1846,63 +1815,9 @@ impl App {
         self.target_node().map(|n| n.params.target.clone()).filter(|t| !t.is_empty())
     }
 
-    /// Le fichier du modèle (format du moteur, relu par `ModelFile::load`), et comment il a
-    /// été obtenu : ces champs en plus sont ignorés à la lecture.
+    /// Le fichier du modèle affiché, et comment il a été obtenu.
     fn model_json(&self) -> Option<String> {
-        #[derive(serde::Serialize)]
-        struct Export<'a> {
-            #[serde(flatten)]
-            file: &'a ml::model::persist::ModelFile,
-            #[serde(flatten)]
-            about: serde_json::Value,
-        }
-        let m = self.model_out()?;
-        let file = m.file.as_ref().ok()?;
-        let about = serde_json::json!({
-            "training": {
-                "block": m.kind.key(),
-                "epochs": m.epochs,
-                "max_epochs": m.max_epochs,
-                "stop": m.stop.label(),
-                "score_train": { "name": m.score_name(), "value": m.train_score },
-                "n_train": m.n_train,
-            },
-            "search": self.model_id().and_then(|id| self.result.as_deref()?.search(id)).map(|s| {
-                use ml::model_selection::grid_search::ParamValue;
-                let best: serde_json::Map<String, serde_json::Value> = s
-                    .report
-                    .best_params
-                    .iter()
-                    .map(|(name, v)| {
-                        let v = match v {
-                            ParamValue::F32(v) => serde_json::json!(v),
-                            ParamValue::Usize(v) => serde_json::json!(v),
-                        };
-                        (name.to_string(), v)
-                    })
-                    .collect();
-                serde_json::json!({
-                    "best_params": best,
-                    "scoring": format!("{:?}", s.report.scoring).to_lowercase(),
-                    "best_score": s.report.best_score,
-                    "n_splits": s.report.n_splits,
-                    "evaluated": s.report.candidates.len(),
-                    "candidates": s.report.n_candidates,
-                    "stopped_early": s.report.stopped_early,
-                })
-            }),
-            "evaluation": self.eval_out().map(|e| {
-                let mut v = match e.metrics {
-                    runner::Metrics::Regression { r2, mae, rmse } => serde_json::json!({ "r2": r2, "mae": mae, "rmse": rmse }),
-                    runner::Metrics::Classification { accuracy, precision, recall, f1, auc } => serde_json::json!({
-                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1, "auc": auc,
-                    }),
-                };
-                v["n_test"] = e.y_true.len().into();
-                v
-            }),
-        });
-        serde_json::to_string_pretty(&Export { file, about }).ok()
+        self.result.as_deref()?.model_json(&self.graph, self.model_id()?).ok()
     }
 
     fn report_markdown(&self) -> Option<String> {
