@@ -210,7 +210,7 @@ impl Fill {
         }
     }
 
-    fn engine(self) -> ImputerStrategy {
+    pub fn engine(self) -> ImputerStrategy {
         match self {
             Fill::Mean => ImputerStrategy::Mean,
             Fill::Median => ImputerStrategy::Median,
@@ -657,6 +657,7 @@ impl Params {
                 n_splits: self.n_splits,
                 scoring: self.scoring.engine(),
                 seed: SEARCH_SEED,
+                fold_prep: Vec::new(),
             },
             BlockType::CrossValidate => BlockKind::CrossValidate {
                 space: self.fixed_space(),
@@ -664,10 +665,23 @@ impl Params {
                 n_splits: self.n_splits,
                 scoring: self.scoring.engine(),
                 seed: SEARCH_SEED,
+                fold_prep: Vec::new(),
             },
             BlockType::Evaluate => BlockKind::Evaluate,
         }
     }
+}
+
+/// D'où viennent les lignes d'un bloc à plis avant leur préparation (`Graph::fold_prep`).
+/// Tout est dans l'ordre d'exécution.
+#[derive(Debug, PartialEq)]
+pub struct FoldPrep {
+    /// Blocs « Normaliser » et « Compléter les manques » traversés.
+    pub steps: Vec<usize>,
+    /// Blocs « Séparer » à rejouer sur les lignes non préparées, et leur sortie suivie.
+    pub splits: Vec<(usize, &'static str)>,
+    /// Bloc et sortie qui donnent les lignes non préparées.
+    pub source: (usize, &'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -853,6 +867,36 @@ impl Graph {
             stack.extend(self.edges.iter().filter(|e| e.to == n).map(|e| e.from));
         }
         None
+    }
+
+    /// Les blocs « Normaliser » et « Compléter les manques » entre la cible et l'entrée
+    /// `x` de ce bloc, pour les recalculer dans chaque pli. `None` s'il n'y en a pas.
+    pub fn fold_prep(&self, id: usize) -> Option<FoldPrep> {
+        let x = ml::pipelines::block::X;
+        let mut link = self.input_link(id, x)?;
+        let (mut steps, mut splits) = (Vec::new(), Vec::new());
+        let mut found = None;
+        // pas de cycle possible (`connect` les refuse)
+        loop {
+            match self.kind(link.from) {
+                Some(BlockType::Normalisation | BlockType::Impute) => {
+                    steps.push(link.from);
+                    link = self.input_link(link.from, x)?;
+                    // seules les séparations en aval d'une préparation sont à refaire
+                    found = Some((link, splits.len()));
+                }
+                Some(BlockType::TrainTestSplit) => {
+                    splits.push((link.from, link.from_port));
+                    link = self.input_link(link.from, x)?;
+                }
+                _ => break,
+            }
+        }
+        let (source, n) = found?;
+        splits.truncate(n);
+        steps.reverse();
+        splits.reverse();
+        Some(FoldPrep { steps, splits, source: (source.from, source.from_port) })
     }
 
     /// Le bloc « Normaliser » qui alimente l'entrée `port` de `id`, directement ou en amont (via « Séparer »).

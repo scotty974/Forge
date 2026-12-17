@@ -1595,7 +1595,6 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
     let model = d.search_model;
     let classifier = model.is_classifier();
     let grid = d.grid();
-    let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
 
     // une liste de valeurs : le champ, puis ce qui a été compris ou ce qui ne va pas
     fn list_field<'a>(label: &'a str, placeholder: &'a str, value: &'a str, on: fn(String) -> Message, parsed: Result<Vec<String>, String>) -> El<'a> {
@@ -1677,19 +1676,21 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
     let mut hint = String::from(
         "À placer après « Séparer », sur x_train / y_train. Les lignes de vérification restent pour « Évaluer » : elles ne servent ni à entraîner ni à choisir le réglage.",
     );
-    hint.push_str(folds_note(normalized));
+    hint.push_str(folds_note(app, node.id));
     if classifier {
         hint.push_str(BINARY_NOTE);
     }
     body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
 }
 
-/// Ce que « Normaliser » change aux scores des plis, présent ou absent en amont.
-fn folds_note(normalized: bool) -> &'static str {
-    if normalized {
-        " « Normaliser » calcule ses moyennes sur toutes les lignes qu'il reçoit, avant le découpage en plis : les scores peuvent être légèrement optimistes."
-    } else {
-        " Ajoutez « Normaliser » en amont pour des résultats plus stables."
+/// Comment la préparation en amont se combine aux plis.
+fn folds_note(app: &App, id: usize) -> &'static str {
+    let prep = app.graph.fold_prep(id).is_some();
+    let normalized = app.graph.normalizer_of(id, ml::pipelines::block::X).is_some();
+    match (prep, normalized) {
+        (true, true) => " « Normaliser » et « Compléter les manques » sont recalculés dans chaque pli, sur ses lignes d'apprentissage seulement : le pli noté n'influence pas la préparation.",
+        (true, false) => " « Compléter les manques » est recalculé dans chaque pli, sur ses lignes d'apprentissage seulement. Ajoutez « Normaliser » en amont pour des résultats plus stables.",
+        _ => " Ajoutez « Normaliser » en amont pour des résultats plus stables.",
     }
 }
 
@@ -1734,7 +1735,6 @@ fn fold_settings<'a>(d: &'a Draft, explain: &'a str, score_title: &'a str, body:
 fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
     let d = &app.draft;
     let model = d.search_model;
-    let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
     body = body
         .push(field("Modèle à noter"))
         .push(pick_list(SearchModel::ALL, Some(model), Message::DraftSearchModel).padding(10).width(Fill).style(style::select))
@@ -1752,7 +1752,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
     let mut hint = String::from(
         "Pour comparer des réglages, placez ce bloc après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ». Pour simplement estimer un score, reliez-le directement à toutes les lignes.",
     );
-    hint.push_str(folds_note(normalized));
+    hint.push_str(folds_note(app, node.id));
     if model.is_classifier() {
         hint.push_str(BINARY_NOTE);
     }
@@ -1805,6 +1805,27 @@ fn fold_table<'a>(v: &ValidationOut) -> El<'a> {
     table.push(gap(6.0)).push(text(note).size(12).color(style::MUTED)).into()
 }
 
+/// Ce que l'écart entre les plis dit de la stabilité du modèle, en une phrase.
+/// Repères simples, pas un test statistique. `None` avec moins de 3 plis : trop peu
+/// pour juger un écart.
+fn stability_note(report: &ml::model_selection::cross_validation::CrossValidationReport) -> Option<&'static str> {
+    use ml::model_selection::scoring::Scoring;
+    if report.folds.len() < 3 {
+        return None;
+    }
+    // les erreurs sont dans l'unité de la cible : leur écart se juge par rapport à la moyenne
+    let spread = match report.scoring {
+        Scoring::Mse | Scoring::Rmse | Scoring::Mae if report.mean > 0.0 => report.std / report.mean,
+        _ => report.std,
+    };
+    Some(match spread {
+        s if s.is_nan() => return None,
+        s if s < 0.05 => "Score stable : il change peu d'un pli à l'autre.",
+        s if s < 0.15 => "Score assez stable : il varie un peu selon les lignes choisies.",
+        _ => "Score instable : il dépend beaucoup des lignes choisies. Un seul découpage pourrait être trompeur.",
+    })
+}
+
 /// Carte de la page Résultats : le score moyen, son écart et le détail des plis.
 fn validation_card<'a>(v: &'a ValidationOut) -> El<'a> {
     let r = &v.report;
@@ -1828,6 +1849,9 @@ fn validation_card<'a>(v: &'a ValidationOut) -> El<'a> {
     .spacing(18);
     if let Some(cut) = v.cut() {
         col = col.push(text(cut).size(13).color(style::COPPER));
+    }
+    if let Some(note) = stability_note(r) {
+        col = col.push(text(note).size(14));
     }
     col = col.push(fold_table(v)).push(
         text("Un écart faible : le score dépend peu des lignes choisies. Un écart élevé : il change beaucoup d'un pli à l'autre. Ce bloc ne garde aucun modèle : pour prédire, ajoutez un bloc modèle.")
@@ -2090,28 +2114,21 @@ fn history_block(app: &App, classifier: bool) -> El<'_> {
     let score_head = if classifier { "Bonnes réponses" } else { "Part expliquée" };
     let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
     let mut history = column![
-        row![head("Essai"), head("Modèle"), head(score_head), head("Vitesse"), head("Même échelle"), head("Fin"), head("")].padding([10, 20])
+        row![head("Essai"), head("Modèle"), head("Réglages").width(FillPortion(2)), head(score_head), head("Même échelle"), head("Fin"), head("")].spacing(12).padding([10, 20])
     ];
     let last = app.history.last().map_or(0, |r| r.run);
     let active = app.model_id();
     for r in &app.history {
         let current = r.run == last && Some(r.node) == active;
-        let end = match r.stop {
-            _ if r.validation.is_some() => r.validation.as_ref().map_or(String::new(), |v| {
-                format!("{} sur {}{}", fmt::count(v.folds.len(), "pli"), v.n_splits, if v.stopped_early { ", arrêt manuel" } else { "" })
-            }),
-            Some(s) if r.lr.is_some() => format!("{} passes, {s}", fmt::int(r.epochs)),
-            Some(s) => s.to_string(),
-            None => "—".into(),
-        };
         let line = row![
             text(format!("Essai {}", r.run)).size(14).width(Fill),
-            match (&r.searched, &r.validation) {
-                (Some(p), _) => column![text(r.model).size(14), text(format!("optimisé : {p}")).size(12).color(style::MUTED)],
-                (None, Some(_)) => column![text(r.model).size(14), text("validation croisée").size(12).color(style::MUTED)],
-                (None, None) => column![text(r.model).size(14)],
+            match (r.searched, &r.validation) {
+                (true, _) => column![text(r.model).size(14), text("optimisé").size(12).color(style::MUTED)],
+                (false, Some(_)) => column![text(r.model).size(14), text("validation croisée").size(12).color(style::MUTED)],
+                (false, None) => column![text(r.model).size(14)],
             }
             .width(Fill),
+            text(r.settings_or_dash()).size(13).width(FillPortion(2)),
             match &r.validation {
                 // la mesure choisie n'est pas toujours celle de la colonne
                 Some(v) => column![
@@ -2121,11 +2138,11 @@ fn history_block(app: &App, classifier: bool) -> El<'_> {
                 None => column![text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD)],
             }
             .width(Fill),
-            text(r.lr.map_or("—".into(), fmt::short)).size(14).width(Fill),
             text(if r.normalized { "oui" } else { "non" }).size(14).width(Fill),
-            text(end).size(13).color(style::MUTED).width(Fill),
+            text(r.end()).size(13).color(style::MUTED).width(Fill),
             text(if current { "Modèle actif" } else { "" }).size(12).color(style::COPPER).width(Fill),
         ]
+        .spacing(12)
         .padding([12, 20])
         .align_y(Alignment::Center);
         history = history.push(hline()).push(if current {
@@ -2573,7 +2590,7 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{one_hot_sentence, validation_sentence};
+    use super::{one_hot_sentence, stability_note, validation_sentence};
     use crate::graph::BlockType;
     use crate::runner::ValidationOut;
     use ml::model_selection::{
@@ -2609,6 +2626,32 @@ mod tests {
             validation_sentence(&v),
             "Bonnes réponses, moyenne ± écart-type. Validation arrêtée avant la fin : la moyenne porte sur 2 plis sur 5."
         );
+    }
+
+    #[test]
+    fn stability_note_judges_errors_relative_to_their_mean() {
+        let fold = FoldReport { score: 0.8, n_train: 40, n_test: 10, positive_share: None };
+        let note = |scoring, n, mean, std| {
+            stability_note(&CrossValidationReport {
+                scoring,
+                split: SplitKind::KFold,
+                n_splits: n,
+                folds: vec![fold.clone(); n],
+                mean,
+                std,
+                stopped_early: false,
+            })
+        };
+        assert!(note(Scoring::R2, 5, 0.8, 0.01).unwrap().starts_with("Score stable"));
+        assert!(note(Scoring::R2, 5, 0.8, 0.1).unwrap().starts_with("Score assez stable"));
+        assert!(note(Scoring::Accuracy, 5, 0.8, 0.2).unwrap().starts_with("Score instable"));
+        // 2 k€ d'écart : peu pour une erreur de 100, beaucoup pour une erreur de 4
+        assert!(note(Scoring::Mae, 5, 100.0, 2.0).unwrap().starts_with("Score stable"));
+        assert!(note(Scoring::Mae, 5, 4.0, 2.0).unwrap().starts_with("Score instable"));
+        // une erreur nulle partout ne divise pas par zéro
+        assert!(note(Scoring::Mae, 5, 0.0, 0.0).unwrap().starts_with("Score stable"));
+        assert_eq!(note(Scoring::R2, 2, 0.8, 0.01), None);
+        assert_eq!(note(Scoring::R2, 5, f32::NAN, f32::NAN), None);
     }
 
     // ---------- one_hot_sentence ----------

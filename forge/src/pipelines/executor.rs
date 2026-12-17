@@ -438,6 +438,7 @@ mod tests {
     fn grid_search() -> BlockKind {
         use crate::model_selection::{kfold::SplitKind, search_space::SearchSpace};
         BlockKind::GridSearch {
+            fold_prep: vec![],
             space: SearchSpace::MultipleLinearRegression {
                 lr: vec![0.01, 0.05],
                 epochs: vec![50],

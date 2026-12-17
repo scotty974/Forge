@@ -301,16 +301,36 @@ pub struct RunRecord {
     pub node: usize,
     /// Nom du modèle (« Régression multiple ») ; pour « Optimiser les paramètres », celui du modèle cherché.
     pub model: &'static str,
-    /// Réglages retenus par « Optimiser les paramètres ».
-    pub searched: Option<String>,
+    /// Réglages du modèle, en clair ; ceux retenus pour « Optimiser les paramètres ».
+    /// Vide si le modèle n'en a pas.
+    pub settings: String,
+    /// Réglages trouvés par « Optimiser les paramètres ».
+    pub searched: bool,
     /// Comment l'entraînement s'est terminé (« arrêté tout seul »).
     pub stop: Option<&'static str>,
-    pub lr: Option<f32>,
     pub normalized: bool,
     pub epochs: usize,
     pub metrics: Option<runner::Metrics>,
     /// Le score pli par pli, pour une « Validation croisée » (`metrics` reste vide).
     pub validation: Option<CrossValidationReport>,
+}
+
+impl RunRecord {
+    /// Comment l'essai s'est terminé : « 1 000 passes, nombre maximal de passes atteint ».
+    pub fn end(&self) -> String {
+        match (&self.validation, self.stop) {
+            (Some(v), _) => {
+                format!("{} sur {}{}", fmt::count(v.folds.len(), "pli"), v.n_splits, if v.stopped_early { ", arrêt manuel" } else { "" })
+            }
+            (None, Some(s)) if self.epochs > 0 => format!("{}, {s}", fmt::count(self.epochs, "passe")),
+            (None, Some(s)) => s.to_string(),
+            (None, None) => "—".into(),
+        }
+    }
+
+    pub fn settings_or_dash(&self) -> &str {
+        if self.settings.is_empty() { "—" } else { &self.settings }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -945,10 +965,10 @@ impl App {
             run,
             node: n.id,
             model: n.model_kind().title(),
-            searched: None,
+            // ceux retenus par une recherche ne sont connus qu'à la fin
+            settings: runner::settings_label(n),
+            searched: false,
             stop: None,
-            // la vitesse retenue par une recherche n'est connue qu'à la fin
-            lr: (n.kind != BlockType::GridSearch && n.model_kind().is_iterative()).then_some(n.params.lr),
             normalized: self.graph.normalizer_of(n.id, ml::pipelines::block::X).is_some(),
             epochs: 0,
             metrics: None,
@@ -1042,8 +1062,8 @@ impl App {
                     }
                     if let Some(s) = self.result.as_deref().and_then(|r| r.search(rec.node)) {
                         rec.model = s.model.kind.title();
-                        rec.searched = Some(s.best_params());
-                        rec.lr = s.report.best_params.get_f32(ml::model_selection::search_space::LR).ok();
+                        rec.settings = s.best_params();
+                        rec.searched = true;
                     }
                     rec.validation = self.result.as_deref().and_then(|r| r.validation(rec.node)).map(|v| v.report.clone());
                 }
@@ -1700,19 +1720,19 @@ impl App {
             s += &validation_markdown(v);
         }
         if !self.history.is_empty() {
-            s += "\n## Historique des exécutions\n\n| Essai | Modèle | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|---|\n";
+            s += "\n## Historique des exécutions\n\n| Essai | Modèle | Réglages | Normalisation | Fin | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|---|\n";
             for (i, r) in self.history.iter().enumerate() {
                 s += &format!(
                     "| {} | {} | {} | {} | {} | {} | {} |\n",
                     i + 1,
-                    match (&r.searched, &r.validation) {
-                        (Some(p), _) => format!("{} (optimisé : {p})", r.model),
-                        (None, Some(v)) => format!("{} (validation croisée, {} sur {})", r.model, fmt::count(v.folds.len(), "pli"), v.n_splits),
-                        (None, None) => r.model.to_string(),
+                    match (r.searched, &r.validation) {
+                        (true, _) => format!("{} (optimisé)", r.model),
+                        (false, Some(_)) => format!("{} (validation croisée)", r.model),
+                        (false, None) => r.model.to_string(),
                     },
-                    r.lr.map_or("—".into(), fmt::short),
+                    r.settings_or_dash(),
                     if r.normalized { "Oui" } else { "Non" },
-                    if r.validation.is_some() { "—".into() } else { r.epochs.to_string() },
+                    r.end(),
                     match &r.validation {
                         // pas une mesure sur les lignes de vérification : le dire
                         Some(v) => format!("{} {} (plis)", runner::scoring_label(v.scoring), runner::score_pm(v.scoring, v.mean, v.std)),
@@ -2377,9 +2397,9 @@ mod tests {
             run: 1,
             node: id,
             model: "?",
-            searched: None,
+            settings: String::new(),
+            searched: false,
             stop: None,
-            lr: None,
             normalized: true,
             epochs: 0,
             metrics: None,
@@ -2395,9 +2415,9 @@ mod tests {
         let rec = app.history.last().unwrap();
         assert_eq!(rec.model, BlockType::RidgeRegression.title());
         let best = app.result.as_deref().unwrap().search(id).unwrap().best_params();
-        assert_eq!(rec.searched.as_deref(), Some(best.as_str()));
-        assert!(rec.lr.is_some() && rec.epochs > 0);
-        assert!(app.report_markdown().unwrap().contains(&format!("(optimisé : {best})")));
+        assert!(rec.searched && rec.epochs > 0);
+        assert_eq!(rec.settings, best);
+        assert!(app.report_markdown().unwrap().contains(&format!("(optimisé) | {best} |")));
         let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
         assert!(json["search"]["best_params"]["lr"].is_number(), "{json}");
         assert_eq!(json["search"]["n_splits"], 3);
@@ -2571,12 +2591,39 @@ mod tests {
         assert!(md.contains(&format!("- Écart moyen (MAE), moyenne ± écart-type : {score}\n")), "{md}");
         assert!(md.contains("- Découpage : 5 plis k-fold\n") && md.contains("- Variables : a, b\n"), "{md}");
         assert!(md.contains("| 5 | ") && md.contains(" | 32 | 8 |\n"), "{md}");
-        assert!(md.contains("(validation croisée, 5 plis sur 5)"), "{md}");
+        assert!(md.contains("(validation croisée) | vitesse ") && md.contains(" | 5 plis sur 5 | "), "{md}");
         assert!(!md.contains("Poids appris"), "{md}");
         // les vues se construisent sans modèle
         app.page = Page::Resultats;
         let _ = views::view(&app);
         app.page = Page::Editeur;
+        let _ = views::view(&app);
+    }
+
+    #[test]
+    fn every_history_line_names_its_model_settings_and_end() {
+        let mut app = App::init();
+        app.graph = Graph::demo(line_csv("forge_main_history_settings.csv"), "y".into());
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        let mut launch = |kind, set: fn(&mut graph::Params)| {
+            let n = app.graph.node_mut(id).unwrap();
+            n.kind = kind;
+            n.params = graph::Params { lr: 0.05, epochs: 300, ..Default::default() };
+            set(&mut n.params);
+            launch_sync(&mut app);
+            let r = app.history.last().unwrap();
+            (r.settings.clone(), r.end())
+        };
+        let max = "300 passes, nombre maximal de passes atteint".to_string();
+        assert_eq!(launch(BlockType::MultipleRegression, |_| ()), ("vitesse 0,05 · passes 300".into(), max.clone()));
+        assert_eq!(launch(BlockType::RidgeRegression, |p| p.alpha = 0.1), ("vitesse 0,05 · passes 300 · pénalité 0,1".into(), max));
+        let (settings, end) = launch(BlockType::MultipleRegression, |p| (p.epochs, p.early_stop, p.tol) = (50_000, true, 1e-3));
+        assert!(settings.contains(" · arrêt automatique 0,001"), "{settings}");
+        assert!(end.ends_with(" passes, arrêt automatique"), "{end}");
+
+        let md = app.report_markdown().unwrap();
+        assert!(md.contains("| 2 | Régression ridge | vitesse 0,05 · passes 300 · pénalité 0,1 | Oui | 300 passes, "), "{md}");
+        app.page = Page::Resultats;
         let _ = views::view(&app);
     }
 

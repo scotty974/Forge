@@ -33,15 +33,15 @@ use ml::{
         search_space::{ALPHA, EPOCHS, K, LR},
     },
     pipelines::{
-        block::{DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, Y, Y_TEST, Y_TRAIN},
+        block::{BlockKind, DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, X_RAW, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with_events},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
-    preprocessing::one_hot::OneHotEncoder,
+    preprocessing::{one_hot::OneHotEncoder, prepared::PrepStep},
 };
 
-use crate::graph::{BlockType, Graph, Params};
+use crate::graph::{BlockType, FoldPrep, Graph, Node, Params};
 
 /// Pause, arrêt de l'entraînement et annulation, partagés avec l'interface.
 #[derive(Debug, Default)]
@@ -268,6 +268,32 @@ fn params_label<'a>(params: impl Iterator<Item = (&'a str, ParamValue)>) -> Stri
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// Les réglages du modèle d'un bloc, en clair. Vide si le modèle n'en a pas, ou pour
+/// « Optimiser les paramètres », qui ne les connaît qu'à la fin (`SearchOut::best_params`).
+pub fn settings_label(node: &Node) -> String {
+    let (p, kind) = (&node.params, node.model_kind());
+    if node.kind == BlockType::GridSearch {
+        return String::new();
+    }
+    let mut params = Vec::new();
+    if kind.is_iterative() {
+        params.extend([(LR, ParamValue::F32(p.lr)), (EPOCHS, ParamValue::Usize(p.epochs))]);
+    }
+    if kind == BlockType::RidgeRegression {
+        params.push((ALPHA, ParamValue::F32(p.alpha)));
+    }
+    if kind == BlockType::KNearestNeighbors {
+        params.push((K, ParamValue::Usize(p.k)));
+    }
+    let mut s = params_label(params.into_iter());
+    if kind.is_iterative()
+        && let Some(tol) = p.tol()
+    {
+        s.push_str(&format!(" · arrêt automatique {}", crate::fmt::exact(tol)));
+    }
+    s
 }
 
 /// Nom français d'une mesure de la recherche.
@@ -627,12 +653,36 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
             }
             _ => {}
         }
-        let id = p.add_blocks(params.engine(node.kind));
+        let mut kind = params.engine(node.kind);
+        if let (BlockKind::GridSearch { fold_prep, .. } | BlockKind::CrossValidate { fold_prep, .. }, Some(prep)) =
+            (&mut kind, graph.fold_prep(node.id))
+        {
+            *fold_prep = prep
+                .steps
+                .iter()
+                .filter_map(|id| graph.node(*id))
+                .map(|n| match n.kind {
+                    BlockType::Impute => PrepStep::Impute(n.params.fill.engine()),
+                    _ => PrepStep::Scale,
+                })
+                .collect();
+        }
+        let id = p.add_blocks(kind);
         gui_to_lib.insert(node.id, id);
         lib_to_gui.insert(id, node.id);
     }
 
+    let preps: HashMap<usize, FoldPrep> = graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, BlockType::GridSearch | BlockType::CrossValidate))
+        .filter_map(|n| Some((n.id, graph.fold_prep(n.id)?)))
+        .collect();
     for e in &graph.edges {
+        // « Validation croisée » ne lit que les lignes non préparées, reliées plus bas
+        if e.to_port == X && preps.contains_key(&e.to) && graph.kind(e.to) == Some(BlockType::CrossValidate) {
+            continue;
+        }
         p.connect(
             gui_to_lib[&e.from],
             e.from_port,
@@ -640,6 +690,9 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
             e.to_port,
         )
         .map_err(|err| err.to_string())?;
+    }
+    for (id, prep) in &preps {
+        connect_raw_rows(graph, &mut p, &gui_to_lib, *id, prep)?;
     }
 
     // la cible doit exister dans le fichier
@@ -673,6 +726,29 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         rows,
         _temp_files: temp_files,
     })
+}
+
+/// Relie un bloc à plis aux lignes non préparées. Les blocs « Séparer » traversés sont
+/// rejoués à l'identique (même graine, donc mêmes lignes) par des blocs moteur sans
+/// équivalent à l'écran : absents de `lib_to_gui`, ils n'envoient aucun événement.
+fn connect_raw_rows(
+    graph: &Graph,
+    p: &mut Pipeline,
+    gui_to_lib: &HashMap<usize, LibId>,
+    id: usize,
+    prep: &FoldPrep,
+) -> Result<(), String> {
+    let (mut from, mut port) = (gui_to_lib[&prep.source.0], prep.source.1);
+    for (split, out) in &prep.splits {
+        let node = graph.node(*split).ok_or("Bloc « Séparer » introuvable")?;
+        let y = graph.input_link(*split, Y).ok_or("Entrée « y » de « Séparer » non reliée.")?;
+        let copy = p.add_blocks(node.params.engine(node.kind));
+        p.connect(from, port, copy, X).map_err(|e| e.to_string())?;
+        p.connect(gui_to_lib[&y.from], y.from_port, copy, Y).map_err(|e| e.to_string())?;
+        (from, port) = (copy, *out);
+    }
+    let to_port = if graph.kind(id) == Some(BlockType::GridSearch) { X_RAW } else { X };
+    p.connect(from, port, gui_to_lib[&id], to_port).map_err(|e| e.to_string())
 }
 
 /// Champ CSV entre guillemets s'il contient un séparateur, un guillemet ou un saut de ligne.
@@ -938,16 +1014,9 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
             }
             BlockType::CrossValidate => {
                 let n_features = ctx.input(node.id, X)?.as_features().map_err(err)?.first().map_or(0, Vec::len);
-                let params = node.params.fixed_space().single().map_err(err)?;
-                let mut settings = params_label(params.iter().map(|(n, v)| (*n, *v)));
-                if node.model_kind().is_iterative()
-                    && let Some(tol) = node.params.tol()
-                {
-                    settings.push_str(&format!(" · arrêt automatique {}", crate::fmt::exact(tol)));
-                }
                 NodeOutput::Validation(ValidationOut {
                     model: node.model_kind(),
-                    settings,
+                    settings: settings_label(node),
                     features: ctx.feature_names(node.id, n_features),
                     report: ctx.value(lib, VALIDATION)?.as_validation().map_err(err)?.clone(),
                     duration: durations.get(&lib).copied().unwrap_or_default(),
@@ -1055,6 +1124,9 @@ fn folds_err(e: ml::error::error::ForgeError, block: BlockType, model: BlockType
         ForgeError::InvalidParameter { context: "SearchSpace::build", name, value, .. } => format!(
             "« {title} » : valeur invalide pour « {} » ({value}).",
             param_name(name)
+        ),
+        ForgeError::EmptyData { context: "Imputer::fit" } => format!(
+            "« {title} » : une colonne n'a aucune valeur dans les lignes d'apprentissage d'un pli. Réduisez le nombre de plis ou excluez cette colonne dans l'onglet Données."
         ),
         // se suffit à lui-même : il nomme déjà le bloc
         e @ ForgeError::Cancelled { .. } => err(e),
@@ -2690,6 +2762,106 @@ mod tests {
             assert_eq!(v.folds.iter().map(|f| f.score).collect::<Vec<_>>(), cv.fold_scores, "{split:?}");
             assert_eq!((v.mean, v.std), (cv.mean, cv.std));
         }
+    }
+
+    /// Deux colonnes avec des cases vides ; les dernières lignes sont très différentes.
+    fn gaps_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..40 {
+            let a = if i % 9 == 4 { String::new() } else { ((i * 7) % 11).to_string() };
+            let b = if i % 7 == 2 { String::new() } else { (((i * i * 3) % 17) * if i % 10 == 9 { 30 } else { 1 }).to_string() };
+            s.push_str(&format!("{a},{b},{}\n", u8::from((i * 7) % 11 + (i * 5) % 4 > 6)));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// CSV -> cible -> compléter -> normaliser -> « Séparer » -> bloc à plis.
+    fn prepared_demo(path: String, kind: BlockType) -> (Graph, usize) {
+        let mut g = Graph::default();
+        let mut add = |kind| g.add(kind, iced::Point::ORIGIN);
+        let (load, select, fill, norm) =
+            (add(BlockType::LoadCsv), add(BlockType::SelectTarget), add(BlockType::Impute), add(BlockType::Normalisation));
+        let (split, folds) = (add(BlockType::TrainTestSplit), add(kind));
+        g.node_mut(load).unwrap().params.path = path;
+        g.node_mut(select).unwrap().params.target = "y".into();
+        g.node_mut(fill).unwrap().params.fill = crate::graph::Fill::Median;
+        let p = &mut g.node_mut(folds).unwrap().params;
+        (p.search_model, p.k, p.grid_k, p.n_splits) = (SearchModel::Knn, 3, vec![3], 4);
+        for (from, out, to, input) in [
+            (load, DATASET, select, DATASET),
+            (select, X, fill, X),
+            (fill, X, norm, X),
+            (norm, X, split, X),
+            (select, Y, split, Y),
+            (split, "x_train", folds, X),
+            (split, Y_TRAIN, folds, Y),
+        ] {
+            g.connect(from, out, to, input).unwrap();
+        }
+        (g, folds)
+    }
+
+    #[test]
+    fn folds_relearn_the_preparation_made_before_the_split() {
+        use ml::{
+            classification::knn::KNearestNeighbors,
+            model_selection::cross_validation::cross_validate,
+            preprocessing::{imputer::ImputerStrategy, prepared::Prepared},
+            utils::split::train_test_split,
+        };
+        let path = gaps_csv("forge_studio_cv_prep.csv");
+        let data = load_csv(&path).unwrap();
+        let x: Vec<Vec<f32>> = data.rows().iter().map(|r| r[..2].to_vec()).collect();
+        let y: Vec<f32> = data.rows().iter().map(|r| r[2]).collect();
+
+        let (g, cv) = prepared_demo(path.clone(), BlockType::CrossValidate);
+        let p = &g.node(cv).unwrap().params;
+        let split_cv = p.split.engine().cv(p.n_splits, crate::graph::SEARCH_SEED);
+        let steps = [PrepStep::Impute(ImputerStrategy::Median), PrepStep::Scale];
+        let (x_train, _, y_train, _) = train_test_split(&x, &y, 0.2, Some(42)).unwrap();
+        let expected = cross_validate(
+            || Ok(Box::new(Prepared::new(&steps, Box::new(KNearestNeighbors::new(3))))),
+            &x_train,
+            &y_train,
+            &split_cv,
+            None,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded();
+        let r = run_inner(&g, &Controls::default(), &tx).unwrap();
+        let v = r.validation(cv).unwrap();
+        assert_eq!(v.report.folds.iter().map(|f| f.score).collect::<Vec<_>>(), expected.fold_scores);
+        assert_eq!(v.features, ["a", "b"]);
+        // le « Séparer » rejoué reste invisible : un démarrage par bloc affiché
+        let mut started = 0;
+        while let Ok(ev) = rx.try_recv() {
+            started += usize::from(matches!(ev, RunEvent::Started(_)));
+        }
+        assert_eq!(started, g.nodes.len());
+
+        let (g, gs) = prepared_demo(path, BlockType::GridSearch);
+        let r = run_sync(g).unwrap();
+        assert_eq!(r.search(gs).unwrap().report.candidates[0].report.as_ref().unwrap().fold_scores, expected.fold_scores);
+    }
+
+    #[test]
+    fn fold_prep_follows_the_preparation_blocks() {
+        let (mut g, cv) = prepared_demo(String::new(), BlockType::CrossValidate);
+        let id = |g: &Graph, k| g.first(|b| b == k).unwrap();
+        let (select, fill, norm) = (id(&g, BlockType::SelectTarget), id(&g, BlockType::Impute), id(&g, BlockType::Normalisation));
+        let split = id(&g, BlockType::TrainTestSplit);
+        assert_eq!(
+            g.fold_prep(cv),
+            Some(FoldPrep { steps: vec![fill, norm], splits: vec![(split, "x_train")], source: (select, X) })
+        );
+        // rien à recalculer : « Séparer » relié directement à la cible
+        g.remove(norm);
+        g.remove(fill);
+        g.connect(select, X, split, X).unwrap();
+        assert_eq!(g.fold_prep(cv), None);
     }
 
     #[test]

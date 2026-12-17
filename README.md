@@ -63,7 +63,7 @@ machine learning?**
 | 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
-| 🧪 **`preprocessing`** | `StandardScaler` (z-score, fitted on train only) |
+| 🧪 **`preprocessing`** | `StandardScaler` (z-score) · `Imputer` (mean or median) · `OneHotEncoder` · `Prepared` (a model bundled with its preprocessing, refitted on each fold's training rows) |
 | 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target` · per-column statistics with `describe` |
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
 | 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · Euclidean distance |
@@ -113,7 +113,8 @@ that would create a cycle are refused.
 Add several model blocks to the same pipeline, each with its own **Évaluer** block. They all train
 on the same split, and **Résultats** opens with a comparison table: main score, second metric,
 train score and training time for each model. Click a row to see that model's details. The run
-history below it compares your successive runs.
+history below it compares your successive runs, with each model's settings and how its training
+ended; the Markdown report includes the same table.
 
 ### Tune and validate
 
@@ -127,8 +128,9 @@ history below it compares your successive runs.
 The split is stratified for classifiers and plain k-fold for regression, unless you choose.
 
 > [!NOTE]
-> **Normaliser** runs before the rows are split into folds, so cross-validated scores can be
-> slightly optimistic.
+> Inside each fold, **Normaliser** and **Compléter les manques** are recomputed from the fold's
+> training rows only, even when they sit before **Séparer**: the scored rows never influence the
+> preparation. **Encoder le texte** still learns its categories from the whole file.
 
 ### Workflow
 
