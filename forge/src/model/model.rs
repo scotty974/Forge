@@ -1,9 +1,15 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     error::error::ForgeError,
-    model::callback::{Control, EpochInfo},
+    model::{
+        callback::{Control, EpochInfo},
+        persist::SavedModel,
+    },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Task {
     Regression,
     Classification,
@@ -35,5 +41,11 @@ pub trait Model {
 
     fn task(&self) -> Task {
         Task::Regression
+    }
+
+    /// Ce que le modèle a appris, pour l'enregistrer (voir `model::persist::ModelFile`).
+    /// `NotFitted` avant `fit` ; `InvalidConfig` pour un modèle qui ne s'enregistre pas.
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        Err(ForgeError::InvalidConfig { context: "Model::to_saved", reason: format!("{} can't be saved", self.name()) })
     }
 }

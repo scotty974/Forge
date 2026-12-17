@@ -61,7 +61,7 @@ machine learning?**
 | 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
 | 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
 | 🌳 **`tree`** | `DecisionTree` (CART) for regression or a 0/1 target: maximum depth, minimum rows to split, class probabilities, and the path a row follows from the root to its leaf |
-| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
+| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) · `ModelFile` saves a trained model with its preprocessing as JSON and loads it back to predict |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
 | 🧪 **`preprocessing`** | `StandardScaler` (z-score) · `Imputer` (mean or median) · `OneHotEncoder` · `Prepared` (a model bundled with its preprocessing, refitted on each fold's training rows) |
@@ -154,8 +154,9 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
 5. **Save the project** (`Ctrl S`) as a `.forge` file: blocks, settings, positions and wires, as
    JSON. CSV paths under the project folder are stored relative to it, so the folder can be moved.
    Run results are not saved.
-6. **Export** the trained model (`modele.json`: model type, target, features, weights and bias or
-   *k*, scaler parameters, training info, evaluation) or a Markdown report (`rapport.md`), or copy
+6. **Export** the trained model (`modele.json`: columns, text categories, imputed values, scaling
+   and the model itself, plus training info and evaluation), which the library can
+   [load back to predict](#save-a-model-and-load-it-back), or a Markdown report (`rapport.md`), or copy
    the report to the clipboard.
 
 Because the library returns a `ForgeError` instead of panicking, errors show up as readable
@@ -378,6 +379,32 @@ for model in models.iter_mut() {
 }
 ```
 
+### Save a model and load it back
+
+A `ModelFile` holds everything needed to predict from a raw row: column order, text categories,
+fitted preprocessing and the model. It is also what **Exporter le modèle** writes in Forge Lab.
+
+```rust
+use std::collections::HashMap;
+use ml::model::{model::Model, persist::ModelFile};
+
+// after training: `scaler` is the fitted StandardScaler, `features` the column names in order
+ModelFile::new(&model, features)?.with_target("prix_k_euros").with_step(&scaler).save("modele.json")?;
+
+// later, in another program
+let file = ModelFile::load("modele.json")?;
+let model = file.build()?;
+let record: HashMap<String, String> = [
+    ("surface_m2", "70"), ("chambres", "3"), ("distance_centre_km", "5"),
+    ("annee_construction", "1990"), ("etage", "2"),
+].map(|(k, v)| (k.to_string(), v.to_string())).into();
+let prediction = model.predict(&[file.row(&record)?])?; // scaling is applied by the model
+```
+
+A loaded model only predicts: calling `fit` on it is an error. Damaged, inconsistent or more recent
+files are refused with a `ForgeError`. Files exported before this format (no `"format"` field) can't
+be loaded: export the model again.
+
 ## 🏁 Rust vs Python benchmark
 
 `python/main.py` runs the **same pipeline** as Forge with scikit-learn (load → split → scale →
@@ -535,7 +562,8 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] RMSE in reports, ROC curve and AUC
 - [x] Compare several models on the same split
 - [x] Cross-validation and grid search
-- [ ] Load an exported model back for prediction
+- [x] Save a trained model with its preprocessing, and load it back from the library
+- [ ] Open an exported model in Forge Lab
 - [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)
 - [ ] k-Means clustering

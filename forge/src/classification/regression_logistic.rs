@@ -3,6 +3,7 @@ use crate::{
     model::{
         callback::{Control, EpochInfo},
         model::{Model, Task},
+        persist::SavedModel,
     },
     utils::sigmoid::sigmoid,
 };
@@ -28,6 +29,11 @@ impl LogisticRegression {
             loss_history: Vec::new(),
             tol: None,
         }
+    }
+
+    /// Un modèle déjà entraîné, pour prédire.
+    pub(crate) fn from_parts(weights: Vec<f32>, bias: f32) -> Self {
+        LogisticRegression { weights, bias, ..Self::new(0.0, 0) }
     }
 
     pub fn with_tolerance(mut self, tol: f32) -> Self {
@@ -68,6 +74,13 @@ impl LogisticRegression {
 impl Model for LogisticRegression {
     fn name(&self) -> &'static str {
         "Logistic Regression"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        if self.weights.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        Ok(SavedModel::LogisticRegression { weights: self.weights.clone(), bias: self.bias })
     }
 
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {

@@ -29,6 +29,7 @@ use ml::{
         callback::Control,
         explain::{Explanation, explain_linear},
         model::Model,
+        persist::ModelFile,
     },
     model_selection::{
         cross_validation::CrossValidationReport,
@@ -43,7 +44,7 @@ use ml::{
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
-    preprocessing::{one_hot::OneHotEncoder, prepared::PrepStep},
+    preprocessing::{imputer::Imputer, one_hot::OneHotEncoder, prepared::PrepStep, scaler::StandardScaler},
     tree::decision_tree::{DecisionTree, Split},
 };
 
@@ -402,6 +403,9 @@ pub struct ModelOut {
     pub neighbors: Option<Neighbors>,
     /// Arbre de décision : ses questions, dans l'espace d'entrée du modèle (pas de poids).
     pub tree: Option<DecisionTree>,
+    /// Le modèle du moteur et toute sa préparation, prêts à enregistrer ; ou pourquoi
+    /// ils ne peuvent pas l'être (l'entraînement, lui, est valable).
+    pub file: Result<Arc<ModelFile>, String>,
 }
 
 /// Ce que mémorise un modèle des plus proches voisins.
@@ -1433,6 +1437,41 @@ impl Extract<'_> {
         Ok(params)
     }
 
+    /// Le fichier du modèle de `gui` : il reçoit des lignes telles que dans le CSV. Les
+    /// étapes sont réapprises sur les mêmes lignes que leurs blocs, donc à l'identique.
+    fn model_file(&self, gui: usize, model: &dyn Model, features: Vec<String>) -> Result<ModelFile, String> {
+        let mut file = ModelFile::new(model, features).map_err(err)?;
+        for id in self.graph.fold_prep(gui).map(|p| p.steps).unwrap_or_default() {
+            let node = self.graph.node(id).ok_or("Bloc introuvable")?;
+            let x = self.input(id, X)?.as_features().map_err(err)?;
+            file = if node.kind == BlockType::Impute {
+                let mut imputer = Imputer::new(node.params.fill.engine());
+                imputer.fit(x).map_err(err)?;
+                file.with_step(&imputer)
+            } else {
+                let mut scaler = StandardScaler::new();
+                scaler.fit(x).map_err(err)?;
+                file.with_step(&scaler)
+            };
+        }
+        let Some(select) = self.graph.upstream(gui, |k| k == BlockType::SelectTarget) else { return Ok(file) };
+        if let Some(n) = self.graph.node(select) {
+            file = file.with_target(n.params.target.clone());
+        }
+        // les blocs « Encoder le texte » entre le CSV et la cible
+        let mut link = self.graph.input_link(select, DATASET);
+        while let Some(id) = link.map(|l| l.from).filter(|id| self.graph.kind(*id) == Some(BlockType::OneHotEncode)) {
+            let text = self.input(id, DATASET)?.as_dataset().map_err(err)?.text_columns();
+            if !text.is_empty() {
+                let mut encoder = OneHotEncoder::new();
+                encoder.fit(text).map_err(err)?;
+                file = file.with_encoder(&encoder);
+            }
+            link = self.graph.input_link(id, DATASET);
+        }
+        Ok(file)
+    }
+
     /// Le modèle sorti par `gui`, entraîné comme un bloc `kind` avec `params`.
     fn model(
         &self,
@@ -1500,6 +1539,7 @@ impl Extract<'_> {
 
         let pred = model.predict(x_train).map_err(err)?;
         let features = self.feature_names(gui, n_features);
+        let file = self.model_file(gui, model, features.clone()).map(Arc::new);
 
         Ok(ModelOut {
             kind,
@@ -1530,6 +1570,7 @@ impl Extract<'_> {
                 y: y_train.to_vec(),
             }),
             tree,
+            file,
         })
     }
 }
@@ -1856,6 +1897,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Relit le fichier d'un modèle et prédit les lignes de vérification en repartant du
+    /// CSV, sans rien de Studio : mêmes réponses que « Évaluer », au bit près.
+    fn assert_file_predicts_like_evaluate(g: Graph) -> ModelFile {
+        let model = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        let split = g.node(g.first(|k| k == BlockType::TrainTestSplit).unwrap()).unwrap().params.clone();
+        let path = g.node(g.first(|k| k == BlockType::LoadCsv).unwrap()).unwrap().params.path.clone();
+        let r = run_sync(g).unwrap();
+        let json = r.model(model).unwrap().file.as_ref().unwrap().to_json().unwrap();
+        let file = ModelFile::from_json(&json).unwrap();
+
+        let csv = std::fs::read_to_string(path).unwrap();
+        let mut lines = csv.lines();
+        let headers: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let mut rows = Vec::new();
+        for line in lines {
+            let record = headers.iter().zip(line.split(',')).map(|(h, v)| (h.to_string(), v.to_string())).collect();
+            rows.push(file.row(&record).unwrap());
+        }
+        let y = vec![0.0; rows.len()];
+        let (_, x_test, _, _) = ml::utils::split::train_test_split(&rows, &y, split.test_size, split.shuffle.then_some(42)).unwrap();
+        let e = r.eval(eval).unwrap();
+        assert_eq!(file.build().unwrap().predict(&x_test).unwrap(), e.y_pred);
+        assert_eq!(file.target.as_deref(), Some("y"));
+        file
+    }
+
+    #[test]
+    fn an_exported_model_predicts_from_the_raw_csv_like_evaluate() {
+        for (i, kind) in [
+            BlockType::MultipleRegression,
+            BlockType::RidgeRegression,
+            BlockType::RegressionTree,
+            BlockType::LogisticRegression,
+            BlockType::KNearestNeighbors,
+            BlockType::ClassificationTree,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("forge_studio_file_{i}.csv");
+            let mut g = Graph::demo(if kind.is_classifier() { binary_csv(&name) } else { csv(&name) }, "y".into());
+            let id = g.first(BlockType::is_model).unwrap();
+            g.node_mut(id).unwrap().kind = kind;
+            assert_eq!(assert_file_predicts_like_evaluate(g).prep.len(), 1, "{kind:?}");
+        }
+        // cases vides puis normalisation : deux étapes, dans l'ordre
+        let (g, _) = impute_demo("forge_studio_file_impute.csv", crate::graph::Fill::Median);
+        use ml::model::persist::SavedStep;
+        let file = assert_file_predicts_like_evaluate(g);
+        assert!(matches!(file.prep[..], [SavedStep::Impute { .. }, SavedStep::Scale { .. }]), "{:?}", file.prep);
+        // colonne texte : demandée telle quelle, pas en colonnes 0 / 1
+        let (g, _) = one_hot_demo("forge_studio_file_one_hot.csv");
+        assert_eq!(assert_file_predicts_like_evaluate(g).text_columns.len(), 1);
+        // modèle retenu par une recherche
+        let (g, _, _) = search_demo(csv("forge_studio_file_search.csv"), crate::graph::SearchModel::RegressionTree);
+        assert_file_predicts_like_evaluate(g);
     }
 
     #[test]
@@ -2657,6 +2757,7 @@ mod tests {
             n_train: 0,
             neighbors: None,
             tree: None,
+            file: Err(String::new()),
         };
         SearchOut::new(model, report)
     }

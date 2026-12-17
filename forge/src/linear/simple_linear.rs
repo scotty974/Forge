@@ -1,6 +1,6 @@
 use crate::{
     error::error::ForgeError,
-    model::model::Model,
+    model::{model::Model, persist::SavedModel},
     utils::calcul_linear::get_coefficient,
 };
 
@@ -17,6 +17,11 @@ impl LinearRegression {
         }
     }
 
+    /// Un modèle déjà entraîné, pour prédire.
+    pub(crate) fn from_parts(slope: f32, intercept: f32) -> Self {
+        LinearRegression { weights: slope, bias: intercept }
+    }
+
     pub fn slope(&self) -> f32 {
         self.weights
     }
@@ -29,6 +34,10 @@ impl LinearRegression {
 impl Model for LinearRegression {
     fn name(&self) -> &'static str {
         "Linear Regression"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        Ok(SavedModel::SimpleLinearRegression { slope: self.weights, intercept: self.bias })
     }
 
     fn fit(

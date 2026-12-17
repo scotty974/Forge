@@ -22,6 +22,16 @@ impl Imputer {
         }
     }
 
+    /// Valeur de remplacement de chaque colonne. Vide avant `fit`.
+    pub fn fill_values(&self) -> &[f32] {
+        &self.fill_value
+    }
+
+    /// Une étape déjà apprise (la stratégie ne sert qu'à `fit`).
+    pub(crate) fn from_parts(fill_value: Vec<f32>) -> Self {
+        Imputer { strategy: ImputerStrategy::Mean, fill_value }
+    }
+
     pub fn fit(&mut self, data: &[Vec<f32>]) -> Result<(), ForgeError> {
         if data.is_empty() {
             return Err(ForgeError::EmptyData {

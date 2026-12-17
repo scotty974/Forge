@@ -1,8 +1,6 @@
-use std::{fs::File, io::BufWriter};
-
 use crate::{
     error::error::ForgeError, model::{
-        callback::{Control, EpochInfo}, model::{Model, Task},
+        callback::{Control, EpochInfo}, model::{Model, Task}, persist::SavedModel,
     },
 };
 
@@ -30,6 +28,11 @@ impl MultipleLinearRegression {
         }
     }
 
+    /// Un modèle déjà entraîné, pour prédire.
+    pub(crate) fn from_parts(weights: Vec<f32>, bias: f32) -> Self {
+        MultipleLinearRegression { weights, bias, ..Self::new(0.0, 0) }
+    }
+
     pub fn with_tolerance(mut self, tol: f32) -> Self {
         self.tol = Some(tol);
         self
@@ -55,6 +58,13 @@ impl MultipleLinearRegression {
 impl Model for MultipleLinearRegression {
     fn name(&self) -> &'static str {
         "Multiple Linear Regression"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        if self.weights.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        Ok(SavedModel::MultipleLinearRegression { weights: self.weights.clone(), bias: self.bias })
     }
 
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {

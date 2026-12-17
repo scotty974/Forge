@@ -70,6 +70,11 @@ impl OneHotEncoder {
         (2..=self.max_categories).contains(&distinct_categories(col).len())
     }
 
+    // Colonnes apprises et leurs catégories (vides pour une colonne constante ignorée)
+    pub fn categories(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.columns.iter().map(|c| (c.name.as_str(), c.categories.as_slice()))
+    }
+
     // Colonnes apprises mais ignorées car constantes (une seule catégorie)
     pub fn skipped_columns(&self) -> Vec<&str> {
         self.columns

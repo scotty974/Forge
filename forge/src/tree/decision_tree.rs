@@ -1,11 +1,16 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     error::error::ForgeError,
     metrics::classification::confusion_matrix::check_binary_labels,
-    model::model::{Model, Task},
+    model::{
+        model::{Model, Task},
+        persist::SavedModel,
+    },
 };
 
 /// Une question posée par l'arbre : `x[feature] <= threshold` ?
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Split {
     pub feature: usize,
     pub threshold: f32,
@@ -15,13 +20,14 @@ pub struct Split {
 }
 
 /// Un nœud de l'arbre. Sans `split`, c'est une feuille.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     /// Moyenne de la cible sur les lignes d'entraînement du nœud ; en
     /// classification, c'est donc la part de la classe 1.
     pub value: f32,
     /// Nombre de lignes d'entraînement passées par ce nœud.
     pub n_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Split>,
 }
 
@@ -48,6 +54,11 @@ impl DecisionTree {
     /// Profondeur illimitée, et au moins 2 lignes pour découper un nœud.
     pub fn new(task: Task) -> Self {
         DecisionTree { task, max_depth: None, min_samples_split: 2, n_features: 0, nodes: Vec::new() }
+    }
+
+    /// Un arbre déjà entraîné, pour prédire.
+    pub(crate) fn from_parts(task: Task, n_features: usize, nodes: Vec<Node>) -> Self {
+        DecisionTree { n_features, nodes, ..Self::new(task) }
     }
 
     /// Nombre maximal de questions entre la racine et une feuille.
@@ -148,6 +159,13 @@ fn best_split(x: &[Vec<f32>], y: &[f64], rows: &[usize], n_features: usize) -> O
 impl Model for DecisionTree {
     fn name(&self) -> &'static str {
         "Decision Tree"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        if self.nodes.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        Ok(SavedModel::DecisionTree { task: self.task, n_features: self.n_features, nodes: self.nodes.clone() })
     }
 
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {

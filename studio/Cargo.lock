@@ -1944,6 +1944,7 @@ dependencies = [
  "memory-stats",
  "plotters",
  "rand",
+ "serde",
  "serde_json",
 ]
 

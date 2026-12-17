@@ -1546,6 +1546,10 @@ impl App {
             }
             Message::ShowErrors(on) => self.show_errors = on,
             Message::ExportModel => {
+                if let Some(Err(e)) = self.model_out().map(|m| &m.file) {
+                    self.notice = Some(format!("Ce modèle ne peut pas être exporté : {e}"));
+                    return Task::none();
+                }
                 let Some(json) = self.model_json() else { return Task::none() };
                 return save_file("modele.json", json);
             }
@@ -1733,25 +1737,21 @@ impl App {
         self.target_node().map(|n| n.params.target.clone()).filter(|t| !t.is_empty())
     }
 
+    /// Le fichier du modèle (format du moteur, relu par `ModelFile::load`), et comment il a
+    /// été obtenu : ces champs en plus sont ignorés à la lecture.
     fn model_json(&self) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Export<'a> {
+            #[serde(flatten)]
+            file: &'a ml::model::persist::ModelFile,
+            #[serde(flatten)]
+            about: serde_json::Value,
+        }
         let m = self.model_out()?;
-        let value = serde_json::json!({
-            "model": m.kind.key(),
-            "target": self.target_name(),
-            "features": m.features,
-            "weights": m.weights,
-            "bias": m.bias,
-            "k": m.neighbors.as_ref().map(|n| n.k),
-            // racine en premier ; seuils dans l'espace d'entrée du modèle, comme les poids
-            "tree": m.tree.as_ref().map(|t| t.nodes().iter().map(|n| serde_json::json!({
-                "value": n.value,
-                "n_samples": n.n_samples,
-                "split": n.split.as_ref().map(|s| serde_json::json!({
-                    "feature": s.feature, "threshold": s.threshold, "left": s.left, "right": s.right,
-                })),
-            })).collect::<Vec<_>>()),
-            "scaler": m.scaling.as_ref().map(|(mean, std)| serde_json::json!({ "mean": mean, "std": std })),
+        let file = m.file.as_ref().ok()?;
+        let about = serde_json::json!({
             "training": {
+                "block": m.kind.key(),
                 "epochs": m.epochs,
                 "max_epochs": m.max_epochs,
                 "stop": m.stop.label(),
@@ -1793,7 +1793,7 @@ impl App {
                 v
             }),
         });
-        serde_json::to_string_pretty(&value).ok()
+        serde_json::to_string_pretty(&Export { file, about }).ok()
     }
 
     fn report_markdown(&self) -> Option<String> {
@@ -2612,7 +2612,8 @@ mod tests {
         assert!(md.contains("## Poids appris\n") && md.contains("| a | "), "{md}");
         // l'export JSON décrit le modèle retenu, pas le bloc de recherche
         let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
-        assert_eq!(json["model"], "ridge_regression");
+        assert_eq!(json["training"]["block"], "ridge_regression");
+        assert_eq!(json["model"]["type"], "multiple_linear_regression");
     }
 
     #[test]
@@ -2755,9 +2756,12 @@ mod tests {
         assert!(md.contains("## Arbre de décision\n\nAu plus 3 questions") && md.contains("\n- a ≤ "), "{md}");
         assert!(!md.contains("Poids appris"), "{md}");
         let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
-        assert_eq!(json["model"], "regression_tree");
-        let t = app.model_out().unwrap().tree.as_ref().unwrap();
-        assert_eq!(json["tree"].as_array().unwrap().len(), t.nodes().len());
+        assert_eq!(json["training"]["block"], "regression_tree");
+        let m = app.model_out().unwrap();
+        assert_eq!(json["model"]["nodes"].as_array().unwrap().len(), m.tree.as_ref().unwrap().nodes().len());
+        // les champs ajoutés par Studio ne gênent pas la relecture par le moteur
+        let back = ml::model::persist::ModelFile::from_json(&app.model_json().unwrap()).unwrap();
+        assert_eq!(&back, m.file.as_ref().unwrap().as_ref());
 
         app.show_details = true;
         for page in [Page::Resultats, Page::Editeur] {

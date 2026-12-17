@@ -98,6 +98,15 @@ impl StandardScaler {
     pub fn mean_(&self) -> Vec<f32> {
         self.mean.clone()
     }
+
+    pub fn std_(&self) -> &[f32] {
+        &self.stds
+    }
+
+    /// Une étape déjà apprise.
+    pub(crate) fn from_parts(mean: Vec<f32>, stds: Vec<f32>) -> Self {
+        StandardScaler { mean, stds, allow_constant: false }
+    }
 }
 #[cfg(test)]
 mod test {

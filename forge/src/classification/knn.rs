@@ -1,9 +1,10 @@
-use std::mem::take;
-
 use crate::{
     error::error::ForgeError,
     metrics::classification::distance::euclidian_distance,
-    model::model::{Model, Task},
+    model::{
+        model::{Model, Task},
+        persist::SavedModel,
+    },
 };
 
 pub struct KNearestNeighbors {
@@ -19,6 +20,11 @@ impl KNearestNeighbors {
             x: Vec::new(),
             y: Vec::new(),
         }
+    }
+
+    /// Un modèle déjà entraîné, pour prédire.
+    pub(crate) fn from_parts(k: usize, x: Vec<Vec<f32>>, y: Vec<f32>) -> Self {
+        KNearestNeighbors { k, x, y }
     }
 
     // Nombre de voisins de classe 1 parmi les k plus proches, pour chaque ligne
@@ -47,6 +53,13 @@ impl KNearestNeighbors {
 impl Model for KNearestNeighbors {
     fn name(&self) -> &'static str {
         "KNearestNeighbors"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        if self.x.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        Ok(SavedModel::KNearestNeighbors { k: self.k, x: self.x.clone(), y: self.y.clone() })
     }
 
     fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
