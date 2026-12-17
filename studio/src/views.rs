@@ -17,7 +17,7 @@ use ml::model::explain::Explanation;
 use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
-use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, score_pm, score_text, scoring_label, split_text};
+use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Voter, Why, score_pm, score_text, scoring_label, split_text};
 use crate::style::{self, BOLD};
 use crate::{App, Draft, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
 
@@ -2377,7 +2377,7 @@ fn results_page(app: &App) -> El<'_> {
         );
     }
     side = side.push(gap(6.0)).push(pill_wide("Prédire", Pill::Primary).on_press(Message::Predict));
-    if let Some(crate::Prediction { value: p, explanation }) = &app.prediction {
+    if let Some(crate::Prediction { value: p, why }) = &app.prediction {
         let p = *p;
         let (caption, value) = if classifier {
             (format!("{target_title} : {} % de chances que ce soit oui", fmt::num(p * 100.0, 0)), if p > 0.5 { "Oui" } else { "Non" }.to_string())
@@ -2390,8 +2390,10 @@ fn results_page(app: &App) -> El<'_> {
                 .width(Fill)
                 .style(style::rounded_fill(style::COPPER_SOFT, 12.0)),
         );
-        if let Some(e) = explanation {
-            side = side.push(explanation_card(&m.features, e));
+        match why {
+            Some(Why::Sum(e)) => side = side.push(explanation_card(&m.features, e)),
+            Some(Why::Votes(voters)) => side = side.push(voters_card(&m.features, voters, m.scaling.is_some())),
+            None => {}
         }
     }
     side = side
@@ -2467,6 +2469,95 @@ fn explanation_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
         .push(line("Prédiction".into(), format!("≈ {}", fmt::num(e.total(), 1))))
         .push(text("Chaque effet compare votre valeur à la moyenne de la colonne.").size(12).color(style::MUTED))
         .into()
+}
+
+/// Voisins détaillés ; les suivants sont seulement comptés.
+const VOTERS_SHOWN: usize = 5;
+/// Colonnes rappelées sous chaque voisin.
+const VOTER_COLUMNS: usize = 4;
+
+/// Le résultat du vote en une phrase. À égalité, le modèle répond non.
+fn vote_sentence(voters: &[Voter]) -> String {
+    let (n, yes) = (voters.len(), voters.iter().filter(|v| v.yes).count());
+    let answer = if yes * 2 > n { "oui" } else { "non" };
+    if n == 1 {
+        return format!("La ligne d'apprentissage la plus proche est un « {answer} » : le modèle répond {answer}.");
+    }
+    if yes * 2 == n {
+        return format!("Égalité entre les {n} lignes les plus proches : {yes} « oui » et {yes} « non ». Dans ce cas, le modèle répond non.");
+    }
+    let winners = yes.max(n - yes);
+    if winners == n {
+        format!("Les {n} lignes d'apprentissage les plus proches sont toutes des « {answer} » : le modèle répond {answer}.")
+    } else {
+        format!("{winners} des {n} lignes d'apprentissage les plus proches sont des « {answer} » : le modèle répond {answer}.")
+    }
+}
+
+/// À quel point se fier à ce vote, en une phrase. Repères simples, pas une probabilité.
+/// `None` à égalité : `vote_sentence` le dit déjà.
+fn vote_confidence(voters: &[Voter]) -> Option<&'static str> {
+    let (n, yes) = (voters.len(), voters.iter().filter(|v| v.yes).count());
+    let winners = yes.max(n - yes);
+    if winners * 2 == n {
+        return None;
+    }
+    Some(if n < 3 {
+        // l'unanimité d'un ou deux voisins ne prouve rien
+        "Peu de voisins consultés : une seule ligne inhabituelle peut changer la réponse."
+    } else if winners * 5 >= n * 4 {
+        "Vote net : les lignes qui ressemblent à la vôtre vont presque toutes dans le même sens."
+    } else if winners * 3 > n * 2 {
+        "Vote assez net, mais pas unanime."
+    } else {
+        "Vote serré : à prendre avec prudence, un ou deux voisins différents pourraient changer la réponse."
+    })
+}
+
+/// « surface m2 120 · chambres 3 · et 2 autres colonnes »
+fn voter_values(features: &[String], v: &Voter) -> String {
+    let mut parts: Vec<String> = features.iter().zip(&v.values).map(|(f, x)| format!("{} {}", in_sentence(f), cell(*x))).collect();
+    if parts.len() > VOTER_COLUMNS + 1 {
+        let rest = parts.len() - VOTER_COLUMNS;
+        parts.truncate(VOTER_COLUMNS);
+        parts.push(format!("et {rest} autres colonnes"));
+    }
+    parts.join(" · ")
+}
+
+/// Sous la prédiction d'un k-NN : le vote, puis les lignes qui ont voté.
+fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a> {
+    let mut col = column![section("Pourquoi ce résultat ?"), text(vote_sentence(voters)).size(14)].spacing(8);
+    if let Some(s) = vote_confidence(voters) {
+        col = col.push(text(s).size(14));
+    }
+    col = col.push(row![
+        text("Ligne voisine").size(12).color(style::MUTED).width(Fill),
+        text("Distance").size(12).color(style::MUTED),
+    ]);
+    for v in voters.iter().take(VOTERS_SHOWN) {
+        col = col.push(hline()).push(
+            column![
+                row![
+                    text(if v.yes { "Oui" } else { "Non" }).size(13).font(BOLD).width(Fill),
+                    text(fmt::compact(v.distance, 2)).size(13),
+                ],
+                text(voter_values(features, v)).size(12).color(style::MUTED),
+            ]
+            .spacing(2),
+        );
+    }
+    if let Some(rest) = voters.get(VOTERS_SHOWN..).filter(|r| !r.is_empty()) {
+        let yes = rest.iter().filter(|v| v.yes).count();
+        let s = format!("Et {} : {yes} « oui », {} « non ».", fmt::count(rest.len(), "autre"), rest.len() - yes);
+        col = col.push(hline()).push(text(s).size(12).color(style::MUTED));
+    }
+    let note = if scaled {
+        "Plus la distance est petite, plus la ligne ressemble à la vôtre. Toutes les colonnes comptent autant."
+    } else {
+        "Plus la distance est petite, plus la ligne ressemble à la vôtre. Sans « Normaliser », les colonnes aux grandes valeurs pèsent plus que les autres."
+    };
+    col.push(hline()).push(text(note).size(12).color(style::MUTED)).into()
 }
 
 // ---------- page Données ----------
@@ -2659,9 +2750,9 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explanation, explanation_sentence, one_hot_sentence, ranked_contributions, signed, stability_note, validation_sentence};
+    use super::{Explanation, explanation_sentence, one_hot_sentence, ranked_contributions, signed, stability_note, validation_sentence, vote_confidence, vote_sentence, voter_values};
     use crate::graph::BlockType;
-    use crate::runner::ValidationOut;
+    use crate::runner::{ValidationOut, Voter};
     use ml::model_selection::{
         cross_validation::{CrossValidationReport, FoldReport},
         kfold::SplitKind,
@@ -2762,6 +2853,40 @@ mod tests {
         assert_eq!(say(&[("Surface m2", 121.4), ("Etage", 0.3)]).unwrap(), "« Surface m2 » fait monter la prédiction de 121,4.");
         assert!(say(&[("Surface m2", 0.0), ("Etage", 0.0)]).unwrap().contains("proche de la moyenne"));
         assert_eq!(say(&[]), None);
+    }
+
+    fn voters(answers: &[u8]) -> Vec<Voter> {
+        answers.iter().map(|a| Voter { yes: *a == 1, distance: 0.5, values: vec![120.0, 3.5, 1.0, 2.0, 3.0, 4.0] }).collect()
+    }
+
+    #[test]
+    fn vote_sentence_gives_the_count_and_the_answer() {
+        assert_eq!(vote_sentence(&voters(&[1, 0, 1])), "2 des 3 lignes d'apprentissage les plus proches sont des « oui » : le modèle répond oui.");
+        assert_eq!(vote_sentence(&voters(&[0, 0, 1])), "2 des 3 lignes d'apprentissage les plus proches sont des « non » : le modèle répond non.");
+        assert!(vote_sentence(&voters(&[1, 1])).starts_with("Les 2 lignes d'apprentissage les plus proches sont toutes des « oui »"));
+        assert!(vote_sentence(&voters(&[0])).ends_with("est un « non » : le modèle répond non."));
+        // même règle que le moteur : l'égalité donne non
+        assert!(vote_sentence(&voters(&[1, 0, 0, 1])).ends_with("2 « oui » et 2 « non ». Dans ce cas, le modèle répond non."));
+    }
+
+    #[test]
+    fn vote_confidence_follows_the_majority_not_the_answer() {
+        let starts = |answers: &[u8], s: &str| vote_confidence(&voters(answers)).unwrap().starts_with(s);
+        assert!(starts(&[1, 1, 1, 1, 1], "Vote net") && starts(&[0, 0, 0, 0, 1], "Vote net"));
+        assert!(starts(&[1, 1, 1, 1, 1, 0, 0], "Vote assez net"));
+        assert!(starts(&[1, 1, 1, 1, 0, 0, 0], "Vote serré") && starts(&[0, 0, 1], "Vote serré"));
+        assert!(starts(&[1], "Peu de voisins") && starts(&[0, 0], "Peu de voisins"));
+        assert_eq!(vote_confidence(&voters(&[1, 0])), None);
+        assert_eq!(vote_confidence(&voters(&[1, 0, 1, 0])), None);
+        assert_eq!(vote_confidence(&[]), None);
+    }
+
+    #[test]
+    fn voter_values_stay_short() {
+        let names: Vec<String> = ["surface_m2", "etage", "c", "d", "e", "f"].map(String::from).to_vec();
+        let v = &voters(&[1])[0];
+        assert_eq!(voter_values(&names[..2], v), "surface m2 120 · etage 3,5");
+        assert_eq!(voter_values(&names, v), "surface m2 120 · etage 3,5 · c 1 · d 2 · et 2 autres colonnes");
     }
 
     // ---------- one_hot_sentence ----------

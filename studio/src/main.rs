@@ -131,7 +131,7 @@ impl DataInfo {
 #[derive(Debug, Clone)]
 pub struct Prediction {
     pub value: f32,
-    pub explanation: Option<ml::model::explain::Explanation>,
+    pub why: Option<runner::Why>,
 }
 
 /// Valeurs en cours de saisie dans l'inspecteur.
@@ -1458,7 +1458,7 @@ impl App {
             Message::Predict => {
                 let values: Option<Vec<f32>> = self.predict_inputs.iter().map(|s| fmt::parse(s)).collect();
                 match (values, self.model_out()) {
-                    (Some(v), Some(m)) => self.prediction = Some(Prediction { value: m.predict(&v), explanation: m.explain(&v) }),
+                    (Some(v), Some(m)) => self.prediction = Some(Prediction { value: m.predict(&v), why: m.explain(&v) }),
                     (None, _) => self.notice = Some("Chaque champ doit contenir une valeur numérique.".into()),
                     _ => {}
                 }
