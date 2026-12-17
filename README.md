@@ -143,8 +143,10 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
    still runs on the model trained so far) or the whole run **cancelled**.
 4. **Read the results** and try a prediction on your own inputs. For a regression, the panel then
    shows how much each column pushed the result above or below that of an average row. For a
-   classifier this gives the probability of *yes*; *k*-nearest neighbours also lists the training
-   rows that voted.
+   classifier this gives the probability of *yes*: logistic regression shows which columns push
+   towards *yes* or *no*, and *k*-nearest neighbours lists the training rows that voted.
+   **Expliquer** gives the same explanation for a test row, next to its real answer; **Plus grandes
+   erreurs** lists the rows the model got most wrong.
 5. **Save the project** (`Ctrl S`) as a `.forge` file: blocks, settings, positions and wires, as
    JSON. CSV paths under the project folder are stored relative to it, so the folder can be moved.
    Run results are not saved.

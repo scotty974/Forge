@@ -134,6 +134,14 @@ pub struct Prediction {
     pub why: Option<runner::Why>,
 }
 
+/// Ligne de vérification dont l'explication est ouverte.
+#[derive(Debug, Clone)]
+pub struct ExplainedRow {
+    /// Son numéro dans les lignes de vérification, à partir de 0.
+    pub index: usize,
+    pub prediction: Prediction,
+}
+
 /// Valeurs en cours de saisie dans l'inspecteur.
 #[derive(Debug, Clone, Default)]
 pub struct Draft {
@@ -410,6 +418,9 @@ pub enum Message {
     KnnAxisX(String),
     KnnAxisY(String),
     PredictInput(usize, String),
+    /// Ouvre l'explication d'une ligne de vérification, ou la ferme si elle est ouverte.
+    ExplainRow(usize),
+    ShowErrors(bool),
     Predict,
     ExportModel,
     ExportReport,
@@ -469,6 +480,9 @@ pub struct App {
     pub active_model: Option<usize>,
     pub predict_inputs: Vec<String>,
     pub prediction: Option<Prediction>,
+    pub explained_row: Option<ExplainedRow>,
+    /// Le tableau des prédictions montre les plus grandes erreurs, pas les premières lignes.
+    pub show_errors: bool,
     /// Le fichier `.forge` du pipeline affiché, s'il a été enregistré ou ouvert.
     pub project_path: Option<PathBuf>,
     pub recent_projects: Vec<String>,
@@ -551,6 +565,8 @@ impl App {
             active_model: None,
             predict_inputs: Vec::new(),
             prediction: None,
+            explained_row: None,
+            show_errors: false,
             project_path: None,
             recent_projects: Vec::new(),
             unsaved: false,
@@ -966,6 +982,7 @@ impl App {
         self.journal_index.clear();
         self.run_panel = true;
         self.prediction = None;
+        self.explained_row = None;
 
         let run = self.history.last().map_or(0, |r| r.run) + 1;
         self.pending_records = self.graph.nodes.iter().filter(|n| n.kind.trains()).map(|n| RunRecord {
@@ -1135,6 +1152,7 @@ impl App {
             .collect();
         self.predict_inputs = inputs;
         self.prediction = None;
+        self.explained_row = None;
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1463,6 +1481,16 @@ impl App {
                     _ => {}
                 }
             }
+            Message::ExplainRow(index) => {
+                let opened = self.explained_row.as_ref().is_some_and(|r| r.index == index);
+                self.explained_row = match (self.model_out(), self.eval_out().and_then(|e| e.x_test.get(index))) {
+                    (Some(m), Some(row)) if !opened => {
+                        Some(ExplainedRow { index, prediction: Prediction { value: m.predict_row(row), why: m.explain_row(row) } })
+                    }
+                    _ => None,
+                };
+            }
+            Message::ShowErrors(on) => self.show_errors = on,
             Message::ExportModel => {
                 let Some(json) = self.model_json() else { return Task::none() };
                 return save_file("modele.json", json);
@@ -1627,6 +1655,7 @@ impl App {
         self.active_model = None;
         self.predict_inputs.clear();
         self.prediction = None;
+        self.explained_row = None;
         self.page = Page::Editeur;
 
         let shown = path.to_string_lossy().to_string();
@@ -2632,6 +2661,63 @@ mod tests {
         assert!(md.contains("| 2 | Régression ridge | vitesse 0,05 · passes 300 · pénalité 0,1 | Oui | 300 passes, "), "{md}");
         app.page = Page::Resultats;
         let _ = views::view(&app);
+    }
+
+    #[test]
+    fn explaining_a_test_row_gives_the_engine_prediction() {
+        for (kind, k) in [(BlockType::RidgeRegression, 5), (BlockType::LogisticRegression, 5), (BlockType::KNearestNeighbors, 4)] {
+            let mut s = String::from("a,b,y\n");
+            for i in 0..80 {
+                let (a, b) = ((i * 37) % 40, (i * 11) % 7);
+                // une ligne sur quatre contredit la règle : il y a des erreurs à expliquer
+                let yes = (a + b > 20) != (i % 4 == 0);
+                s.push_str(&format!("{a},{b},{}\n", if kind.is_classifier() { i32::from(yes) } else { 3 * a - 2 * b + i % 5 }));
+            }
+            let path = std::env::temp_dir().join(format!("forge_main_explain_{}.csv", kind.key()));
+            std::fs::write(&path, s).unwrap();
+            let mut app = App::init();
+            app.graph = Graph::demo(path.to_string_lossy().to_string(), "y".into());
+            let id = app.graph.first(BlockType::is_model).unwrap();
+            let n = app.graph.node_mut(id).unwrap();
+            n.kind = kind;
+            n.params = graph::Params { lr: 0.1, epochs: 500, k, ..Default::default() };
+            launch_sync(&mut app);
+            app.page = Page::Resultats;
+
+            let e = app.eval_out().unwrap().clone();
+            assert_eq!(e.x_test.len(), e.y_true.len());
+            for i in 0..e.x_test.len() {
+                send(&mut app, Message::ExplainRow(i));
+                let r = app.explained_row.as_ref().unwrap();
+                assert!(r.index == i && r.prediction.why.is_some());
+                let v = r.prediction.value;
+                if kind.is_classifier() {
+                    assert_eq!(f32::from(u8::from(v > 0.5)), e.y_pred[i], "{kind:?}, ligne {i} : {v}");
+                } else {
+                    assert!((v - e.y_pred[i]).abs() < 1e-2, "ligne {i} : {v} != {}", e.y_pred[i]);
+                }
+            }
+            let _ = views::view(&app);
+
+            send(&mut app, Message::ShowErrors(true));
+            let gap = |i: &usize| (e.y_true[*i] - e.y_pred[*i]).abs();
+            let worst = e.rows_to_show(true, 5);
+            assert!(!worst.is_empty() && worst.iter().all(|i| gap(i) > 0.0), "{kind:?} : {worst:?}");
+            assert!(worst.is_sorted_by(|a, b| gap(a) >= gap(b)));
+            assert_eq!(e.rows_to_show(false, 5), [0, 1, 2, 3, 4]);
+            let _ = views::view(&app);
+
+            // le même bouton referme ; une ligne absente n'ouvre rien ; un nouvel entraînement ferme
+            send(&mut app, Message::ExplainRow(0));
+            assert!(app.explained_row.is_some());
+            send(&mut app, Message::ExplainRow(0));
+            assert!(app.explained_row.is_none());
+            send(&mut app, Message::ExplainRow(9_999));
+            assert!(app.explained_row.is_none());
+            send(&mut app, Message::ExplainRow(1));
+            launch_sync(&mut app);
+            assert!(app.explained_row.is_none());
+        }
     }
 
     #[test]

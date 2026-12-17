@@ -1452,9 +1452,8 @@ fn shown(v: f32, classifier: bool, predicted: bool) -> String {
 /// Plus proches voisins : les classes placées sur deux colonnes au choix.
 fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
     let n = m.neighbors.as_ref()?;
-    let c = e.k_curve.as_ref()?;
     let dims = m.features.len();
-    if dims < 2 || c.x_test.len() != e.y_true.len() {
+    if dims < 2 || e.x_test.len() != e.y_true.len() {
         return None;
     }
     let (mut ax, mut ay) = app.knn_axes;
@@ -1496,7 +1495,7 @@ fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
             row![pick("Abscisse", ax, Message::KnnAxisX), pick("Ordonnée", ay, Message::KnnAxisY)].spacing(12),
             canvas(KnnPlaneChart {
                 neighbors: n,
-                x_test: &c.x_test,
+                x_test: &e.x_test,
                 y_true: &e.y_true,
                 y_pred: &e.y_pred,
                 axes: (ax, ay),
@@ -2253,27 +2252,46 @@ fn results_page(app: &App) -> El<'_> {
             text("Ligne").size(12).color(style::MUTED).width(Fill),
             text("Réel").size(12).color(style::MUTED).width(Fill),
             text("Prédit").size(12).color(style::MUTED).width(Fill),
+            Space::new().width(72),
         ]
         .padding([6, 12]),
     ]
     .spacing(2);
-    for (i, (t, p)) in e.y_true.iter().zip(&e.y_pred).take(5).enumerate() {
+    let opened = app.explained_row.as_ref().map(|r| r.index);
+    let rows = e.rows_to_show(app.show_errors, 5);
+    if rows.is_empty() {
+        table = table.push(container(text("Aucune erreur sur les lignes de vérification.").size(14)).padding([10, 12]));
+    }
+    for i in rows {
+        let on = opened == Some(i);
         let line = row![
             text(format!("Ligne {}", i + 1)).size(14).width(Fill),
-            text(shown(*t, classifier, false)).size(14).color(style::MUTED).width(Fill),
-            text(shown(*p, classifier, true)).size(14).font(BOLD).width(Fill),
+            text(shown(e.y_true[i], classifier, false)).size(14).color(style::MUTED).width(Fill),
+            text(shown(e.y_pred[i], classifier, true)).size(14).font(BOLD).width(Fill),
+            container(
+                button(text(if on { "Fermer" } else { "Expliquer" }).size(13)).padding(0).style(style::btn_link).on_press(Message::ExplainRow(i))
+            )
+            .width(72)
+            .align_x(Horizontal::Right),
         ]
-        .padding([10, 12]);
-        table = table.push(if i == 0 { container(line).style(style::rounded_fill(style::COPPER_SOFT, 10.0)) } else { container(line) });
+        .padding([10, 12])
+        .align_y(Alignment::Center);
+        table = table.push(if on { container(line).style(style::rounded_fill(style::COPPER_SOFT, 10.0)) } else { container(line) });
     }
-    let predictions = card(
-        column![
-            column![section("Prédictions sur les lignes de vérification"), text("Premières lignes réservées à la vérification").size(12).color(style::MUTED)]
-                .spacing(2),
-            table,
-        ]
-        .spacing(14),
-    );
+    let show = |label: &'static str, errors: bool| {
+        button(text(label).size(12)).padding([4, 12]).style(style::segment(app.show_errors == errors)).on_press(Message::ShowErrors(errors))
+    };
+    let mut predictions = column![
+        column![section("Prédictions sur les lignes de vérification"), text("Lignes que le modèle n'avait jamais vues").size(12).color(style::MUTED)]
+            .spacing(2),
+        container(row![show("Premières lignes", false), show("Plus grandes erreurs", true)]).padding(3).style(style::segment_track),
+        table,
+    ]
+    .spacing(14);
+    if let Some(r) = &app.explained_row {
+        predictions = predictions.push(explained_row_card(m, e, r));
+    }
+    let predictions = card(predictions);
 
     let passes_sub = if m.kind.is_iterative() {
         format!("sur {} maximum · {}", fmt::int(m.max_epochs), m.stop.label())
@@ -2390,10 +2408,8 @@ fn results_page(app: &App) -> El<'_> {
                 .width(Fill)
                 .style(style::rounded_fill(style::COPPER_SOFT, 12.0)),
         );
-        match why {
-            Some(Why::Sum(e)) => side = side.push(explanation_card(&m.features, e)),
-            Some(Why::Votes(voters)) => side = side.push(voters_card(&m.features, voters, m.scaling.is_some())),
-            None => {}
+        if let Some(why) = why {
+            side = side.push(why_card(m, why));
         }
     }
     side = side
@@ -2406,6 +2422,44 @@ fn results_page(app: &App) -> El<'_> {
         .push(text("Calculé sur cet ordinateur. Vos données ne le quittent jamais.").size(12).color(style::MUTED));
 
     page_frame(main, side.into())
+}
+
+/// Espaces insécables dans les guillemets : « oui » n'est jamais coupé après «.
+fn keep_quotes(s: &str) -> String {
+    s.replace("« ", "«\u{a0}").replace(" »", "\u{a0}»")
+}
+
+/// « Pourquoi ce résultat ? », dans la forme qui convient au modèle.
+fn why_card<'a>(m: &ModelOut, why: &Why) -> El<'a> {
+    match why {
+        Why::Sum(e) => explanation_card(&m.features, e),
+        Why::Push(e) => push_card(&m.features, e),
+        Why::Votes(voters) => voters_card(&m.features, voters, m.scaling.is_some()),
+    }
+}
+
+/// Sous le tableau des prédictions : une ligne de vérification, sa vraie réponse et l'explication.
+fn explained_row_card<'a>(m: &ModelOut, e: &EvalOut, r: &crate::ExplainedRow) -> El<'a> {
+    let (Some(&real), Some(&pred), Some(x)) = (e.y_true.get(r.index), e.y_pred.get(r.index), e.x_test.get(r.index)) else {
+        return Space::new().into();
+    };
+    let verdict = if m.is_classifier() {
+        let chance = format!("{} % de oui", fmt::num(r.prediction.value * 100.0, 0));
+        let check = if real == pred { "bonne réponse" } else { "erreur" };
+        format!("Réel : {} · prédit : {} ({chance}) · {check}", shown(real, true, false), shown(pred, true, false))
+    } else {
+        format!("Réel : {} · prédit : {} · écart : {}", fmt::num(real, 1), fmt::num(pred, 1), fmt::num((pred - real).abs(), 1))
+    };
+    let mut col = column![
+        text(format!("Ligne {}", r.index + 1)).size(16).font(BOLD),
+        text(verdict).size(13),
+        text(row_values(&m.features, &m.unscaled(x), ROW_COLUMNS)).size(12).color(style::MUTED),
+    ]
+    .spacing(6);
+    if let Some(why) = &r.prediction.why {
+        col = col.push(gap(4.0)).push(why_card(m, why));
+    }
+    container(col).padding([16, 18]).width(Fill).style(style::soft_card).into()
 }
 
 /// Colonnes détaillées dans une explication ; les suivantes sont regroupées.
@@ -2458,7 +2512,7 @@ fn explanation_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
     let largest = items.iter().map(|i| i.1.abs()).fold(0.0, f32::max);
     let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
     if let Some(s) = explanation_sentence(&items) {
-        col = col.push(text(s).size(14));
+        col = col.push(text(keep_quotes(&s)).size(14));
     }
     let line = |name: String, value: String| row![text(name).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
     col = col.push(line("Pour une ligne moyenne".into(), format!("≈ {}", fmt::num(e.base, 1)))).push(hline());
@@ -2471,10 +2525,75 @@ fn explanation_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
         .into()
 }
 
+/// En dessous (avant la sigmoïde), une colonne change la probabilité d'à peine un point.
+const FAINT_PUSH: f32 = 0.05;
+
+fn side_of(v: f32) -> &'static str {
+    if v < 0.0 { "non" } else { "oui" }
+}
+
+/// La colonne qui pousse le plus, puis la plus forte dans l'autre sens ; à défaut, la
+/// deuxième dans le même sens. La seconde doit peser au moins 10 % de la première.
+/// `items` : `ranked_contributions`. `None` sans aucune colonne.
+fn push_sentence(items: &[(String, f32)]) -> Option<String> {
+    let (name, first) = items.first()?;
+    if first.abs() < FAINT_PUSH {
+        return Some("Cette ligne est proche de la moyenne : aucune colonne ne pousse vraiment vers « oui » ou vers « non ».".into());
+    }
+    let mut s = format!("« {name} » pousse le plus vers « {} »", side_of(*first));
+    // le groupe « n autres colonnes », placé après, n'est pas une colonne à citer
+    let others: Vec<_> = items[1..].iter().take(EXPLAINED - 1).filter(|i| i.1.abs() >= 0.1 * first.abs()).collect();
+    if let Some((name, v)) = others.iter().find(|i| side_of(i.1) != side_of(*first)) {
+        s.push_str(&format!(" ; « {name} » pousse au contraire vers « {} »", side_of(*v)));
+    } else if let Some((name, _)) = others.first() {
+        s.push_str(&format!(", suivie de « {name} »"));
+    }
+    Some(s + ".")
+}
+
+/// Sous la prédiction d'une régression logistique : le sens et la force de chaque colonne.
+fn push_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
+    let items = ranked_contributions(features, e);
+    let largest = items.iter().map(|i| i.1.abs()).fold(1e-9, f32::max);
+    let chance = |logit: f32| format!("{} % de oui", fmt::num(ml::utils::sigmoid::sigmoid(logit) * 100.0, 0));
+    let line = |name: &str, value: String| row![text(name.to_string()).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
+
+    let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
+    if let Some(s) = push_sentence(&items) {
+        col = col.push(text(keep_quotes(&s)).size(14));
+    }
+    col = col.push(line("Pour une ligne moyenne", chance(e.base))).push(hline());
+    for (name, v) in items {
+        let part = ((v.abs() / largest) * 1000.0).round().clamp(14.0, 1000.0) as u16;
+        let color = if v < 0.0 { style::INK } else { style::COPPER };
+        let mut bar = row![container(Space::new()).width(FillPortion(part)).height(6).style(style::rounded_fill(color, 3.0))];
+        if part < 1000 {
+            bar = bar.push(Space::new().width(FillPortion(1000 - part)));
+        }
+        col = col.push(
+            column![
+                row![text(name).size(13).width(Fill), text(format!("vers « {} »", side_of(v))).size(12).color(style::MUTED)].spacing(8),
+                bar,
+            ]
+            .spacing(4),
+        );
+    }
+    col.push(hline())
+        .push(line("Prédiction", chance(e.total())))
+        .push(
+            text("Chaque barre compare votre valeur à la moyenne de la colonne : plus elle est longue, plus la colonne pèse. Les barres ne s'additionnent pas en pourcentages.")
+                .size(12)
+                .color(style::MUTED),
+        )
+        .into()
+}
+
 /// Voisins détaillés ; les suivants sont seulement comptés.
 const VOTERS_SHOWN: usize = 5;
 /// Colonnes rappelées sous chaque voisin.
 const VOTER_COLUMNS: usize = 4;
+/// Colonnes rappelées pour la ligne de vérification expliquée.
+const ROW_COLUMNS: usize = 8;
 
 /// Le résultat du vote en une phrase. À égalité, le modèle répond non.
 fn vote_sentence(voters: &[Voter]) -> String {
@@ -2515,11 +2634,12 @@ fn vote_confidence(voters: &[Voter]) -> Option<&'static str> {
 }
 
 /// « surface m2 120 · chambres 3 · et 2 autres colonnes »
-fn voter_values(features: &[String], v: &Voter) -> String {
-    let mut parts: Vec<String> = features.iter().zip(&v.values).map(|(f, x)| format!("{} {}", in_sentence(f), cell(*x))).collect();
-    if parts.len() > VOTER_COLUMNS + 1 {
-        let rest = parts.len() - VOTER_COLUMNS;
-        parts.truncate(VOTER_COLUMNS);
+/// Au-delà de `max` colonnes (à une près), les suivantes sont seulement comptées.
+fn row_values(features: &[String], values: &[f32], max: usize) -> String {
+    let mut parts: Vec<String> = features.iter().zip(values).map(|(f, x)| format!("{} {}", in_sentence(f), cell(*x))).collect();
+    if parts.len() > max + 1 {
+        let rest = parts.len() - max;
+        parts.truncate(max);
         parts.push(format!("et {rest} autres colonnes"));
     }
     parts.join(" · ")
@@ -2527,7 +2647,7 @@ fn voter_values(features: &[String], v: &Voter) -> String {
 
 /// Sous la prédiction d'un k-NN : le vote, puis les lignes qui ont voté.
 fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a> {
-    let mut col = column![section("Pourquoi ce résultat ?"), text(vote_sentence(voters)).size(14)].spacing(8);
+    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&vote_sentence(voters))).size(14)].spacing(8);
     if let Some(s) = vote_confidence(voters) {
         col = col.push(text(s).size(14));
     }
@@ -2542,7 +2662,7 @@ fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a
                     text(if v.yes { "Oui" } else { "Non" }).size(13).font(BOLD).width(Fill),
                     text(fmt::compact(v.distance, 2)).size(13),
                 ],
-                text(voter_values(features, v)).size(12).color(style::MUTED),
+                text(row_values(features, &v.values, VOTER_COLUMNS)).size(12).color(style::MUTED),
             ]
             .spacing(2),
         );
@@ -2750,7 +2870,7 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explanation, explanation_sentence, one_hot_sentence, ranked_contributions, signed, stability_note, validation_sentence, vote_confidence, vote_sentence, voter_values};
+    use super::{Explanation, explanation_sentence, one_hot_sentence, push_sentence, ranked_contributions, row_values, signed, stability_note, validation_sentence, vote_confidence, vote_sentence};
     use crate::graph::BlockType;
     use crate::runner::{ValidationOut, Voter};
     use ml::model_selection::{
@@ -2855,6 +2975,30 @@ mod tests {
         assert_eq!(say(&[]), None);
     }
 
+    #[test]
+    fn quotes_never_break_from_their_word() {
+        assert_eq!(super::keep_quotes("vers « oui » ou « non »."), "vers «\u{a0}oui\u{a0}» ou «\u{a0}non\u{a0}».");
+    }
+
+    #[test]
+    fn push_sentence_shows_both_sides_when_they_matter() {
+        let say = |items: &[(&str, f32)]| push_sentence(&items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>());
+        assert_eq!(
+            say(&[("Panier", 2.0), ("Visites", 1.5), ("Distance", -0.9)]).unwrap(),
+            "« Panier » pousse le plus vers « oui » ; « Distance » pousse au contraire vers « non »."
+        );
+        assert_eq!(
+            say(&[("Panier", -2.0), ("Visites", -1.5), ("Distance", 0.1)]).unwrap(),
+            "« Panier » pousse le plus vers « non », suivie de « Visites »."
+        );
+        assert_eq!(say(&[("Panier", 2.0), ("Distance", -0.1)]).unwrap(), "« Panier » pousse le plus vers « oui ».");
+        // le groupe final n'est jamais cité, même s'il pèse
+        let grouped = [("A", 1.0), ("B", 0.9), ("C", 0.8), ("D", 0.7), ("E", 0.6), ("4 autres colonnes", -2.0)];
+        assert_eq!(say(&grouped).unwrap(), "« A » pousse le plus vers « oui », suivie de « B ».");
+        assert!(say(&[("Panier", 0.02)]).unwrap().contains("proche de la moyenne"));
+        assert_eq!(say(&[]), None);
+    }
+
     fn voters(answers: &[u8]) -> Vec<Voter> {
         answers.iter().map(|a| Voter { yes: *a == 1, distance: 0.5, values: vec![120.0, 3.5, 1.0, 2.0, 3.0, 4.0] }).collect()
     }
@@ -2882,11 +3026,11 @@ mod tests {
     }
 
     #[test]
-    fn voter_values_stay_short() {
+    fn row_values_stay_short() {
         let names: Vec<String> = ["surface_m2", "etage", "c", "d", "e", "f"].map(String::from).to_vec();
         let v = &voters(&[1])[0];
-        assert_eq!(voter_values(&names[..2], v), "surface m2 120 · etage 3,5");
-        assert_eq!(voter_values(&names, v), "surface m2 120 · etage 3,5 · c 1 · d 2 · et 2 autres colonnes");
+        assert_eq!(row_values(&names[..2], &v.values, 4), "surface m2 120 · etage 3,5");
+        assert_eq!(row_values(&names, &v.values, 4), "surface m2 120 · etage 3,5 · c 1 · d 2 · et 2 autres colonnes");
     }
 
     // ---------- one_hot_sentence ----------

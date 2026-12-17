@@ -422,6 +422,9 @@ impl Neighbors {
 pub enum Why {
     /// Régressions : une somme de contributions.
     Sum(Explanation),
+    /// Régression logistique : la même somme, mais avant la sigmoïde. Elle donne le sens
+    /// et la force relative de chaque colonne, pas des points de probabilité.
+    Push(Explanation),
     /// Plus proches voisins : les lignes qui ont voté, la plus proche d'abord.
     Votes(Vec<Voter>),
 }
@@ -467,36 +470,41 @@ impl ModelOut {
     }
 
     /// L'inverse de `scaled` : des valeurs du modèle aux valeurs du fichier.
-    fn unscaled(&self, row: &[f32]) -> Vec<f32> {
+    pub fn unscaled(&self, row: &[f32]) -> Vec<f32> {
         match &self.scaling {
             Some((mean, std)) => row.iter().zip(mean).zip(std).map(|((v, m), s)| v * s + m).collect(),
             None => row.to_vec(),
         }
     }
 
-    /// Pourquoi `predict` donne ce résultat. `None` pour la régression logistique :
-    /// sa probabilité n'est pas une somme de contributions.
+    /// Pourquoi `predict` donne ce résultat. `None` si `raw` n'a pas une valeur par colonne.
     pub fn explain(&self, raw: &[f32]) -> Option<Why> {
-        let row = self.scaled(raw);
+        self.explain_row(&self.scaled(raw))
+    }
+
+    /// Comme `explain`, pour une ligne déjà dans l'espace d'entrée du modèle.
+    pub fn explain_row(&self, row: &[f32]) -> Option<Why> {
         if let Some(n) = &self.neighbors {
             let voter = |(i, distance): (usize, f32)| Voter { yes: n.y[i] >= 0.5, distance, values: self.unscaled(&n.x[i]) };
-            return Some(Why::Votes(n.nearest(&row).into_iter().map(voter).collect()));
+            return Some(Why::Votes(n.nearest(row).into_iter().map(voter).collect()));
         }
-        if self.is_classifier() {
-            return None;
-        }
-        explain_linear(&self.weights, self.bias, &row, &self.center).ok().map(Why::Sum)
+        let sum = explain_linear(&self.weights, self.bias, row, &self.center).ok()?;
+        Some(if self.is_classifier() { Why::Push(sum) } else { Why::Sum(sum) })
     }
 
     /// Prédiction à partir de valeurs brutes (non normalisées).
     /// Pour un classifieur : probabilité de la classe 1.
     pub fn predict(&self, raw: &[f32]) -> f32 {
-        let scaled = self.scaled(raw);
+        self.predict_row(&self.scaled(raw))
+    }
+
+    /// Comme `predict`, pour une ligne déjà dans l'espace d'entrée du modèle.
+    pub fn predict_row(&self, row: &[f32]) -> f32 {
         if let Some(n) = &self.neighbors {
-            return n.vote(&scaled);
+            return n.vote(row);
         }
         let mut y = self.bias;
-        for (&w, &x) in self.weights.iter().zip(&scaled) {
+        for (&w, &x) in self.weights.iter().zip(row) {
             y += w * x;
         }
         if self.is_classifier() { ml::utils::sigmoid::sigmoid(y) } else { y }
@@ -565,6 +573,8 @@ pub struct EvalOut {
     pub metrics: Metrics,
     pub y_true: Vec<f32>,
     pub y_pred: Vec<f32>,
+    /// Lignes de vérification, dans l'espace d'entrée du modèle.
+    pub x_test: Vec<Vec<f32>>,
     /// Plus proches voisins : taux de bonnes réponses selon le nombre de voisins.
     pub k_curve: Option<KCurve>,
     /// Classifieurs : la courbe ROC sur les lignes de vérification.
@@ -578,8 +588,6 @@ pub struct KCurve {
     pub k: usize,
     pub train: Vec<f32>,
     pub test: Vec<f32>,
-    /// Lignes de vérification, dans l'espace d'entrée du modèle (pour le plan des classes).
-    pub x_test: Vec<Vec<f32>>,
 }
 
 /// Au plus ce nombre de lignes interrogées par courbe : le calcul reste rapide.
@@ -611,6 +619,21 @@ fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max
 }
 
 impl EvalOut {
+    /// Au plus `max` lignes de vérification à montrer : les premières, ou celles où le
+    /// modèle se trompe le plus. Un oui / non bien prédit n'est pas une erreur.
+    pub fn rows_to_show(&self, errors: bool, max: usize) -> Vec<usize> {
+        let mut rows: Vec<usize> = (0..self.y_true.len()).collect();
+        if errors {
+            let gap = |i: usize| (self.y_true[i] - self.y_pred[i]).abs();
+            if matches!(self.metrics, Metrics::Classification { .. }) {
+                rows.retain(|&i| gap(i) > 0.0);
+            }
+            rows.sort_by(|&a, &b| gap(b).total_cmp(&gap(a)));
+        }
+        rows.truncate(max);
+        rows
+    }
+
     /// Matrice de confusion binaire : [[VN, FP], [FN, VP]] (ligne = réel, colonne = prédit).
     pub fn confusion(&self) -> [[usize; 2]; 2] {
         let mut m = [[0; 2]; 2];
@@ -1087,18 +1110,17 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
                 };
                 let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
                 let y_test = ctx.input(node.id, Y)?.as_target().map_err(err)?;
+                let x_test = ctx.input(node.id, X)?.as_features().map_err(err)?;
                 let k_curve = match graph.node(model.from) {
                     Some(m) if m.model_kind() == BlockType::KNearestNeighbors => {
                         let k = ctx.effective_params(m.id)?.k;
                         let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
                         let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
-                        let x_test = ctx.input(node.id, X)?.as_features().map_err(err)?;
                         let k_max = k.max(25).min(y_train.len());
                         Some(KCurve {
                             k,
                             train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max),
                             test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max),
-                            x_test: x_test.to_vec(),
                         })
                     }
                     _ => None,
@@ -1108,6 +1130,7 @@ fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Resu
                     metrics,
                     y_true: y_test.to_vec(),
                     y_pred: report.predictions().to_vec(),
+                    x_test: x_test.to_vec(),
                     k_curve,
                     roc,
                 })
@@ -1462,6 +1485,21 @@ mod tests {
             assert!((e.base - 57.8).abs() < 8.0, "{scaled} : {e:?}");
             assert!((e.contributions[0] - 31.5).abs() < 8.0, "{scaled} : {e:?}");
             assert!((e.contributions[1] - 3.8).abs() < 2.0, "{scaled} : {e:?}");
+        }
+    }
+
+    #[test]
+    fn logistic_is_explained_before_the_sigmoid() {
+        let g = logistic_demo("forge_studio_explain_logistic.csv", false);
+        let reg = g.first(BlockType::is_model).unwrap();
+        let r = run_sync(g).unwrap();
+        let m = r.model(reg).unwrap();
+        // y = 1 si a + b > 20 : au-dessus de la moyenne, a pousse vers oui ; en dessous, vers non
+        for (raw, yes) in [([35.0, 3.0], true), ([2.0, 3.0], false)] {
+            let Some(Why::Push(e)) = m.explain(&raw) else { panic!("la logistique s'explique avant la sigmoïde") };
+            assert!((ml::utils::sigmoid::sigmoid(e.total()) - m.predict(&raw)).abs() < 1e-4, "{e:?}");
+            assert_eq!(e.contributions[0] > 0.0, yes, "{e:?}");
+            assert!(e.contributions[0].abs() > e.contributions[1].abs(), "{e:?}");
         }
     }
 
