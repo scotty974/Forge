@@ -9,25 +9,36 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
 use ml::{
     classification::regression_logistic::LogisticRegression,
-    input_treat::loader::load_csv,
-    metrics::error::r2::r2,
+    input_treat::{dataset::Dataset, loader::load_csv},
+    metrics::{
+        classification::confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+        error::r2::r2,
+    },
     model::{callback::Control, model::Model},
+    model_selection::{
+        cross_validation::CrossValidationReport,
+        grid_search::{GridSearchReport, ParamValue},
+        kfold::SplitKind,
+        scoring::Scoring,
+        search_space::{ALPHA, EPOCHS, K, LR},
+    },
     pipelines::{
-        block::{MODEL, REPORT, X, Y, Y_TEST, Y_TRAIN},
+        block::{DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with_events},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
+    preprocessing::one_hot::OneHotEncoder,
 };
 
-use crate::graph::{BlockType, Graph};
+use crate::graph::{BlockType, Graph, Params};
 
 /// Pause, arrêt de l'entraînement et annulation, partagés avec l'interface.
 #[derive(Debug, Default)]
@@ -39,10 +50,24 @@ pub struct Controls {
     pub cancel: AtomicBool,
 }
 
+impl Controls {
+    /// « Arrêter » lève aussi la pause : la recherche consomme `stop` avant de
+    /// ré-entraîner le meilleur réglage, qui attendrait sinon une pause que
+    /// l'interface n'affiche plus.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Started(usize),
     Losses { node: usize, chunk: Vec<f32> },
+    /// « Optimiser les paramètres » : `done` entraînements sur `total` sont faits
+    /// (`done == total` : ré-entraînement du meilleur en cours).
+    /// « Validation croisée » : `done` plis sur `total` sont notés, jamais `done == total`.
+    Progress { node: usize, done: usize, total: usize },
     Finished(usize),
     Done(Arc<RunResult>),
     Failed(String),
@@ -55,9 +80,25 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    /// Le modèle d'un bloc modèle, ou le meilleur modèle ré-entraîné d'« Optimiser les paramètres ».
     pub fn model(&self, id: usize) -> Option<&ModelOut> {
         match self.nodes.get(&id) {
             Some(NodeOutput::Model(m)) => Some(m),
+            Some(NodeOutput::Search(s)) => Some(&s.model),
+            _ => None,
+        }
+    }
+
+    pub fn search(&self, id: usize) -> Option<&SearchOut> {
+        match self.nodes.get(&id) {
+            Some(NodeOutput::Search(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn validation(&self, id: usize) -> Option<&ValidationOut> {
+        match self.nodes.get(&id) {
+            Some(NodeOutput::Validation(v)) => Some(v),
             _ => None,
         }
     }
@@ -78,8 +119,199 @@ pub enum NodeOutput {
     Norm,
     /// Nombre de cases vides remplies.
     Impute { filled: usize },
+    /// Colonnes de texte encodées, et colonnes 0 / 1 créées à leur place.
+    /// `skipped` : colonnes de texte retirées sans colonne 0 / 1 car constantes
+    /// (une seule valeur), comptées dans `columns`.
+    OneHot { columns: usize, added: usize, skipped: usize },
     Model(ModelOut),
+    /// « Optimiser les paramètres » : le bilan et le meilleur modèle ré-entraîné.
+    Search(SearchOut),
+    /// « Validation croisée » : le score de chaque pli, sans modèle.
+    Validation(ValidationOut),
     Eval(EvalOut),
+}
+
+/// Résultat de « Validation croisée ».
+#[derive(Debug, Clone)]
+pub struct ValidationOut {
+    /// Le modèle noté (ridge, logistique, voisins).
+    pub model: BlockType,
+    /// Ses réglages, en clair.
+    pub settings: String,
+    pub features: Vec<String>,
+    pub report: CrossValidationReport,
+    pub duration: Duration,
+}
+
+impl ValidationOut {
+    /// « 86,2 % ± 1,3 »
+    pub fn score(&self) -> String {
+        score_pm(self.report.scoring, self.report.mean, self.report.std)
+    }
+
+    /// La moyenne ne porte que sur une partie des plis prévus : ce qu'il faut en dire.
+    pub fn cut(&self) -> Option<String> {
+        self.report.stopped_early.then(|| {
+            format!(
+                "Validation arrêtée avant la fin : la moyenne porte sur {} sur {}.",
+                crate::fmt::count(self.report.folds.len(), "pli"),
+                self.report.n_splits
+            )
+        })
+    }
+}
+
+/// « 5 plis stratifiés », « 5 plis k-fold »
+pub fn split_text(split: SplitKind, n_splits: usize) -> String {
+    format!("{n_splits} plis {}", if split == SplitKind::Stratified { "stratifiés" } else { "k-fold" })
+}
+
+/// Résultat d'« Optimiser les paramètres ».
+#[derive(Debug, Clone)]
+pub struct SearchOut {
+    /// Le meilleur réglage, ré-entraîné sur toutes les lignes d'apprentissage.
+    /// `kind` est le modèle cherché (ridge, logistique, voisins).
+    pub model: ModelOut,
+    pub report: GridSearchReport,
+    /// Les combinaisons classées de la meilleure à la moins bonne ; les échecs à la fin.
+    pub ranked: Vec<Candidate>,
+}
+
+/// Une combinaison essayée, prête à afficher.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    /// « vitesse 0,01 · passes 1 000 · pénalité 0,1 »
+    pub params: String,
+    /// Moyenne et écart-type du score sur les plis, si la validation a réussi.
+    pub score: Option<(f32, f32)>,
+    /// Pourquoi la combinaison a échoué, en français.
+    pub error: Option<String>,
+    pub best: bool,
+}
+
+impl SearchOut {
+    fn new(model: ModelOut, report: GridSearchReport) -> SearchOut {
+        let mut ranked: Vec<Candidate> = report
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Candidate {
+                params: params_label(c.params.iter().map(|(n, v)| (*n, *v))),
+                score: c.mean().map(|m| (m, c.report.as_ref().map_or(0.0, |r| r.std))),
+                error: c.error.as_deref().map(candidate_error),
+                best: i == report.best_index,
+            })
+            .collect();
+        let scoring = report.scoring;
+        // meilleur d'abord (le sens dépend de la mesure) ; tri stable : à égalité, l'ordre de la grille
+        ranked.sort_by(|a, b| match (a.score, b.score) {
+            (Some((x, _)), Some((y, _))) => {
+                if scoring.greater_is_better() { y.total_cmp(&x) } else { x.total_cmp(&y) }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        // à égalité de score, le meilleur retenu par le moteur (le premier de la grille) reste en tête
+        if let Some(i) = ranked.iter().position(|c| c.best) {
+            let best = ranked.remove(i);
+            ranked.insert(0, best);
+        }
+        SearchOut { model, report, ranked }
+    }
+
+    /// Nombre d'entraînements de validation croisée prévus (combinaisons × plis).
+    pub fn trainings(&self) -> usize {
+        self.report.n_candidates * self.report.n_splits
+    }
+
+    /// Le ré-entraînement du meilleur réglage a été arrêté à la main : ce qu'il faut en dire.
+    pub fn refit_cut(&self) -> Option<String> {
+        (self.model.stop == StopReason::Manual).then(|| {
+            format!(
+                "Son ré-entraînement a été arrêté à la main après {} sur {}.",
+                crate::fmt::count(self.model.epochs, "passe"),
+                crate::fmt::int(self.model.max_epochs)
+            )
+        })
+    }
+
+    /// Les meilleurs réglages, en clair.
+    pub fn best_params(&self) -> String {
+        params_label(self.report.best_params.iter().map(|(n, v)| (*n, *v)))
+    }
+}
+
+/// Nom d'un réglage en mots simples.
+pub fn param_name(name: &str) -> &str {
+    match name {
+        LR => "vitesse",
+        EPOCHS => "passes",
+        ALPHA => "pénalité",
+        K => "voisins",
+        other => other,
+    }
+}
+
+/// « vitesse 0,01 · passes 1 000 · pénalité 0,1 »
+fn params_label<'a>(params: impl Iterator<Item = (&'a str, ParamValue)>) -> String {
+    params
+        .map(|(name, value)| {
+            let v = match value {
+                ParamValue::F32(v) => crate::fmt::exact(v),
+                ParamValue::Usize(v) => crate::fmt::int(v),
+            };
+            format!("{} {v}", param_name(name))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Nom français d'une mesure de la recherche.
+pub fn scoring_label(scoring: Scoring) -> &'static str {
+    match scoring {
+        Scoring::R2 => "Part expliquée (R²)",
+        Scoring::Accuracy => "Bonnes réponses",
+        Scoring::Mae => "Écart moyen (MAE)",
+        Scoring::Rmse => "Écart quadratique (RMSE)",
+        Scoring::Mse => "Erreur quadratique (MSE)",
+        Scoring::Precision => "Précision",
+        Scoring::Recall => "Rappel",
+        Scoring::F1 => "F1",
+    }
+}
+
+/// Une valeur de score : pourcentage pour les parts (R², bonnes réponses…), nombre pour les écarts.
+pub fn score_text(scoring: Scoring, v: f32) -> String {
+    if scoring.greater_is_better() {
+        format!("{} %", crate::fmt::compact(v * 100.0, 1))
+    } else {
+        crate::fmt::compact(v, 3)
+    }
+}
+
+/// « 86,2 % ± 1,3 » ou « 2,415 ± 0,210 »
+pub fn score_pm(scoring: Scoring, mean: f32, std: f32) -> String {
+    if scoring.greater_is_better() {
+        format!("{} ± {}", score_text(scoring, mean), crate::fmt::compact(std * 100.0, 1))
+    } else {
+        format!("{} ± {}", score_text(scoring, mean), crate::fmt::compact(std, 3))
+    }
+}
+
+/// Raison d'échec d'une combinaison (texte du moteur) en français, pour les cas connus.
+pub fn candidate_error(text: &str) -> String {
+    if text.contains("diverged") {
+        "l'apprentissage a divergé : vitesse (ou vitesse × pénalité) trop élevée".into()
+    } else if text.contains("invalid k") {
+        "plus de voisins que de lignes d'apprentissage dans un pli".into()
+    } else if text.contains("R² is undefined") {
+        "cible constante dans un pli : R² indéfini".into()
+    } else if text.contains("mean score is NaN") {
+        "score indéfini sur les plis".into()
+    } else {
+        text.trim().to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,9 +537,25 @@ struct Compiled {
     pipeline: Pipeline,
     gui_to_lib: HashMap<usize, LibId>,
     lib_to_gui: HashMap<LibId, usize>,
-    /// Colonnes de chaque bloc « Charger CSV » (après exclusion).
+    /// Colonnes numériques de chaque bloc « Charger CSV » (après exclusion).
     headers: HashMap<usize, Vec<String>>,
+    /// Colonnes de texte de chaque bloc « Charger CSV » (après exclusion).
+    texts: HashMap<usize, Vec<String>>,
     rows: HashMap<usize, usize>,
+    /// CSV filtrés écrits pour cette exécution, supprimés à la fin.
+    _temp_files: TempFiles,
+}
+
+/// Fichiers temporaires supprimés quand l'exécution se termine (ou si la compilation échoue).
+#[derive(Default)]
+struct TempFiles(Vec<String>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn compile(graph: &Graph) -> Result<Compiled, String> {
@@ -323,7 +571,9 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     let mut gui_to_lib = HashMap::new();
     let mut lib_to_gui = HashMap::new();
     let mut headers = HashMap::new();
+    let mut texts = HashMap::new();
     let mut rows = HashMap::new();
+    let mut temp_files = TempFiles::default();
 
     for node in &graph.nodes {
         let mut params = node.params.clone();
@@ -335,29 +585,29 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                 let dataset = load_csv(&params.path)
                     .map_err(|e| format!("Lecture de {} impossible : {e}", params.path))?;
                 let all = dataset.headers().to_vec();
-                // les cibles en aval ne sont jamais retirées
+                let all_texts: Vec<String> = dataset.text_columns().iter().map(|t| t.name().to_string()).collect();
+                // les cibles en aval (directement ou après « Encoder le texte ») ne sont jamais retirées
                 let targets: Vec<String> = graph
-                    .edges
+                    .nodes
                     .iter()
-                    .filter(|e| e.from == node.id)
-                    .filter_map(|e| graph.node(e.to))
                     .filter(|n| n.kind == BlockType::SelectTarget)
+                    .filter(|n| graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
                     .map(|n| n.params.target.clone())
                     .collect();
                 let excluded: Vec<&String> = params
                     .excluded
                     .iter()
-                    .filter(|c| all.contains(c) && !targets.contains(c))
+                    .filter(|c| (all.contains(c) || all_texts.contains(c)) && !targets.contains(c))
                     .collect();
                 if !excluded.is_empty() {
-                    params.path = write_filtered_csv(node.id, &all, dataset.rows(), &excluded)?;
+                    params.path = write_filtered_csv(node.id, &dataset, &excluded)?;
+                    temp_files.0.push(params.path.clone());
                 }
-                let kept: Vec<String> = all
-                    .iter()
-                    .filter(|h| !excluded.contains(h))
-                    .cloned()
-                    .collect();
-                headers.insert(node.id, kept);
+                let kept = |names: &[String]| -> Vec<String> {
+                    names.iter().filter(|h| !excluded.contains(h)).cloned().collect()
+                };
+                headers.insert(node.id, kept(&all));
+                texts.insert(node.id, kept(&all_texts));
                 rows.insert(node.id, dataset.n_row());
             }
             BlockType::SelectTarget => {
@@ -389,6 +639,12 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         .filter(|n| n.kind == BlockType::SelectTarget)
     {
         if let Some(load) = graph.upstream(node.id, |k| k == BlockType::LoadCsv) {
+            if texts[&load].contains(&node.params.target) {
+                return Err(format!(
+                    "La colonne « {} » contient du texte : elle ne peut pas servir de cible.",
+                    node.params.target
+                ));
+            }
             if !headers[&load].contains(&node.params.target) {
                 return Err(format!(
                     "Colonne cible « {} » introuvable.",
@@ -403,31 +659,60 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         gui_to_lib,
         lib_to_gui,
         headers,
+        texts,
         rows,
+        _temp_files: temp_files,
     })
 }
 
-fn write_filtered_csv(
-    id: usize,
-    headers: &[String],
-    rows: &[Vec<f32>],
-    excluded: &[&String],
-) -> Result<String, String> {
+/// Champ CSV entre guillemets s'il contient un séparateur, un guillemet ou un saut de ligne.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', ';', '\t', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Réécrit le CSV sans les colonnes exclues. Les colonnes de texte restantes suivent
+/// les colonnes numériques (« Encoder le texte » les traite par leur nom).
+fn write_filtered_csv(id: usize, dataset: &Dataset, excluded: &[&String]) -> Result<String, String> {
+    let headers = dataset.headers();
     let keep: Vec<usize> = (0..headers.len())
         .filter(|&i| !excluded.contains(&&headers[i]))
         .collect();
+    let texts: Vec<_> = dataset
+        .text_columns()
+        .iter()
+        .filter(|t| !excluded.iter().any(|e| e.as_str() == t.name()))
+        .collect();
     let mut out = keep
         .iter()
-        .map(|&i| headers[i].as_str())
+        .map(|&i| csv_field(&headers[i]))
+        .chain(texts.iter().map(|t| csv_field(t.name())))
         .collect::<Vec<_>>()
         .join(",");
     out.push('\n');
-    for row in rows {
-        let line: Vec<String> = keep.iter().map(|&i| row[i].to_string()).collect();
+    for (r, row) in dataset.rows().iter().enumerate() {
+        let line: Vec<String> = keep
+            .iter()
+            .map(|&i| row[i].to_string())
+            .chain(texts.iter().map(|t| csv_field(&t.values()[r])))
+            .collect();
+        // une seule colonne, vide : une ligne vide serait sautée à la relecture
+        if let [only] = line.as_slice() {
+            if only.is_empty() {
+                out.push_str("\"\"\n");
+                continue;
+            }
+        }
         out.push_str(&line.join(","));
         out.push('\n');
     }
-    let path = std::env::temp_dir().join(format!("forge_studio_{}_{id}.csv", std::process::id()));
+    // compteur global : deux exécutions en parallèle (tests) n'écrivent jamais le même fichier
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("forge_studio_{}_{id}_{n}.csv", std::process::id()));
     std::fs::write(&path, out).map_err(|e| format!("Écriture du CSV filtré impossible : {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -449,10 +734,15 @@ fn run_inner(
     controls: &Controls,
     tx: &UnboundedSender<RunEvent>,
 ) -> Result<RunResult, String> {
-    let c = compile(graph)?;
-    let send = |ev: RunEvent| {
+    run_with(graph, controls, &|ev| {
         let _ = tx.unbounded_send(ev);
-    };
+    })
+}
+
+/// Exécute le graphe ; `send` reçoit chaque événement sur le thread du moteur,
+/// avant que les commandes (pause, arrêt, annulation) soient relues.
+fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Result<RunResult, String> {
+    let c = compile(graph)?;
 
     let mut started: HashMap<LibId, Instant> = HashMap::new();
     let mut durations: HashMap<LibId, Duration> = HashMap::new();
@@ -460,6 +750,10 @@ fn run_inner(
     let mut manual_stop: Vec<LibId> = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut last_flush = Instant::now();
+    // le bloc en cours : une erreur du moteur le concerne
+    let mut current: Option<LibId> = None;
+    // « Arrêter » a mis fin à la recherche du bloc en cours
+    let mut search_stopped = false;
 
     let shop = execute_with_events(&c.pipeline, &mut |event| match event {
         ExecEvent::BlockStarted { node } => {
@@ -467,8 +761,40 @@ fn run_inner(
                 return Control::Stop;
             }
             started.insert(node, Instant::now());
+            current = Some(node);
+            search_stopped = false;
             if let Some(&g) = c.lib_to_gui.get(&node) {
+                // un « Arrêter » visait l'entraînement précédent : il ne doit pas couper celui-ci
+                if graph.kind(g).is_some_and(BlockType::trains) {
+                    controls.stop.store(false, Ordering::Relaxed);
+                }
                 send(RunEvent::Started(g));
+            }
+            Control::Continue
+        }
+        ExecEvent::Progress { node, done, total } => {
+            if let Some(&g) = c.lib_to_gui.get(&node) {
+                send(RunEvent::Progress { node: g, done, total });
+            }
+            // la recherche est finie : un « Arrêter » reçu pendant le dernier pli la
+            // visait, pas le ré-entraînement ; un arrêt demandé ensuite vaut pour ses passes
+            if done >= total {
+                controls.stop.store(false, Ordering::Relaxed);
+                return Control::Continue;
+            }
+            // pause entre deux entraînements, sans compter dans la durée
+            if let (Some(t), Some(start)) = (wait_while_paused(controls), started.get_mut(&node)) {
+                *start += t.elapsed();
+            }
+            if controls.cancel.load(Ordering::Relaxed) {
+                return Control::Stop;
+            }
+            // « Arrêter » met fin à la recherche : le meilleur réglage déjà évalué est
+            // ré-entraîné en entier, puis la suite du pipeline s'exécute normalement.
+            // Pour « Validation croisée », les plis déjà notés sont gardés (au moins 2).
+            if controls.stop.swap(false, Ordering::Relaxed) {
+                search_stopped = true;
+                return Control::Stop;
             }
             Control::Continue
         }
@@ -484,17 +810,9 @@ fn run_inner(
                 }
                 last_flush = Instant::now();
             }
-            // pause : on attend sans rendre la main au moteur
-            let mut paused_at: Option<Instant> = None;
-            while controls.paused.load(Ordering::Relaxed)
-                && !controls.stop.load(Ordering::Relaxed)
-                && !controls.cancel.load(Ordering::Relaxed)
-            {
-                paused_at.get_or_insert_with(Instant::now);
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            // le temps passé en pause ne compte pas dans la durée d'entraînement
-            if let (Some(t), Some(start)) = (paused_at, started.get_mut(&node)) {
+            // pause : on attend sans rendre la main au moteur ; le temps passé en
+            // pause ne compte pas dans la durée d'entraînement
+            if let (Some(t), Some(start)) = (wait_while_paused(controls), started.get_mut(&node)) {
                 *start += t.elapsed();
             }
             if controls.stop.load(Ordering::Relaxed) || controls.cancel.load(Ordering::Relaxed) {
@@ -505,6 +823,7 @@ fn run_inner(
             }
         }
         ExecEvent::BlockFinished { node } => {
+            current = None;
             if let Some(t) = started.get(&node) {
                 durations.insert(node, t.elapsed());
             }
@@ -520,7 +839,17 @@ fn run_inner(
             Control::Continue
         }
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        match current.and_then(|n| c.lib_to_gui.get(&n)).and_then(|g| graph.node(*g)) {
+            // arrêtée sans réglage évalué : le moteur peut renvoyer l'échec d'une
+            // combinaison précédente, mais toutes n'ont pas été essayées
+            Some(n) if n.kind == BlockType::GridSearch && search_stopped => {
+                err(ml::error::error::ForgeError::Cancelled { context: "GridSearch::fit" })
+            }
+            Some(n) if matches!(n.kind, BlockType::GridSearch | BlockType::CrossValidate) => folds_err(e, n.kind, n.model_kind()),
+            _ => err(e),
+        }
+    })?;
 
     let ctx = Extract {
         graph,
@@ -533,7 +862,7 @@ fn run_inner(
         let out = match node.kind {
             BlockType::LoadCsv => NodeOutput::Load {
                 rows: c.rows[&node.id],
-                cols: c.headers[&node.id].len(),
+                cols: c.headers[&node.id].len() + c.texts[&node.id].len(),
             },
             BlockType::SelectTarget => NodeOutput::Target {
                 features: ctx.features(node.id).len(),
@@ -543,6 +872,24 @@ fn run_inner(
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
+            BlockType::OneHotEncode => {
+                let before = ctx.input(node.id, DATASET)?.as_dataset().map_err(err)?;
+                let after = ctx.value(lib, DATASET)?.as_dataset().map_err(err)?;
+                // colonnes constantes : on refait le fit (même réglage que le bloc) et
+                // on demande à l'encodeur lui-même, seule source de la règle
+                let skipped = if before.text_columns().is_empty() {
+                    0
+                } else {
+                    let mut encoder = OneHotEncoder::new();
+                    encoder.fit(before.text_columns()).map_err(err)?;
+                    encoder.skipped_columns().len()
+                };
+                NodeOutput::OneHot {
+                    columns: before.text_columns().len() - after.text_columns().len(),
+                    added: after.n_cols() - before.n_cols(),
+                    skipped,
+                }
+            }
             BlockType::Impute => NodeOutput::Impute {
                 filled: ctx.input(node.id, X)?.as_features().map_err(err)?.iter().flatten().filter(|v| v.is_nan()).count(),
             },
@@ -561,7 +908,40 @@ fn run_inner(
                     StopReason::MaxEpochs
                 };
                 let l = losses.remove(&lib).unwrap_or_default();
-                NodeOutput::Model(ctx.model(node.id, stop, l, durations.get(&lib))?)
+                NodeOutput::Model(ctx.model(node.id, node.kind, &node.params, stop, l, durations.get(&lib))?)
+            }
+            BlockType::GridSearch => {
+                let report = ctx.value(lib, SEARCH)?.as_search().map_err(err)?.clone();
+                let kind = node.model_kind();
+                let params = ctx.effective_params(node.id)?;
+                let l = losses.remove(&lib).unwrap_or_default();
+                // les passes envoyées sont celles du ré-entraînement du meilleur réglage
+                let stop = if !kind.is_iterative() {
+                    StopReason::Direct
+                } else if manual_stop.contains(&lib) {
+                    StopReason::Manual
+                } else {
+                    StopReason::MaxEpochs
+                };
+                let model = ctx.model(node.id, kind, &params, stop, l, durations.get(&lib))?;
+                NodeOutput::Search(SearchOut::new(model, report))
+            }
+            BlockType::CrossValidate => {
+                let n_features = ctx.input(node.id, X)?.as_features().map_err(err)?.first().map_or(0, Vec::len);
+                let params = node.params.fixed_space().single().map_err(err)?;
+                let mut settings = params_label(params.iter().map(|(n, v)| (*n, *v)));
+                if node.model_kind().is_iterative()
+                    && let Some(tol) = node.params.tol()
+                {
+                    settings.push_str(&format!(" · arrêt automatique {}", crate::fmt::exact(tol)));
+                }
+                NodeOutput::Validation(ValidationOut {
+                    model: node.model_kind(),
+                    settings,
+                    features: ctx.feature_names(node.id, n_features),
+                    report: ctx.value(lib, VALIDATION)?.as_validation().map_err(err)?.clone(),
+                    duration: durations.get(&lib).copied().unwrap_or_default(),
+                })
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
@@ -574,13 +954,14 @@ fn run_inner(
                 let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
                 let y_test = ctx.input(node.id, Y)?.as_target().map_err(err)?;
                 let k_curve = match graph.node(model.from) {
-                    Some(m) if m.kind == BlockType::KNearestNeighbors => {
+                    Some(m) if m.model_kind() == BlockType::KNearestNeighbors => {
+                        let k = ctx.effective_params(m.id)?.k;
                         let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
                         let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
                         let x_test = ctx.input(node.id, X)?.as_features().map_err(err)?;
-                        let k_max = m.params.k.max(25).min(y_train.len());
+                        let k_max = k.max(25).min(y_train.len());
                         Some(KCurve {
-                            k: m.params.k,
+                            k,
                             train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max),
                             test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max),
                             x_test: x_test.to_vec(),
@@ -602,8 +983,84 @@ fn run_inner(
     Ok(result)
 }
 
+/// Message d'erreur du moteur, en français pour les cas que l'utilisateur peut corriger.
 fn err(e: ml::error::error::ForgeError) -> String {
-    e.to_string()
+    use ml::error::error::ForgeError;
+    match e {
+        ForgeError::TooManyCategories { column, count, max, .. } => format!(
+            "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans l'onglet Données."
+        ),
+        ForgeError::InvalidParameter { name: "class label", expected, .. } if expected == BINARY_LABEL_EXPECTED => {
+            "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
+                .to_string()
+        }
+        ForgeError::Cancelled { context: "GridSearch::fit" } => "Recherche arrêtée avant qu'une seule combinaison ait été évaluée sur tous ses plis : aucun réglage à garder. Relancez-la et laissez-la avancer davantage.".to_string(),
+        ForgeError::Cancelled { context: "cross_validate" } => "Validation croisée arrêtée trop tôt : il faut au moins 2 plis notés pour donner une moyenne et un écart. Relancez-la et laissez-la avancer davantage.".to_string(),
+        ForgeError::InvalidParameter { name: "n_splits", expected, value, .. } if expected.contains("smallest class") => format!(
+            "Trop de plis ({value}) : la classe la plus rare n'a pas assez de lignes pour en placer une dans chaque pli. Réduisez le nombre de plis ou choisissez le découpage « K-fold »."
+        ),
+        ForgeError::InvalidParameter { name: "n_splits", value, .. } => format!(
+            "Nombre de plis invalide ({value}) : il en faut au moins 2, et pas plus que de lignes reçues par le bloc."
+        ),
+        ForgeError::InvalidConfig { context: "SplitKind::check_task", .. } => {
+            "Le découpage stratifié ne vaut que pour un oui / non : pour une valeur numérique, choisissez « Automatique » ou « K-fold ».".to_string()
+        }
+        ForgeError::InvalidConfig { context: "ParamGrid::candidates", .. } => {
+            "Chaque réglage à optimiser doit avoir au moins une valeur à essayer.".to_string()
+        }
+        ForgeError::InvalidConfig { context: "Scoring::check_task", .. } => {
+            "La mesure choisie ne correspond pas au modèle : une mesure d'écart pour une valeur numérique, précision, rappel ou F1 pour un oui / non.".to_string()
+        }
+        ForgeError::ConstantTarget { .. } => "La cible est constante dans les données notées (jeu de test ou pli de validation croisée) : le R² est indéfini. Agrandissez le jeu de test, réduisez le nombre de plis ou choisissez MAE.".to_string(),
+        e => e.to_string(),
+    }
+}
+
+/// Erreur d'un bloc à validation croisée (« Optimiser les paramètres », « Validation
+/// croisée »). Les réglages communs (plis, découpage, mesure, cible) sont vérifiés
+/// avant tout entraînement ; sinon, l'erreur est celle d'un pli. Pour la recherche,
+/// c'est celle de la première combinaison en échec : toutes ont échoué.
+fn folds_err(e: ml::error::error::ForgeError, block: BlockType, model: BlockType) -> String {
+    use ml::error::error::ForgeError;
+    let title = block.title();
+    let search = block == BlockType::GridSearch;
+    let ridge = model == BlockType::RidgeRegression;
+    match e {
+        ForgeError::Diverged { .. } if search => format!(
+            "« {title} » : l'apprentissage a divergé pour toutes les combinaisons. Essayez des vitesses plus faibles{}.",
+            if ridge { " ou des pénalités plus petites" } else { "" }
+        ),
+        ForgeError::Diverged { .. } => format!(
+            "« {title} » : l'apprentissage a divergé sur un pli. Choisissez une vitesse plus faible{}.",
+            if ridge { " ou une pénalité plus petite" } else { "" }
+        ),
+        ForgeError::InvalidParameter { context: "KNearestNeighbors::fit", name: "k", .. } if search => format!(
+            "« {title} » : chaque nombre de voisins essayé dépasse les lignes d'apprentissage d'un pli. Essayez des valeurs plus petites."
+        ),
+        ForgeError::InvalidParameter { context: "KNearestNeighbors::fit", name: "k", value, .. } => format!(
+            "« {title} » : {value} voisins, c'est plus que les lignes d'apprentissage d'un pli. Choisissez un nombre plus petit."
+        ),
+        ForgeError::InvalidParameter { context: "SearchSpace::build", name, value, .. } => format!(
+            "« {title} » : valeur invalide pour « {} » ({value}).",
+            param_name(name)
+        ),
+        // se suffit à lui-même : il nomme déjà le bloc
+        e @ ForgeError::Cancelled { .. } => err(e),
+        e => format!("« {title} » : {}", err(e)),
+    }
+}
+
+/// Attend la fin de la pause (ou un arrêt) ; renvoie le début de la pause s'il y en a eu une.
+fn wait_while_paused(controls: &Controls) -> Option<Instant> {
+    let mut paused_at: Option<Instant> = None;
+    while controls.paused.load(Ordering::Relaxed)
+        && !controls.stop.load(Ordering::Relaxed)
+        && !controls.cancel.load(Ordering::Relaxed)
+    {
+        paused_at.get_or_insert_with(Instant::now);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    paused_at
 }
 
 /// Lecture des sorties du moteur, en suivant les fils du graphe visuel.
@@ -629,38 +1086,85 @@ impl Extract<'_> {
         self.value(self.c.gui_to_lib[&e.from], e.from_port)
     }
 
-    /// Noms des variables d'un bloc « Choisir la cible ».
+    /// Noms des variables d'un bloc « Choisir la cible » : les colonnes numériques du
+    /// dataset qu'il reçoit (colonnes 0 / 1 comprises après « Encoder le texte »), sauf la cible.
     fn features(&self, select: usize) -> Vec<String> {
         let target = self
             .graph
             .node(select)
             .map(|n| n.params.target.clone())
             .unwrap_or_default();
-        self.graph
-            .upstream(select, |k| k == BlockType::LoadCsv)
-            .and_then(|l| self.c.headers.get(&l))
-            .map(|h| h.iter().filter(|c| **c != target).cloned().collect())
-            .unwrap_or_default()
+        let headers = match self.input(select, DATASET).and_then(|v| v.as_dataset().map_err(err)) {
+            Ok(dataset) => dataset.headers().to_vec(),
+            Err(_) => self
+                .graph
+                .upstream(select, |k| k == BlockType::LoadCsv)
+                .and_then(|l| self.c.headers.get(&l))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        headers.into_iter().filter(|c| *c != target).collect()
     }
 
+    /// Noms des `n` variables reçues par un bloc, dans l'ordre des colonnes de `x`.
+    fn feature_names(&self, gui: usize, n: usize) -> Vec<String> {
+        self.graph
+            .upstream(gui, |k| k == BlockType::SelectTarget)
+            .map(|s| self.features(s))
+            .filter(|f| f.len() == n)
+            .unwrap_or_else(|| (1..=n).map(|i| format!("x{i}")).collect())
+    }
+
+    /// Réglages réellement utilisés par le modèle d'un bloc : ceux du bloc, ou pour
+    /// « Optimiser les paramètres », ceux de la meilleure combinaison.
+    fn effective_params(&self, gui: usize) -> Result<Params, String> {
+        let node = self.graph.node(gui).ok_or("Bloc introuvable")?;
+        let mut params = node.params.clone();
+        if node.kind == BlockType::GridSearch {
+            let report = self.value(self.c.gui_to_lib[&gui], SEARCH)?.as_search().map_err(err)?;
+            let best = &report.best_params;
+            if let Ok(v) = best.get_f32(LR) {
+                params.lr = v;
+            }
+            if let Ok(v) = best.get_usize(EPOCHS) {
+                params.epochs = v;
+            }
+            if let Ok(v) = best.get_f32(ALPHA) {
+                params.alpha = v;
+            }
+            if let Ok(v) = best.get_usize(K) {
+                params.k = v;
+            }
+            params.early_stop = false;
+        }
+        Ok(params)
+    }
+
+    /// Le modèle sorti par `gui`, entraîné comme un bloc `kind` avec `params`.
     fn model(
         &self,
         gui: usize,
+        kind: BlockType,
+        params: &Params,
         stop: StopReason,
         losses: Vec<f32>,
         duration: Option<&Duration>,
     ) -> Result<ModelOut, String> {
-        let node = self.graph.node(gui).ok_or("Bloc introuvable")?;
         let lib = self.c.gui_to_lib[&gui];
         let model = self.value(lib, MODEL)?.as_model().map_err(err)?;
         let x_train = self.input(gui, X)?.as_features().map_err(err)?;
         let y_train = self.input(gui, Y)?.as_target().map_err(err)?;
         let n_features = x_train.first().map_or(0, Vec::len);
+        // classifieurs binaires : une cible multi-classe fausserait le score
+        // d'entraînement (seuil 0.5) même sans bloc « Évaluer »
+        if kind.is_classifier() {
+            check_binary_labels("Studio::model", y_train).map_err(err)?;
+        }
 
-        let (weights, bias) = if node.kind == BlockType::KNearestNeighbors {
+        let (weights, bias) = if kind == BlockType::KNearestNeighbors {
             // pas de poids : le modèle compare aux lignes mémorisées
             (Vec::new(), 0.0)
-        } else if node.kind.is_classifier() {
+        } else if kind.is_classifier() {
             // la sortie est seuillée (0 ou 1) : les sondes ne donnent pas les poids.
             // L'entraînement est déterministe (poids nuls au départ, gradient sur tout le
             // lot) : le rejouer sur le même nombre d'epochs redonne exactement le modèle,
@@ -668,7 +1172,7 @@ impl Extract<'_> {
             if losses.is_empty() {
                 (vec![0.0; n_features], 0.0)
             } else {
-                let mut replay = LogisticRegression::new(node.params.lr, losses.len());
+                let mut replay = LogisticRegression::new(params.lr, losses.len());
                 replay.fit(x_train, y_train).map_err(err)?;
                 (replay.weights().to_vec(), replay.bias())
             }
@@ -692,21 +1196,16 @@ impl Extract<'_> {
         };
 
         let pred = model.predict(x_train).map_err(err)?;
-        let features = self
-            .graph
-            .upstream(gui, |k| k == BlockType::SelectTarget)
-            .map(|s| self.features(s))
-            .filter(|f| f.len() == n_features)
-            .unwrap_or_else(|| (1..=n_features).map(|i| format!("x{i}")).collect());
+        let features = self.feature_names(gui, n_features);
 
         Ok(ModelOut {
-            kind: node.kind,
-            epochs: if node.kind.is_iterative() {
+            kind,
+            epochs: if kind.is_iterative() {
                 losses.len()
             } else {
                 1
             },
-            max_epochs: node.params.epochs,
+            max_epochs: params.epochs,
             stop,
             duration: duration.copied().unwrap_or_default(),
             losses,
@@ -714,15 +1213,15 @@ impl Extract<'_> {
             weights,
             bias,
             scaling,
-            train_score: if node.kind.is_classifier() {
+            train_score: if kind.is_classifier() {
                 let hits = pred.iter().zip(y_train).filter(|(p, y)| (**p >= 0.5) == (**y >= 0.5)).count();
                 hits as f32 / y_train.len().max(1) as f32
             } else {
                 r2(y_train, &pred).map_err(err)?
             },
             n_train: y_train.len(),
-            neighbors: (node.kind == BlockType::KNearestNeighbors).then(|| Neighbors {
-                k: node.params.k,
+            neighbors: (kind == BlockType::KNearestNeighbors).then(|| Neighbors {
+                k: params.k,
                 x: x_train.to_vec(),
                 y: y_train.to_vec(),
             }),
@@ -1012,6 +1511,108 @@ mod tests {
         assert!(e.metrics.score() > 0.9);
     }
 
+    /// y = 3a + effet de la ville (Paris +10, Lyon -5, Nantes 0) ; quelques villes vides.
+    fn city_csv(name: &str) -> String {
+        let mut s = String::from("a,b,ville,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let (ville, effet) = [("Paris", 10.0), ("Lyon", -5.0), ("Nantes", 0.0)][i % 3];
+            // une ville sur 13 manque : ligne de zéros, effet 0 comme Nantes
+            let ville = if i % 13 == 4 && ville == "Nantes" { "" } else { ville };
+            s.push_str(&format!("{a},{b},{ville},{}\n", 3.0 * a + effet));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Le pipeline de démonstration, avec « Encoder le texte » entre « Charger CSV »
+    /// et « Choisir la cible ».
+    fn one_hot_demo(name: &str) -> (Graph, usize) {
+        use ml::pipelines::block::DATASET;
+        let mut g = Graph::demo(city_csv(name), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        g.node_mut(reg).unwrap().params.lr = 0.05;
+        g.node_mut(reg).unwrap().params.epochs = 5_000;
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = g.add(BlockType::OneHotEncode, iced::Point::new(60.0, 660.0));
+        g.connect(load, DATASET, enc, DATASET).unwrap();
+        // remplace le fil « Charger CSV » → « Choisir la cible »
+        g.connect(enc, DATASET, select, DATASET).unwrap();
+        (g, enc)
+    }
+
+    #[test]
+    fn one_hot_block_encodes_text_columns_and_the_pipeline_trains() {
+        let (g, enc) = one_hot_demo("forge_studio_one_hot.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        // la colonne texte compte dans les colonnes lues
+        assert!(matches!(r.nodes[&load], NodeOutput::Load { rows: 60, cols: 4 }), "{:?}", r.nodes[&load]);
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 1, added: 3, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert!(matches!(r.nodes[&select], NodeOutput::Target { features: 5 }), "{:?}", r.nodes[&select]);
+        let m = r.model(reg).unwrap();
+        assert_eq!(m.features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99, "{:?}", r.eval(eval).unwrap().metrics);
+        // prédiction depuis les valeurs brutes : a = 10, à Paris → 40
+        let y = m.predict(&[10.0, 3.0, 0.0, 0.0, 1.0]);
+        assert!((y - 40.0).abs() < 1.0, "prédit {y}");
+    }
+
+    #[test]
+    fn one_hot_block_keeps_text_columns_when_other_columns_are_excluded() {
+        let (mut g, enc) = one_hot_demo("forge_studio_one_hot_excl.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["b".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 1, added: 3, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+    }
+
+    #[test]
+    fn one_hot_block_can_drop_an_excluded_text_column_and_passes_through() {
+        let (mut g, enc) = one_hot_demo("forge_studio_one_hot_drop.csv");
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["ville".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 0, added: 0, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn text_columns_are_ignored_without_the_one_hot_block() {
+        let g = Graph::demo(city_csv("forge_studio_text_ignored.csv"), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let r = run_sync(g).unwrap();
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn text_target_is_reported_before_running() {
+        let (mut g, _) = one_hot_demo("forge_studio_text_target.csv");
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        g.node_mut(select).unwrap().params.target = "ville".into();
+        let e = run_sync(g).unwrap_err();
+        assert_eq!(e, "La colonne « ville » contient du texte : elle ne peut pas servir de cible.");
+    }
+
+    #[test]
+    fn filtered_csv_quotes_text_fields() {
+        assert_eq!(csv_field("Paris"), "Paris");
+        assert_eq!(csv_field("Saint-Denis, 93"), "\"Saint-Denis, 93\"");
+        assert_eq!(csv_field("dit \"le grand\""), "\"dit \"\"le grand\"\"\"");
+    }
+
     #[test]
     fn excluded_columns_are_dropped() {
         let mut g = demo("forge_studio_excl.csv");
@@ -1036,5 +1637,1158 @@ mod tests {
     fn missing_file_is_reported() {
         let g = Graph::demo("introuvable.csv".into(), "y".into());
         assert!(run_sync(g).is_err());
+    }
+
+    // ---------- one-hot : colonnes constantes, limite, fichier filtré ----------
+
+    /// Comme `city_csv`, avec une colonne `pays` donnée par `pays(i)`.
+    fn country_csv(name: &str, pays: impl Fn(usize) -> &'static str) -> String {
+        let mut s = String::from("a,b,ville,pays,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let (ville, effet) = [("Paris", 10.0), ("Lyon", -5.0), ("Nantes", 0.0)][i % 3];
+            s.push_str(&format!("{a},{b},{ville},{},{}\n", pays(i), 3.0 * a + effet));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// `one_hot_demo` sur un autre fichier (la démo contient « Normaliser »).
+    fn one_hot_graph(path: String) -> (Graph, usize) {
+        let mut g = Graph::demo(path, "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        g.node_mut(reg).unwrap().params.lr = 0.05;
+        g.node_mut(reg).unwrap().params.epochs = 5_000;
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = g.add(BlockType::OneHotEncode, iced::Point::new(60.0, 660.0));
+        g.connect(load, DATASET, enc, DATASET).unwrap();
+        g.connect(enc, DATASET, select, DATASET).unwrap();
+        (g, enc)
+    }
+
+    #[test]
+    fn one_hot_constant_column_is_skipped_and_normaliser_runs() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_const.csv", |_| "France"));
+        assert!(g.first(|k| k == BlockType::Normalisation).is_some());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 3, skipped: 1 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99);
+    }
+
+    #[test]
+    fn one_hot_constant_column_with_blank_cells_is_skipped() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_const_blank.csv", |i| if i % 5 == 0 { "" } else { "France" }));
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 3, skipped: 1 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b", "ville_Lyon", "ville_Nantes", "ville_Paris"]);
+    }
+
+    #[test]
+    fn one_hot_skipped_matches_the_encoder_with_several_constant_columns() {
+        // pays constant, zone constante avec des cases vides, ville à 3 valeurs
+        let mut s = String::from("a,b,ville,pays,zone,y\n");
+        for i in 0..60 {
+            let a = (i % 20) as f32;
+            let b = (i % 7) as f32;
+            let ville = ["Paris", "Lyon", "Nantes"][i % 3];
+            let zone = if i % 4 == 0 { "" } else { "Nord" };
+            s.push_str(&format!("{a},{b},{ville},France,{zone},{}\n", 3.0 * a));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_two_const.csv");
+        std::fs::write(&path, &s).unwrap();
+        let path = path.to_string_lossy().to_string();
+
+        // ce que dit l'encodeur lui-même
+        let ds = ml::input_treat::loader::parse_csv(&s).unwrap();
+        let mut encoder = OneHotEncoder::new();
+        encoder.fit(ds.text_columns()).unwrap();
+        let expected = encoder.skipped_columns().len();
+        assert_eq!(expected, 2);
+
+        let (g, enc) = one_hot_graph(path);
+        let r = run_sync(g).unwrap();
+        match &r.nodes[&enc] {
+            NodeOutput::OneHot { columns, added, skipped } => {
+                assert_eq!(*skipped, expected);
+                assert_eq!((*columns, *added), (3, 3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_hot_two_valued_column_is_not_skipped() {
+        let (g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_two.csv", |i| if i % 2 == 0 { "France" } else { "Italie" }));
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 2, added: 5, skipped: 0 }), "{:?}", r.nodes[&enc]);
+    }
+
+    #[test]
+    fn one_hot_excluding_every_text_column_still_runs() {
+        let (mut g, enc) = one_hot_graph(country_csv("forge_studio_one_hot_no_text.csv", |_| "France"));
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["ville".into(), "pays".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert!(matches!(r.nodes[&load], NodeOutput::Load { rows: 60, cols: 3 }), "{:?}", r.nodes[&load]);
+        assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 0, added: 0, skipped: 0 }), "{:?}", r.nodes[&enc]);
+        assert_eq!(r.model(reg).unwrap().features, ["a", "b"]);
+    }
+
+    #[test]
+    fn err_explains_too_many_categories_in_french() {
+        let e = err(ml::error::error::ForgeError::TooManyCategories {
+            context: "OneHotEncoder::fit",
+            column: "id".into(),
+            count: 60,
+            max: 50,
+        });
+        assert_eq!(
+            e,
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+        );
+    }
+
+    #[test]
+    fn err_keeps_other_engine_messages() {
+        let e = ml::error::error::ForgeError::NotFitted;
+        let expected = e.to_string();
+        assert_eq!(err(ml::error::error::ForgeError::NotFitted), expected);
+    }
+
+    #[test]
+    fn id_like_text_column_fails_the_run_with_a_french_message() {
+        let mut s = String::from("a,id,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},client{i},{}\n", 2 * i + 1));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_ids.csv");
+        std::fs::write(&path, s).unwrap();
+        let (g, _) = one_hot_graph(path.to_string_lossy().to_string());
+
+        let e = run_sync(g).unwrap_err();
+        assert_eq!(
+            e,
+            "La colonne « id » a 60 valeurs différentes : trop pour l'encoder (max 50). Excluez-la dans l'onglet Données."
+        );
+    }
+
+    #[test]
+    fn id_like_text_column_can_be_excluded_and_the_run_succeeds() {
+        let mut s = String::from("a,id,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},client{i},{}\n", 2 * i + 1));
+        }
+        let path = std::env::temp_dir().join("forge_studio_one_hot_ids_excl.csv");
+        std::fs::write(&path, s).unwrap();
+        let (mut g, _) = one_hot_graph(path.to_string_lossy().to_string());
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(load).unwrap().params.excluded = vec!["id".into()];
+        let reg = g.first(BlockType::is_model).unwrap();
+
+        let r = run_sync(g).unwrap();
+        assert_eq!(r.model(reg).unwrap().features, ["a"]);
+    }
+
+    /// Un identifiant de bloc propre à chaque appel : le fichier filtré
+    /// (`forge_studio_{pid}_{id}.csv`) n'est partagé avec aucun autre test.
+    fn unique_id() -> usize {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // loin des identifiants des graphes de test (petits entiers)
+        usize::MAX / 2 + NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Écrit le CSV filtré, le relit, puis supprime le fichier.
+    fn filtered_round_trip(dataset: &Dataset, excluded: &[&String]) -> Dataset {
+        let path = write_filtered_csv(unique_id(), dataset, excluded).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        ml::input_treat::loader::parse_csv(&content).unwrap()
+    }
+
+    #[test]
+    fn filtered_csv_single_text_column_with_blank_cells_keeps_every_row() {
+        let ds = ml::input_treat::loader::parse_csv("a,ville\n1,Paris\n2,\n3,\n4,Lyon").unwrap();
+        let a = "a".to_string();
+
+        let back = filtered_round_trip(&ds, &[&a]);
+
+        assert_eq!(back.n_row(), 4);
+        assert!(back.headers().is_empty());
+        assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "", "", "Lyon"]);
+    }
+
+    #[test]
+    fn filtered_csv_round_trips_numbers_and_quoted_text() {
+        let content = "a;nom;\"prix; en €\";ville\n1,5;\"Dupont, Jean\";300,5;Paris\n2;\"dit \"\"le grand\"\"\";;\n;x;7;Lyon\n";
+        let ds = ml::input_treat::loader::parse_csv(content).unwrap();
+        assert_eq!(ds.headers(), &["a", "prix; en €"]);
+
+        let back = filtered_round_trip(&ds, &[]);
+
+        assert_eq!(back.headers(), ds.headers());
+        assert_eq!(back.n_row(), 3);
+        assert_eq!(back.rows()[0], vec![1.5, 300.5]);
+        assert!(back.rows()[1][1].is_nan());
+        assert!(back.rows()[2][0].is_nan());
+        assert_eq!(back.text_columns(), ds.text_columns());
+        assert_eq!(back.text_column("nom").unwrap().values(), &["Dupont, Jean", "dit \"le grand\"", "x"]);
+    }
+
+    #[test]
+    fn filtered_csv_drops_excluded_text_and_numeric_columns() {
+        let ds = ml::input_treat::loader::parse_csv("a,b,ville,pays\n1,2,Paris,France\n3,4,Lyon,France").unwrap();
+        let (b, pays) = ("b".to_string(), "pays".to_string());
+
+        let back = filtered_round_trip(&ds, &[&b, &pays]);
+
+        assert_eq!(back.headers(), &["a"]);
+        assert_eq!(back.rows(), &[vec![1.0], vec![3.0]]);
+        assert_eq!(back.text_columns().len(), 1);
+        assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "Lyon"]);
+    }
+
+    // ---------- classification binaire uniquement ----------
+
+    const MULTICLASS_FR: &str =
+        "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge.";
+
+    #[test]
+    fn err_explains_non_binary_labels_in_french() {
+        use ml::error::error::ForgeError;
+        for context in ["confusion_matrix", "cross_validate", "GridSearch::fit", "Studio::model"] {
+            let e = err(ForgeError::InvalidParameter { context, name: "class label", value: 2.0, expected: BINARY_LABEL_EXPECTED });
+            assert_eq!(e, MULTICLASS_FR);
+        }
+        // l'erreur produite par la bibliothèque est bien reconnue
+        let lib = ml::metrics::classification::confusion_matrix::confusion_matrix(&[0.0, 1.0], &[2.0, 1.0]).unwrap_err();
+        assert_eq!(err(lib), MULTICLASS_FR);
+    }
+
+    #[test]
+    fn err_keeps_the_stratified_non_finite_label_message() {
+        use ml::error::error::ForgeError;
+        // même nom « class label » mais autre `expected` : message moteur inchangé
+        let make = || ForgeError::InvalidParameter {
+            context: "StratifiedKFold::split",
+            name: "class label",
+            value: f32::NAN,
+            expected: "a finite value",
+        };
+        let expected = make().to_string();
+        assert_eq!(err(make()), expected);
+        assert_ne!(err(make()), MULTICLASS_FR);
+        // une autre erreur InvalidParameter n'est pas touchée non plus
+        let other = ForgeError::InvalidParameter { context: "x", name: "lr", value: -1.0, expected: BINARY_LABEL_EXPECTED };
+        let text = other.to_string();
+        assert_eq!(err(other), text);
+    }
+
+    #[test]
+    fn err_explains_constant_target_in_french() {
+        let e = err(ml::error::error::ForgeError::ConstantTarget { context: "r2" });
+        assert_eq!(
+            e,
+            "La cible est constante dans les données notées (jeu de test ou pli de validation croisée) : le R² est indéfini. Agrandissez le jeu de test, réduisez le nombre de plis ou choisissez MAE."
+        );
+    }
+
+    /// y à 3 classes (0, 1, 2) selon a.
+    fn three_class_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..60 {
+            let a = (i % 30) as f32;
+            let b = (i % 7) as f32;
+            s.push_str(&format!("{a},{b},{}\n", i % 30 / 10));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn three_class_graph(name: &str, kind: BlockType, with_eval: bool) -> Graph {
+        let mut g = Graph::demo(three_class_csv(name), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(reg).unwrap();
+        n.kind = kind;
+        n.params.k = 3;
+        n.params.lr = 0.1;
+        n.params.epochs = 200;
+        n.params.early_stop = false;
+        if !with_eval {
+            let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+            g.remove(eval);
+            assert!(g.first(|k| k == BlockType::Evaluate).is_none());
+        }
+        g
+    }
+
+    #[test]
+    fn three_class_target_fails_with_a_french_message() {
+        for kind in [BlockType::KNearestNeighbors, BlockType::LogisticRegression] {
+            for with_eval in [true, false] {
+                let name = format!("forge_studio_three_class_{}_{with_eval}.csv", kind.key());
+                let g = three_class_graph(&name, kind, with_eval);
+                assert!(g.unconnected_inputs().is_empty());
+                let e = run_sync(g).err().unwrap_or_else(|| panic!("{kind:?} eval={with_eval} : erreur attendue"));
+                assert_eq!(e, MULTICLASS_FR, "{kind:?} eval={with_eval}");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_on_large_targets_still_evaluates() {
+        // y = 3a - 2b + 5 (bien au-delà de 0 / 1) : pas d'erreur d'étiquette
+        let g = demo("forge_studio_regression_large_y.csv");
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        let r = run_sync(g).unwrap();
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.99);
+    }
+
+    // ---------- optimiser les paramètres ----------
+
+    /// La démo, avec « Optimiser les paramètres » à la place du modèle.
+    fn search_demo(path: String, model: crate::graph::SearchModel) -> (Graph, usize, usize) {
+        let mut g = Graph::demo(path, "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(reg).unwrap();
+        n.kind = BlockType::GridSearch;
+        n.params = crate::graph::Params::for_kind(BlockType::GridSearch).with_preset(model, crate::graph::Preset::Quick);
+        n.params.n_splits = 3;
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        (g, reg, eval)
+    }
+
+    #[test]
+    fn grid_search_ridge_feeds_evaluate_and_recovers_weights() {
+        let (g, gs, eval) = search_demo(csv("forge_studio_search_ridge.csv"), crate::graph::SearchModel::Ridge);
+        assert!(g.unconnected_inputs().is_empty());
+        let r = run_sync(g).unwrap();
+
+        let sr = r.search(gs).unwrap();
+        // préréglage rapide : 2 vitesses x 1 passe x 2 pénalités
+        assert_eq!(sr.report.n_candidates, 4);
+        assert_eq!(sr.ranked.len(), 4);
+        assert!(sr.ranked[0].best);
+        assert_eq!(sr.trainings(), 12);
+        let m = r.model(gs).unwrap();
+        assert_eq!(m.kind, BlockType::RidgeRegression);
+        assert_eq!(m.losses.len(), m.max_epochs);
+        assert_eq!(m.weights.len(), 2);
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.9);
+    }
+
+    #[test]
+    fn grid_search_knn_gives_a_k_curve_with_the_best_k() {
+        let (g, gs, eval) = search_demo(binary_csv("forge_studio_search_knn.csv"), crate::graph::SearchModel::Knn);
+        let r = run_sync(g).unwrap();
+        let sr = r.search(gs).unwrap();
+        let best_k = sr.report.best_params.get_usize(K).unwrap();
+        let m = r.model(gs).unwrap();
+        assert!(m.is_classifier());
+        assert_eq!(m.neighbors.as_ref().unwrap().k, best_k);
+        assert_eq!(r.eval(eval).unwrap().k_curve.as_ref().unwrap().k, best_k);
+    }
+
+    #[test]
+    fn grid_search_logistic_replays_the_best_weights() {
+        let (g, gs, _) = search_demo(binary_csv("forge_studio_search_logit.csv"), crate::graph::SearchModel::Logistic);
+        let r = run_sync(g).unwrap();
+        let m = r.model(gs).unwrap();
+        assert_eq!(m.kind, BlockType::LogisticRegression);
+        assert!(m.weights.iter().any(|w| *w != 0.0));
+        assert!(m.train_score > 0.8);
+    }
+
+    #[test]
+    fn grid_search_errors_are_explained_in_french() {
+        // tous les k dépassent les lignes d'un pli
+        let (mut g, gs, _) = search_demo(binary_csv("forge_studio_search_k_too_big.csv"), crate::graph::SearchModel::Knn);
+        g.node_mut(gs).unwrap().params.grid_k = vec![500, 1000];
+        let e = run_sync(g).unwrap_err();
+        assert!(e.starts_with("« Optimiser les paramètres »"), "{e}");
+        assert!(e.contains("voisins"), "{e}");
+
+        // plus de plis que de lignes d'apprentissage
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_splits.csv"), crate::graph::SearchModel::Ridge);
+        g.node_mut(gs).unwrap().params.n_splits = 1000;
+        let e = run_sync(g).unwrap_err();
+        assert!(e.contains("plis"), "{e}");
+    }
+
+    #[test]
+    fn grid_search_params_round_trip_and_old_projects_get_defaults() {
+        let p = crate::graph::Params::for_kind(BlockType::GridSearch)
+            .with_preset(crate::graph::SearchModel::Logistic, crate::graph::Preset::Wide);
+        let p = crate::graph::Params { scoring: crate::graph::ScoreChoice::F1, n_splits: 4, ..p };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"search_model\":\"logistic\""), "{json}");
+        assert_eq!(serde_json::from_str::<crate::graph::Params>(&json).unwrap(), p);
+        let old: crate::graph::Params = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.search_model, crate::graph::SearchModel::Ridge);
+        assert_eq!(old.combinations(), 9);
+        assert_eq!(old.n_splits, 5);
+        assert_eq!(BlockType::from_key("grid_search"), Some(BlockType::GridSearch));
+    }
+
+    #[test]
+    fn candidate_errors_are_translated() {
+        assert!(candidate_error("the training has diverged at 3 epoch : reduce the learning rate").contains("divergé"));
+        assert!(candidate_error("KNearestNeighbors::fit : invalid k (50), expected between 1 and the numbers of rows").contains("voisins"));
+        assert_eq!(candidate_error("autre chose"), "autre chose");
+    }
+
+    #[test]
+    fn grid_search_ignores_a_stop_pressed_before_it_starts() {
+        let (g, gs, _) = search_demo(csv("forge_studio_search_early_stop.csv"), crate::graph::SearchModel::Ridge);
+        let controls = Controls::default();
+        controls.stop.store(true, Ordering::Relaxed);
+        let (tx, _rx) = mpsc::unbounded();
+        let r = run_inner(&g, &controls, &tx).unwrap();
+        let sr = r.search(gs).unwrap();
+        assert!(!sr.report.stopped_early);
+        assert_eq!(sr.report.candidates.len(), sr.report.n_candidates);
+    }
+
+    #[test]
+    fn stop_while_paused_ends_the_search_without_waiting_forever() {
+        // pause demandée avant le 1er pli, puis « Arrêter » une fois un réglage évalué :
+        // le ré-entraînement ne doit pas rester bloqué sur la pause
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_paused_stop.csv"), crate::graph::SearchModel::Ridge);
+        g.node_mut(gs).unwrap().params.grid_epochs = vec![20_000];
+        let controls = Arc::new(Controls::default());
+        let (tx, mut rx) = mpsc::unbounded();
+        let worker = std::thread::spawn({
+            let controls = controls.clone();
+            move || run(g, controls, tx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut stopped = false;
+        let result = loop {
+            assert!(Instant::now() < deadline, "la recherche est restée bloquée");
+            match rx.try_recv() {
+                // 1er réglage évalué sur ses 3 plis
+                Ok(RunEvent::Progress { done: 3, .. }) => {
+                    controls.paused.store(true, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(60));
+                    controls.request_stop();
+                    stopped = true;
+                }
+                Ok(RunEvent::Done(r)) => break r,
+                Ok(RunEvent::Failed(e)) => panic!("{e}"),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        worker.join().unwrap();
+        assert!(stopped);
+        assert!(result.search(gs).unwrap().report.stopped_early);
+    }
+
+    #[test]
+    fn grid_search_sends_progress_events() {
+        let (g, gs, _) = search_demo(csv("forge_studio_search_progress.csv"), crate::graph::SearchModel::Ridge);
+        let (tx, mut rx) = mpsc::unbounded();
+        run_inner(&g, &Controls::default(), &tx).unwrap();
+        drop(tx);
+        let mut progress = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let RunEvent::Progress { node, done, total } = ev {
+                assert_eq!(node, gs);
+                progress.push((done, total));
+            }
+        }
+        // 4 combinaisons x 3 plis, puis le ré-entraînement
+        let expected: Vec<(usize, usize)> = (0..=12).map(|d| (d, 12)).collect();
+        assert_eq!(progress, expected);
+    }
+
+    // ---------- classement ----------
+
+    use crate::graph::{ScoreChoice, SearchModel, SplitChoice};
+    use ml::model_selection::{
+        cross_validation::CvReport,
+        grid_search::{CandidateResult, Params as Combo},
+    };
+
+    /// Un bilan fabriqué : une moyenne par candidat (`None` : échec, NaN : score indéfini).
+    /// Le meilleur est choisi comme dans le moteur (strictement meilleur, premier à égalité).
+    fn ranked(scoring: Scoring, means: &[Option<f32>]) -> SearchOut {
+        let mut best: Option<(usize, f32)> = None;
+        let mut candidates = Vec::new();
+        for (i, mean) in means.iter().enumerate() {
+            let mut params = Combo::new();
+            params.set(K, ParamValue::Usize(i));
+            let error = match mean {
+                None => Some("the training has diverged at 3 epoch : reduce the learning rate".to_string()),
+                Some(m) if m.is_nan() => Some("mean score is NaN".to_string()),
+                Some(m) => {
+                    if best.is_none_or(|(_, b)| scoring.is_better(*m, b)) {
+                        best = Some((i, *m));
+                    }
+                    None
+                }
+            };
+            let report = mean.map(|m| CvReport { scoring, fold_scores: vec![m, m], mean: m, std: 0.1 });
+            candidates.push(CandidateResult { params, report, error });
+        }
+        let (best_index, best_score) = best.unwrap();
+        let report = GridSearchReport {
+            scoring,
+            split: SplitKind::KFold,
+            n_splits: 2,
+            n_candidates: candidates.len(),
+            stopped_early: false,
+            best_index,
+            best_params: candidates[best_index].params.clone(),
+            best_score,
+            candidates,
+        };
+        let model = ModelOut {
+            kind: BlockType::KNearestNeighbors,
+            epochs: 1,
+            max_epochs: 1,
+            stop: StopReason::Direct,
+            duration: Duration::ZERO,
+            losses: vec![],
+            features: vec![],
+            weights: vec![],
+            bias: 0.0,
+            scaling: None,
+            train_score: 0.0,
+            n_train: 0,
+            neighbors: None,
+        };
+        SearchOut::new(model, report)
+    }
+
+    /// Les numéros des candidats, dans l'ordre du classement.
+    fn order(s: &SearchOut) -> Vec<usize> {
+        s.ranked.iter().map(|c| c.params.strip_prefix("voisins ").unwrap().parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn ranking_follows_the_direction_of_the_metric() {
+        let means = [Some(0.5), Some(0.2), Some(0.9)];
+        for scoring in [Scoring::Mae, Scoring::Rmse, Scoring::Mse] {
+            assert_eq!(order(&ranked(scoring, &means)), vec![1, 0, 2], "{scoring:?}");
+        }
+        for scoring in [Scoring::R2, Scoring::Accuracy, Scoring::Precision, Scoring::Recall, Scoring::F1] {
+            assert_eq!(order(&ranked(scoring, &means)), vec![2, 0, 1], "{scoring:?}");
+        }
+    }
+
+    #[test]
+    fn ranking_puts_failed_and_nan_candidates_last_with_a_single_best() {
+        let means = [None, Some(f32::NAN), Some(0.4), Some(0.1), None, Some(0.4), Some(f32::INFINITY), Some(0.1)];
+        for (scoring, expected) in [(Scoring::Mae, [3, 7, 2, 5, 6]), (Scoring::R2, [6, 2, 5, 3, 7])] {
+            let s = ranked(scoring, &means);
+            let order = order(&s);
+            // à égalité, l'ordre de la grille ; puis les échecs, dans l'ordre de la grille
+            assert_eq!(order[..5], expected, "{scoring:?}");
+            assert_eq!(order[5..], [0, 1, 4], "{scoring:?}");
+            assert_eq!(order[0], s.report.best_index);
+            let best: Vec<bool> = s.ranked.iter().map(|c| c.best).collect();
+            assert_eq!(best, [true, false, false, false, false, false, false, false]);
+            assert!(s.ranked[5..].iter().all(|c| c.score.is_none() && c.error.is_some()));
+            assert!(s.ranked[6].error.as_deref().unwrap().contains("indéfini"));
+        }
+    }
+
+    #[test]
+    fn ranking_keeps_the_grid_order_when_everything_is_tied() {
+        for scoring in [Scoring::Mae, Scoring::Accuracy] {
+            assert_eq!(order(&ranked(scoring, &[Some(0.5); 4])), vec![0, 1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn every_error_metric_retains_the_candidate_of_the_engine() {
+        for (choice, scoring) in [(ScoreChoice::Mae, Scoring::Mae), (ScoreChoice::Rmse, Scoring::Rmse), (ScoreChoice::Mse, Scoring::Mse)] {
+            let (mut g, gs, eval) = search_demo(csv(&format!("forge_studio_search_{scoring:?}.csv")), SearchModel::Ridge);
+            let p = &mut g.node_mut(gs).unwrap().params;
+            p.scoring = choice;
+            p.grid_lr = vec![0.001, 0.05, 0.01];
+            p.grid_epochs = vec![200];
+            p.grid_alpha = vec![0.0];
+            let r = run_sync(g).unwrap();
+            let sr = r.search(gs).unwrap();
+            assert_eq!(sr.report.scoring, scoring);
+            assert_eq!(sr.report.best_index, 1);
+            let scores: Vec<f32> = sr.ranked.iter().map(|c| c.score.unwrap().0).collect();
+            assert!(scores.windows(2).all(|w| w[0] <= w[1]), "{scores:?}");
+            assert_eq!(scores[0], sr.report.best_score);
+            assert!(sr.ranked[0].best && sr.ranked[0].params.contains("vitesse 0,05"), "{:?}", sr.ranked[0]);
+            assert!(r.eval(eval).is_some());
+        }
+    }
+
+    // ---------- pause, arrêt, annulation ----------
+
+    /// Exécute le graphe dans un thread et appelle `react` à chaque événement.
+    /// Renvoie le dernier (Done, Failed ou Cancelled) ; échoue si rien n'arrive à temps.
+    fn drive(graph: Graph, controls: Arc<Controls>, mut react: impl FnMut(&RunEvent, &Controls)) -> RunEvent {
+        let (tx, mut rx) = mpsc::unbounded();
+        let worker = std::thread::spawn({
+            let controls = controls.clone();
+            move || run(graph, controls, tx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let last = loop {
+            assert!(Instant::now() < deadline, "exécution bloquée");
+            match rx.try_recv() {
+                Ok(ev) => {
+                    react(&ev, &controls);
+                    if matches!(ev, RunEvent::Done(_) | RunEvent::Failed(_) | RunEvent::Cancelled) {
+                        break ev;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        worker.join().unwrap();
+        last
+    }
+
+    /// Comme `drive`, mais `react` est appelé sur le thread du moteur, avant qu'il
+    /// relise les commandes : l'ordre ne dépend pas de la vitesse de la machine.
+    /// (Une pause y bloquerait le moteur : pour cela, `drive`.)
+    fn drive_sync(graph: Graph, react: impl Fn(&RunEvent, &Controls)) -> Result<RunResult, String> {
+        let controls = Controls::default();
+        run_with(&graph, &controls, &|ev| react(&ev, &controls))
+    }
+
+    fn done(ev: RunEvent) -> Arc<RunResult> {
+        match ev {
+            RunEvent::Done(r) => r,
+            other => panic!("résultat attendu : {other:?}"),
+        }
+    }
+
+    /// Une recherche longue (60 réglages x 3 plis) : un arrêt demandé au début
+    /// arrive toujours avant la fin.
+    fn long_search(name: &str) -> (Graph, usize, usize) {
+        let (mut g, gs, eval) = search_demo(csv(name), SearchModel::Ridge);
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_lr = (1..=60).map(|i| i as f32 / 1000.0).collect();
+        p.grid_epochs = vec![2_000];
+        p.grid_alpha = vec![0.0];
+        (g, gs, eval)
+    }
+
+    /// Un seul réglage, 2 plis, un ré-entraînement long.
+    fn long_refit(name: &str) -> (Graph, usize, usize) {
+        let (mut g, gs, eval) = search_demo(csv(name), SearchModel::Ridge);
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_lr = vec![0.01];
+        p.grid_epochs = vec![200_000];
+        p.grid_alpha = vec![0.0];
+        p.n_splits = 2;
+        (g, gs, eval)
+    }
+
+    #[test]
+    fn stop_during_the_search_still_evaluates_the_fully_retrained_best() {
+        let (g, gs, eval) = long_search("forge_studio_search_stop_eval.csv");
+        let r = drive_sync(g, |ev, c| {
+            if let RunEvent::Progress { done: 3, .. } = ev {
+                c.request_stop();
+            }
+        })
+        .unwrap();
+        let sr = r.search(gs).unwrap();
+        assert!(sr.report.stopped_early);
+        assert_eq!(sr.report.n_candidates, 60);
+        // 3 plis par réglage : seul le premier est complet
+        assert_eq!(sr.report.candidates.len(), 1);
+        assert_eq!(sr.ranked.len(), sr.report.candidates.len());
+        // l'arrêt a mis fin à la recherche, pas au ré-entraînement
+        assert_eq!(sr.model.epochs, 2_000);
+        assert_eq!(sr.model.stop, StopReason::MaxEpochs);
+        assert_eq!(r.eval(eval).unwrap().model, gs);
+    }
+
+    #[test]
+    fn stop_while_the_refit_is_paused_is_a_manual_stop_and_still_evaluates() {
+        let (g, gs, eval) = long_refit("forge_studio_search_stop_refit.csv");
+        let r = done(drive(g, Arc::default(), |ev, c| {
+            if matches!(ev, RunEvent::Progress { done, total, .. } if done == total) {
+                c.paused.store(true, Ordering::Relaxed);
+                // laisse le ré-entraînement entrer en pause
+                std::thread::sleep(Duration::from_millis(60));
+                c.request_stop();
+            }
+        }));
+        let sr = r.search(gs).unwrap();
+        assert_eq!(sr.model.stop, StopReason::Manual);
+        assert!((1..200_000).contains(&sr.model.epochs), "{}", sr.model.epochs);
+        // la recherche, elle, est allée au bout
+        assert!(!sr.report.stopped_early);
+        assert_eq!(sr.report.candidates.len(), 1);
+        assert!(r.eval(eval).is_some());
+    }
+
+    #[test]
+    fn cancel_during_the_search_cancels_the_run() {
+        for paused in [false, true] {
+            let (g, _, _) = long_search(&format!("forge_studio_search_cancel_{paused}.csv"));
+            let controls = Arc::new(Controls::default());
+            controls.paused.store(paused, Ordering::Relaxed);
+            // en pause, la recherche reste sur l'annonce du 1er pli : on annule là
+            let at = if paused { 0 } else { 4 };
+            let last = drive(g, controls, |ev, c| {
+                if matches!(ev, RunEvent::Progress { done, .. } if *done == at) {
+                    c.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            assert!(matches!(last, RunEvent::Cancelled), "pause {paused} : {last:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_during_the_refit_cancels_the_run() {
+        let (g, _, _) = long_refit("forge_studio_search_cancel_refit.csv");
+        let last = drive(g, Arc::default(), |ev, c| {
+            if matches!(ev, RunEvent::Progress { done, total, .. } if done == total) {
+                c.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(last, RunEvent::Cancelled), "{last:?}");
+    }
+
+    #[test]
+    fn stop_before_any_candidate_is_complete_is_explained_in_french() {
+        // en pause dès le départ : l'arrêt arrive à coup sûr avant le 1er entraînement
+        let (g, _, _) = long_search("forge_studio_search_stop_first.csv");
+        let controls = Arc::new(Controls::default());
+        controls.paused.store(true, Ordering::Relaxed);
+        let last = drive(g, controls, |ev, c| {
+            if let RunEvent::Progress { done: 0, .. } = ev {
+                c.request_stop();
+            }
+        });
+        let RunEvent::Failed(e) = last else { panic!("échec attendu : {last:?}") };
+        assert!(e.contains("Recherche arrêtée avant qu'une seule combinaison ait été évaluée"), "{e}");
+    }
+
+    #[test]
+    fn pause_then_resume_gives_the_same_search_as_without_a_pause() {
+        let (g, gs, eval) = search_demo(csv("forge_studio_search_resume.csv"), SearchModel::Ridge);
+        let plain = run_sync(g.clone()).unwrap();
+
+        let controls = Arc::new(Controls::default());
+        controls.paused.store(true, Ordering::Relaxed);
+        let mut resumed = false;
+        let r = done(drive(g, controls, |ev, c| {
+            if let RunEvent::Progress { done, .. } = ev {
+                // rien n'avance pendant la pause
+                assert!(resumed || *done == 0, "done = {done} pendant la pause");
+                c.paused.store(false, Ordering::Relaxed);
+                resumed = true;
+            }
+        }));
+        assert!(resumed);
+        let sr = r.search(gs).unwrap();
+        assert_eq!(sr.report, plain.search(gs).unwrap().report);
+        assert_eq!(sr.model.weights, plain.model(gs).unwrap().weights);
+        assert_eq!(r.eval(eval).unwrap().metrics, plain.eval(eval).unwrap().metrics);
+    }
+
+    #[test]
+    fn stop_during_the_last_fold_does_not_cut_the_refit() {
+        // demandé pendant la recherche, l'arrêt doit laisser le meilleur se ré-entraîner en entier
+        let (g, gs, _) = long_refit("forge_studio_search_stop_last_fold.csv");
+        let r = drive_sync(g, |ev, c| {
+            if matches!(ev, RunEvent::Progress { done, total, .. } if done == total) {
+                // le moteur n'a pas relu les commandes depuis le début du dernier pli
+                c.request_stop();
+            }
+        })
+        .unwrap();
+        let m = r.model(gs).unwrap();
+        assert_eq!(m.epochs, m.max_epochs, "{:?}", m.stop);
+    }
+
+    #[test]
+    fn stopping_a_model_leaves_the_next_one_alone() {
+        // deux modèles dans le même plan ; « Arrêter » pendant le premier
+        let mut g = demo("forge_studio_stop_next_model.csv");
+        let first = g.first(BlockType::is_model).unwrap();
+        let p = &mut g.node_mut(first).unwrap().params;
+        (p.lr, p.epochs, p.early_stop) = (0.001, 50_000_000, false);
+        let (x, y) = (g.input_link(first, X).unwrap().clone(), g.input_link(first, Y).unwrap().clone());
+        let second = g.add(BlockType::RidgeRegression, iced::Point::ORIGIN);
+        let p = &mut g.node_mut(second).unwrap().params;
+        (p.lr, p.epochs, p.early_stop) = (0.01, 300, false);
+        g.connect(x.from, x.from_port, second, X).unwrap();
+        g.connect(y.from, y.from_port, second, Y).unwrap();
+
+        let stopped = std::cell::Cell::new(false);
+        let r = drive_sync(g, |ev, c| match ev {
+            RunEvent::Losses { node, .. } if *node == first => {
+                c.request_stop();
+                stopped.set(true);
+            }
+            RunEvent::Started(node) if *node == second => assert!(stopped.get(), "le second modèle est passé en premier"),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(r.model(first).unwrap().stop, StopReason::Manual);
+        let m = r.model(second).unwrap();
+        assert_eq!((m.epochs, m.stop), (300, StopReason::MaxEpochs));
+    }
+
+    #[test]
+    fn a_refit_stopped_by_hand_is_reported() {
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_refit_cut.csv"), SearchModel::Ridge);
+        g.node_mut(gs).unwrap().params.grid_epochs = vec![300];
+        let mut sr = run_sync(g).unwrap().search(gs).unwrap().clone();
+        assert_eq!(sr.refit_cut(), None);
+        (sr.model.stop, sr.model.epochs) = (StopReason::Manual, 12);
+        assert_eq!(sr.refit_cut().unwrap(), "Son ré-entraînement a été arrêté à la main après 12 passes sur 300.");
+    }
+
+    #[test]
+    fn scores_stay_short_when_they_are_huge() {
+        assert_eq!(score_pm(Scoring::Mse, 2_512_345_600.0, 210_000_128.0), "2,51e9 ± 2,10e8");
+        assert_eq!(score_text(Scoring::R2, 0.8625), "86,2 %");
+    }
+
+    // ---------- même résultat que le bloc modèle ----------
+
+    #[test]
+    fn a_single_candidate_search_matches_the_plain_model_block() {
+        for model in SearchModel::ALL {
+            let name = format!("forge_studio_search_parity_{}.csv", model.short());
+            let path = if model.is_classifier() { binary_csv(&name) } else { csv(&name) };
+            let (mut g, id, eval) = search_demo(path, model);
+            let p = &mut g.node_mut(id).unwrap().params;
+            p.grid_lr = vec![0.05];
+            p.grid_epochs = vec![400];
+            p.grid_alpha = vec![0.1];
+            p.grid_k = vec![3];
+            (p.lr, p.epochs, p.alpha, p.k, p.early_stop) = (0.05, 400, 0.1, 3, false);
+            let mut plain = g.clone();
+            plain.node_mut(id).unwrap().kind = model.kind();
+
+            let (s, n) = (run_sync(g).unwrap(), run_sync(plain).unwrap());
+            assert_eq!(s.search(id).unwrap().report.n_candidates, 1);
+            assert!(n.search(id).is_none());
+            let (a, b) = (s.model(id).unwrap(), n.model(id).unwrap());
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.weights, b.weights, "{model:?}");
+            assert_eq!(a.bias, b.bias, "{model:?}");
+            assert_eq!(a.losses, b.losses, "{model:?}");
+            assert_eq!((a.epochs, a.max_epochs, a.stop), (b.epochs, b.max_epochs, b.stop), "{model:?}");
+            assert_eq!(a.train_score, b.train_score, "{model:?}");
+            assert_eq!(a.scaling, b.scaling, "{model:?}");
+            assert_eq!(a.neighbors.as_ref().map(|n| n.k), b.neighbors.as_ref().map(|n| n.k));
+            let (ea, eb) = (s.eval(eval).unwrap(), n.eval(eval).unwrap());
+            assert_eq!(ea.metrics, eb.metrics, "{model:?}");
+            assert_eq!(ea.y_pred, eb.y_pred, "{model:?}");
+            assert_eq!(ea.k_curve.is_some(), eb.k_curve.is_some());
+        }
+    }
+
+    // ---------- échecs partiels, mesures, cibles ----------
+
+    #[test]
+    fn diverging_candidates_are_ranked_last_with_a_french_reason() {
+        let (mut g, gs, eval) = search_demo(csv("forge_studio_search_partial.csv"), SearchModel::Ridge);
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_lr = vec![1000.0, 0.05];
+        p.grid_epochs = vec![500];
+        p.grid_alpha = vec![0.0, 0.1];
+        let r = run_sync(g).unwrap();
+        let sr = r.search(gs).unwrap();
+        assert_eq!(sr.ranked.len(), 4);
+        assert!(sr.ranked[..2].iter().all(|c| c.score.is_some() && c.error.is_none()));
+        for c in &sr.ranked[2..] {
+            assert!(c.params.starts_with("vitesse 1000 "), "{}", c.params);
+            assert!(c.score.is_none() && !c.best);
+            assert!(c.error.as_deref().unwrap().contains("a divergé"), "{:?}", c.error);
+        }
+        assert!(r.eval(eval).unwrap().metrics.score() > 0.9);
+    }
+
+    #[test]
+    fn only_diverging_candidates_fail_with_a_french_message() {
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_all_diverge.csv"), SearchModel::Ridge);
+        g.node_mut(gs).unwrap().params.grid_lr = vec![1000.0, 2000.0];
+        let e = run_sync(g).unwrap_err();
+        assert!(e.contains("a divergé pour toutes les combinaisons"), "{e}");
+    }
+
+    #[test]
+    fn stop_after_a_failure_does_not_claim_that_everything_diverged() {
+        // le 1er réglage diverge, le 2e (valable) est interrompu avant la fin de ses plis
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_stop_after_fail.csv"), SearchModel::Ridge);
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_lr = vec![1000.0, 0.01];
+        p.grid_epochs = vec![500];
+        p.grid_alpha = vec![0.0];
+        let e = drive_sync(g, |ev, c| {
+            if let RunEvent::Progress { done: 3, .. } = ev {
+                c.request_stop();
+            }
+        })
+        .unwrap_err();
+        assert!(!e.contains("toutes les combinaisons"), "{e}");
+        assert!(e.contains("Recherche arrêtée"), "{e}");
+    }
+
+    #[test]
+    fn classification_metrics_drive_the_search() {
+        for (choice, scoring) in [
+            (ScoreChoice::Auto, Scoring::Accuracy),
+            (ScoreChoice::Precision, Scoring::Precision),
+            (ScoreChoice::Recall, Scoring::Recall),
+            (ScoreChoice::F1, Scoring::F1),
+        ] {
+            for model in [SearchModel::Knn, SearchModel::Logistic] {
+                let path = binary_csv(&format!("forge_studio_search_{}_{scoring:?}.csv", model.short()));
+                let (mut g, gs, eval) = search_demo(path, model);
+                g.node_mut(gs).unwrap().params.scoring = choice;
+                let r = run_sync(g).unwrap();
+                let sr = r.search(gs).unwrap();
+                assert_eq!(sr.report.scoring, scoring);
+                let max = sr.ranked.iter().filter_map(|c| c.score).map(|s| s.0).fold(f32::MIN, f32::max);
+                assert_eq!(sr.ranked[0].score.unwrap().0, max, "{model:?} {scoring:?}");
+                assert_eq!(sr.report.best_score, max);
+                assert!((0.0..=1.0).contains(&max));
+                assert!(matches!(r.eval(eval).unwrap().metrics, Metrics::Classification { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn three_class_target_fails_the_search_with_a_french_message() {
+        for model in [SearchModel::Knn, SearchModel::Logistic] {
+            let (g, _, _) = search_demo(three_class_csv(&format!("forge_studio_search_3c_{}.csv", model.short())), model);
+            let e = run_sync(g).unwrap_err();
+            assert!(e.starts_with("« Optimiser les paramètres »") && e.ends_with(MULTICLASS_FR), "{e}");
+        }
+    }
+
+    #[test]
+    fn too_many_folds_for_the_rarest_class_is_explained_in_french() {
+        // 5 oui sur 60 lignes, 10 plis
+        let mut s = String::from("a,b,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},{},{}\n", i % 7, u8::from(i % 12 == 0)));
+        }
+        let path = std::env::temp_dir().join("forge_studio_search_rare.csv");
+        std::fs::write(&path, s).unwrap();
+        let (mut g, gs, _) = search_demo(path.to_string_lossy().to_string(), SearchModel::Knn);
+        g.node_mut(gs).unwrap().params.n_splits = 10;
+        let e = run_sync(g).unwrap_err();
+        assert!(e.contains("Trop de plis (10)") && e.contains("classe la plus rare"), "{e}");
+    }
+
+    #[test]
+    fn a_score_of_the_other_task_is_explained_in_french() {
+        // réglage impossible dans l'interface, possible dans un projet modifié à la main
+        let (mut g, gs, _) = search_demo(csv("forge_studio_search_bad_score.csv"), SearchModel::Ridge);
+        g.node_mut(gs).unwrap().params.scoring = ScoreChoice::F1;
+        let e = run_sync(g).unwrap_err();
+        assert!(e.contains("La mesure choisie ne correspond pas au modèle"), "{e}");
+    }
+
+    // ---------- validation croisée ----------
+
+    /// CSV -> cible -> normaliser -> « Validation croisée » : ni « Séparer », ni modèle, ni « Évaluer ».
+    fn validation_demo(path: String, model: SearchModel) -> (Graph, usize) {
+        let mut g = Graph::default();
+        let mut add = |kind| g.add(kind, iced::Point::ORIGIN);
+        let (load, select, norm) = (add(BlockType::LoadCsv), add(BlockType::SelectTarget), add(BlockType::Normalisation));
+        let cv = add(BlockType::CrossValidate);
+        g.node_mut(load).unwrap().params.path = path;
+        g.node_mut(select).unwrap().params.target = "y".into();
+        let p = &mut g.node_mut(cv).unwrap().params;
+        (p.search_model, p.lr, p.epochs, p.alpha, p.k, p.n_splits) = (model, 0.05, 400, 0.1, 3, 5);
+        g.connect(load, DATASET, select, DATASET).unwrap();
+        g.connect(select, X, norm, X).unwrap();
+        g.connect(norm, X, cv, X).unwrap();
+        g.connect(select, Y, cv, Y).unwrap();
+        (g, cv)
+    }
+
+    /// 60 lignes, dont 10 oui.
+    fn rare_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..60 {
+            s.push_str(&format!("{i},{},{}\n", i % 7, u8::from(i >= 50)));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn cross_validation_alone_runs_for_every_model() {
+        for model in SearchModel::ALL {
+            let name = format!("forge_studio_cv_{}.csv", model.short());
+            let path = if model.is_classifier() { binary_csv(&name) } else { csv(&name) };
+            let (g, cv) = validation_demo(path, model);
+            let n = if model.is_classifier() { 60 } else { 40 };
+            let r = run_sync(g).unwrap();
+            assert!(r.model(cv).is_none() && r.eval(cv).is_none());
+            let v = r.validation(cv).unwrap();
+            assert_eq!(v.model, model.kind());
+            assert_eq!(v.features, ["a", "b"]);
+            assert_eq!(v.report.folds.len(), 5);
+            assert!(v.report.folds.iter().all(|f| f.n_train + f.n_test == n), "{model:?}");
+            assert_eq!(v.report.folds.iter().all(|f| f.positive_share.is_some()), model.is_classifier());
+            assert!(v.report.mean > 0.8, "{model:?} : {}", v.report.mean);
+            assert_eq!(v.cut(), None);
+        }
+    }
+
+    #[test]
+    fn cross_validation_scores_like_a_search_with_the_same_single_setting() {
+        let (mut g, id) = validation_demo(binary_csv("forge_studio_cv_parity.csv"), SearchModel::Knn);
+        for split in [SplitChoice::Auto, SplitChoice::KFold] {
+            g.node_mut(id).unwrap().kind = BlockType::CrossValidate;
+            g.node_mut(id).unwrap().params.split = split;
+            let v = run_sync(g.clone()).unwrap().validation(id).unwrap().report.clone();
+            let n = g.node_mut(id).unwrap();
+            n.kind = BlockType::GridSearch;
+            n.params.grid_k = vec![3];
+            let s = run_sync(g.clone()).unwrap().search(id).unwrap().report.clone();
+            assert_eq!(v.split, s.split);
+            let cv = s.candidates[0].report.as_ref().unwrap();
+            assert_eq!(v.folds.iter().map(|f| f.score).collect::<Vec<_>>(), cv.fold_scores, "{split:?}");
+            assert_eq!((v.mean, v.std), (cv.mean, cv.std));
+        }
+    }
+
+    #[test]
+    fn the_split_choice_reaches_the_engine() {
+        let (mut g, cv) = validation_demo(rare_csv("forge_studio_cv_split.csv"), SearchModel::Knn);
+        let mut shares = |split| {
+            g.node_mut(cv).unwrap().params.split = split;
+            let r = run_sync(g.clone()).unwrap().validation(cv).unwrap().report.clone();
+            (r.split, r.folds.iter().map(|f| f.positive_share.unwrap()).collect::<Vec<_>>())
+        };
+        let (kind, stratified) = shares(SplitChoice::Auto);
+        assert_eq!(kind, SplitKind::Stratified);
+        assert!(stratified.iter().all(|s| (s - 1.0 / 6.0).abs() < 1e-6), "{stratified:?}");
+        let (kind, kfold) = shares(SplitChoice::KFold);
+        assert_eq!(kind, SplitKind::KFold);
+        assert_ne!(kfold, stratified);
+    }
+
+    #[test]
+    fn stopping_a_cross_validation_keeps_the_finished_folds() {
+        for (at, kept) in [(0, None), (1, None), (2, Some(2)), (4, Some(4))] {
+            let (g, cv) = validation_demo(csv("forge_studio_cv_stop.csv"), SearchModel::Ridge);
+            let r = drive_sync(g, |ev, c| {
+                if matches!(ev, RunEvent::Progress { done, .. } if *done == at) {
+                    c.request_stop();
+                }
+            });
+            match (kept, r) {
+                (Some(n), Ok(r)) => {
+                    let v = r.validation(cv).unwrap();
+                    assert!(v.report.stopped_early);
+                    assert_eq!(v.report.folds.len(), n);
+                    assert!(v.cut().unwrap().contains(&format!("{n} plis sur 5")));
+                }
+                (None, Err(e)) => assert!(e.starts_with("Validation croisée arrêtée trop tôt"), "{e}"),
+                (_, r) => panic!("arrêt à {at} : {r:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_a_cross_validation_leaves_the_next_model_alone_and_the_reverse() {
+        // un modèle et une validation croisée branchés sur les mêmes lignes
+        let mut g = demo("forge_studio_cv_next.csv");
+        let model = g.first(BlockType::is_model).unwrap();
+        g.node_mut(model).unwrap().params.epochs = 300;
+        g.node_mut(model).unwrap().params.early_stop = false;
+        let (x, y) = (g.input_link(model, X).unwrap().clone(), g.input_link(model, Y).unwrap().clone());
+        let cv = g.add(BlockType::CrossValidate, iced::Point::ORIGIN);
+        g.connect(x.from, x.from_port, cv, X).unwrap();
+        g.connect(y.from, y.from_port, cv, Y).unwrap();
+        g.node_mut(cv).unwrap().params.epochs = 100;
+
+        // « Arrêter » pendant le dernier pli (reçu trop tard pour lui) puis à la fin de chaque bloc
+        let r = drive_sync(g, |ev, c| {
+            if matches!(ev, RunEvent::Progress { done: 4, .. }) {
+                c.stop.store(false, Ordering::Relaxed);
+            }
+            if matches!(ev, RunEvent::Finished(_)) {
+                c.request_stop();
+            }
+        })
+        .unwrap();
+        let m = r.model(model).unwrap();
+        assert_eq!((m.epochs, m.stop), (300, StopReason::MaxEpochs));
+        let v = r.validation(cv).unwrap();
+        assert!(!v.report.stopped_early);
+        assert_eq!(v.report.folds.len(), 5);
+        assert!(g_has_eval(&r));
+    }
+
+    fn g_has_eval(r: &RunResult) -> bool {
+        r.nodes.values().any(|o| matches!(o, NodeOutput::Eval(_)))
+    }
+
+    #[test]
+    fn cancelling_a_cross_validation_cancels_the_run() {
+        let (g, _) = validation_demo(csv("forge_studio_cv_cancel.csv"), SearchModel::Ridge);
+        let controls = Arc::new(Controls::default());
+        // en pause : le moteur attend sur l'annonce du 1er pli
+        controls.paused.store(true, Ordering::Relaxed);
+        let last = drive(g, controls, |ev, c| {
+            if matches!(ev, RunEvent::Progress { done: 0, .. }) {
+                c.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(last, RunEvent::Cancelled), "{last:?}");
+    }
+
+    #[test]
+    fn cross_validation_errors_are_explained_in_french() {
+        let fail = |path: String, model, change: fn(&mut Params)| {
+            let (mut g, cv) = validation_demo(path, model);
+            change(&mut g.node_mut(cv).unwrap().params);
+            let e = run_sync(g).unwrap_err();
+            assert!(e.starts_with("« Validation croisée » : "), "{e}");
+            e
+        };
+        let line = || csv("forge_studio_cv_err_line.csv");
+        let rare = || rare_csv("forge_studio_cv_err_rare.csv");
+
+        let e = fail(rare(), SearchModel::Knn, |p| (p.n_splits, p.split) = (11, SplitChoice::Stratified));
+        assert!(e.contains("Trop de plis (11)") && e.contains("classe la plus rare"), "{e}");
+        let e = fail(line(), SearchModel::Ridge, |p| p.n_splits = 1000);
+        assert!(e.contains("Nombre de plis invalide (1000)"), "{e}");
+        // une seule ligne par pli : R² indéfini
+        let e = fail(line(), SearchModel::Ridge, |p| p.n_splits = 40);
+        assert!(e.contains("R² est indéfini"), "{e}");
+        let e = fail(line(), SearchModel::Ridge, |p| p.lr = 1000.0);
+        assert!(e.contains("a divergé sur un pli"), "{e}");
+        let e = fail(line(), SearchModel::Ridge, |p| p.scoring = ScoreChoice::F1);
+        assert!(e.contains("La mesure choisie ne correspond pas au modèle"), "{e}");
+        let e = fail(line(), SearchModel::Ridge, |p| p.split = SplitChoice::Stratified);
+        assert!(e.contains("Le découpage stratifié ne vaut que pour un oui / non"), "{e}");
+        let e = fail(line(), SearchModel::Knn, |_| {});
+        assert!(e.ends_with(MULTICLASS_FR), "{e}");
+        let e = fail(rare(), SearchModel::Knn, |p| p.k = 55);
+        assert!(e.contains("55 voisins"), "{e}");
     }
 }

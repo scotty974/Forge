@@ -286,4 +286,96 @@ mod tests {
         assert_eq!(with_extension(PathBuf::from("a/projet")), PathBuf::from("a/projet.forge"));
         assert_eq!(with_extension(PathBuf::from("a/p.FORGE")), PathBuf::from("a/p.FORGE"));
     }
+
+    // ---------- « Optimiser les paramètres » ----------
+
+    /// La démo avec « Optimiser les paramètres » à la place du modèle, réglages non standards.
+    fn search_graph() -> (Graph, usize) {
+        use crate::graph::{Preset, ScoreChoice, SearchModel};
+        let mut g = demo();
+        let id = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(id).unwrap();
+        n.kind = BlockType::GridSearch;
+        n.params = Params::for_kind(BlockType::GridSearch).with_preset(SearchModel::Logistic, Preset::Wide);
+        n.params.grid_lr = vec![1.5e-6, 0.12345678, 0.1];
+        n.params.grid_epochs = vec![7, 12_345];
+        n.params.grid_alpha = vec![0.3];
+        n.params.grid_k = vec![2, 4];
+        n.params.n_splits = 7;
+        n.params.scoring = ScoreChoice::Recall;
+        (g, id)
+    }
+
+    #[test]
+    fn round_trip_keeps_a_grid_search_node() {
+        let (g, id) = search_graph();
+        let loaded = from_json(&to_json(&g, None), None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let h = loaded.graph;
+        let back = h.first(|k| k == BlockType::GridSearch).and_then(|i| h.node(i)).unwrap();
+        assert_eq!(back.params, g.node(id).unwrap().params);
+        assert_eq!(back.model_kind(), BlockType::LogisticRegression);
+        assert!(h.unconnected_inputs().is_empty());
+        // les mêmes fils, aux identifiants près
+        let wires = |g: &Graph| -> Vec<_> {
+            g.edges.iter().map(|e| (g.kind(e.from).unwrap(), e.from_port, g.kind(e.to).unwrap(), e.to_port)).collect()
+        };
+        assert_eq!(wires(&h), wires(&g));
+    }
+
+    #[test]
+    fn round_trip_keeps_a_cross_validation_and_its_split() {
+        use crate::graph::SplitChoice;
+        let mut g = demo();
+        let cv = g.add(BlockType::CrossValidate, Point::new(10.0, 20.0));
+        g.node_mut(cv).unwrap().params.split = SplitChoice::KFold;
+        let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        g.connect(split, "x_train", cv, "x").unwrap();
+        g.connect(split, "y_train", cv, "y").unwrap();
+        let json = to_json(&g, None);
+        assert!(json.contains("\"cross_validate\"") && json.contains("\"split\": \"k_fold\""), "{json}");
+        let loaded = from_json(&json, None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let h = loaded.graph;
+        assert_eq!(h.edges.len(), g.edges.len());
+        let back = h.first(|k| k == BlockType::CrossValidate).and_then(|i| h.node(i)).unwrap();
+        assert_eq!(back.params, g.node(cv).unwrap().params);
+    }
+
+    #[test]
+    fn project_saved_before_the_split_choice_opens_with_an_automatic_split() {
+        let (g, id) = search_graph();
+        let mut json: serde_json::Value = serde_json::from_str(&to_json(&g, None)).unwrap();
+        for b in json["blocks"].as_array_mut().unwrap() {
+            assert!(b["params"].as_object_mut().unwrap().remove("split").is_some());
+        }
+        let loaded = from_json(&json.to_string(), None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let h = loaded.graph;
+        let back = h.first(|k| k == BlockType::GridSearch).and_then(|i| h.node(i)).unwrap();
+        assert_eq!(back.params.split, crate::graph::SplitChoice::Auto);
+        assert_eq!(back.params, g.node(id).unwrap().params);
+    }
+
+    #[test]
+    fn project_saved_before_the_grid_search_opens_with_defaults() {
+        // un projet de l'ancienne version : les nouveaux champs n'existent dans aucun bloc
+        let g = demo();
+        let mut json: serde_json::Value = serde_json::from_str(&to_json(&g, None)).unwrap();
+        for b in json["blocks"].as_array_mut().unwrap() {
+            let p = b["params"].as_object_mut().unwrap();
+            for key in ["search_model", "grid_lr", "grid_epochs", "grid_alpha", "grid_k", "n_splits", "scoring"] {
+                assert!(p.remove(key).is_some(), "champ {key} attendu");
+            }
+        }
+        let loaded = from_json(&json.to_string(), None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.graph.edges.len(), g.edges.len());
+        assert_eq!(loaded.graph.nodes.len(), g.nodes.len());
+        for (a, b) in g.nodes.iter().zip(&loaded.graph.nodes) {
+            assert_eq!(a.kind, b.kind);
+            // réglages d'origine gardés, nouveaux champs à leur valeur par défaut
+            assert_eq!(a.params, b.params);
+        }
+    }
 }

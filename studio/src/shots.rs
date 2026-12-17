@@ -1,13 +1,14 @@
 //! Captures d'écran scriptées, pour vérifier l'interface sans la piloter à la main.
 //! Uniquement en build debug : `FORGE_SHOTS=<dossier> cargo run`.
+//! `FORGE_SHOTS_FROM=20` : seulement « Optimiser les paramètres » et « Validation croisée ».
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use iced::{Task, window};
-use ml::pipelines::block::X;
+use iced::{Point, Task, window};
+use ml::pipelines::block::{X, X_TRAIN, Y, Y_TRAIN};
 
-use crate::graph::BlockType;
+use crate::graph::{BlockType, Params};
 use crate::{App, Message, Page};
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,14 @@ impl App {
                 n.params.early_stop = false;
             }
         }
+        if i == FOLDS {
+            self.demo_with_folds();
+        }
+        if !self.folds_ready(i) {
+            return Task::perform(async { std::thread::sleep(Duration::from_millis(50)) }, move |_| Message::Shot(Shot::Step(i)));
+        }
+        let id = |k: BlockType| self.graph.first(|b| b == k);
+        let (search, cv) = (id(BlockType::GridSearch), id(BlockType::CrossValidate));
         let (messages, name, wait): (Vec<Message>, Option<&'static str>, u64) = match i {
             0 => (vec![], Some("1_editeur"), 1500),
             1 => (vec![Message::Launch], None, 300),
@@ -86,6 +95,17 @@ impl App {
             11 => (vec![Message::FileHovered(true)], Some("11_depot"), 500),
             // sélecteur Windows : chronométré de l'extérieur, puis on quitte
             12 => (vec![Message::FileHovered(false), Message::ChooseFile(load.unwrap_or(0))], None, 8000),
+            FOLDS => (vec![Message::Select(search)], Some("20_recherche_reglages"), 1500),
+            21 => (vec![Message::Select(cv)], Some("21_validation_reglages"), 500),
+            // le moteur fait la recherche, puis la validation : en pause le temps de chaque capture
+            22 => (vec![Message::Select(None), Message::Launch], None, 0),
+            23 => (vec![Message::TogglePause], Some("23_recherche_execution"), 300),
+            24 => (vec![Message::TogglePause], None, 0),
+            25 => (vec![Message::TogglePause], Some("25_validation_execution"), 300),
+            26 => (vec![Message::TogglePause], None, 0),
+            27 => (vec![Message::Select(search)], Some("27_recherche_bilan"), 500),
+            28 => (vec![Message::Select(cv)], Some("28_validation_bilan"), 500),
+            29 => (vec![Message::Nav(Page::Resultats)], Some("29_resultats"), 700),
             _ => return iced::exit(),
         };
         if i == 12 {
@@ -102,6 +122,42 @@ impl App {
             None => sleep.map(move |_| Message::Shot(Shot::Step(i + 1))),
         });
         Task::batch(tasks)
+    }
+}
+
+/// Première étape du scénario « Optimiser les paramètres » et « Validation croisée ».
+const FOLDS: usize = 20;
+
+impl App {
+    /// L'exécution en est au point que l'étape `i` photographie (ou elle est finie).
+    fn folds_ready(&self, i: usize) -> bool {
+        let done = |k| self.graph.first(|b| b == k).and_then(|id| self.search_progress.get(&id)).map(|p| p.0);
+        !self.is_running()
+            || match i {
+                23 => done(BlockType::GridSearch).is_some_and(|d| d >= 5),
+                25 => done(BlockType::CrossValidate).is_some(),
+                27 => false,
+                _ => true,
+            }
+    }
+
+    /// La démo, avec une recherche à la place du modèle et une validation croisée
+    /// sur les mêmes lignes d'apprentissage.
+    fn demo_with_folds(&mut self) {
+        let Some(split) = self.graph.first(|k| k == BlockType::TrainTestSplit) else { return };
+        if let Some(n) = self.graph.first(|k| k == BlockType::MultipleRegression).and_then(|r| self.graph.node_mut(r)) {
+            n.kind = BlockType::GridSearch;
+            n.params = Params::for_kind(BlockType::GridSearch);
+            // assez long pour photographier la recherche en cours
+            n.params.grid_epochs = vec![5_000];
+        }
+        let cv = self.graph.add(BlockType::CrossValidate, Point::new(900.0, 80.0));
+        if let Some(n) = self.graph.node_mut(cv) {
+            n.params.epochs = 20_000;
+        }
+        for (from, to) in [(X_TRAIN, X), (Y_TRAIN, Y)] {
+            let _ = self.graph.connect(split, from, cv, to);
+        }
     }
 }
 

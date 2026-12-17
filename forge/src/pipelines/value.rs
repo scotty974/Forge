@@ -2,6 +2,7 @@ use crate::{
     error::error::ForgeError,
     input_treat::dataset::Dataset,
     model::{evaluate::EvaluationReport, model::Model},
+    model_selection::{cross_validation::CrossValidationReport, grid_search::GridSearchReport},
 };
 
 pub enum Value {
@@ -10,6 +11,10 @@ pub enum Value {
     Target(Vec<f32>),
     Model(Box<dyn Model>),
     Report(EvaluationReport),
+    // bilan d'une recherche sur grille (candidats, meilleurs paramètres)
+    Search(GridSearchReport),
+    // détail d'une validation croisée, pli par pli
+    Validation(CrossValidationReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub enum ValueType {
     Target,
     Model,
     Report,
+    Search,
+    Validation,
 }
 
 impl ValueType {
@@ -29,6 +36,8 @@ impl ValueType {
             ValueType::Target => "Target",
             ValueType::Model => "Model",
             ValueType::Report => "Report",
+            ValueType::Search => "Search",
+            ValueType::Validation => "Validation",
         }
     }
 }
@@ -41,6 +50,8 @@ impl Value {
             Value::Target(_) => ValueType::Target,
             Value::Model(_) => ValueType::Model,
             Value::Report(_) => ValueType::Report,
+            Value::Search(_) => ValueType::Search,
+            Value::Validation(_) => ValueType::Validation,
         }
     }
 
@@ -90,6 +101,26 @@ impl Value {
             other => Err(ForgeError::TypeMissMatch {
                 context: "Value::as_report",
                 expected: "Report".to_string(),
+                found: other.value_type().name(),
+            }),
+        }
+    }
+    pub fn as_search(&self) -> Result<&GridSearchReport, ForgeError> {
+        match self {
+            Value::Search(r) => Ok(r),
+            other => Err(ForgeError::TypeMissMatch {
+                context: "Value::as_search",
+                expected: "Search".to_string(),
+                found: other.value_type().name(),
+            }),
+        }
+    }
+    pub fn as_validation(&self) -> Result<&CrossValidationReport, ForgeError> {
+        match self {
+            Value::Validation(r) => Ok(r),
+            other => Err(ForgeError::TypeMissMatch {
+                context: "Value::as_validation",
+                expected: "Validation".to_string(),
                 found: other.value_type().name(),
             }),
         }
@@ -256,5 +287,64 @@ mod tests {
         assert!(ds.as_target().is_err());
         assert!(ds.as_model().is_err());
         assert!(ds.as_report().is_err());
+    }
+
+    // ---------- Search ----------
+
+    fn search_value() -> Value {
+        use crate::model_selection::{grid_search::{GridSearchReport, Params}, kfold::SplitKind, scoring::Scoring};
+        Value::Search(GridSearchReport {
+            scoring: Scoring::Mae,
+            split: SplitKind::KFold,
+            n_splits: 4,
+            candidates: vec![],
+            n_candidates: 0,
+            stopped_early: false,
+            best_index: 0,
+            best_params: Params::new(),
+            best_score: 0.5,
+        })
+    }
+
+    #[test]
+    fn search_name_and_value_type() {
+        assert_eq!(ValueType::Search.name(), "Search");
+        assert_eq!(search_value().value_type(), ValueType::Search);
+    }
+
+    #[test]
+    fn as_search_returns_content() {
+        let v = search_value();
+
+        let r = v.as_search().unwrap();
+
+        assert_eq!(r.n_splits, 4);
+        assert_eq!(r.best_score, 0.5);
+    }
+
+    #[test]
+    fn as_search_wrong_type_returns_error() {
+        let v = report_value();
+
+        match v.as_search() {
+            Err(ForgeError::TypeMissMatch {
+                expected, found, ..
+            }) => {
+                assert_eq!(expected, "Search");
+                assert_eq!(found, "Report");
+            }
+            _ => panic!("TypeMissMatch attendu"),
+        }
+    }
+
+    #[test]
+    fn other_as_reject_a_search() {
+        let s = search_value();
+
+        assert!(s.as_dataset().is_err());
+        assert!(s.as_features().is_err());
+        assert!(s.as_target().is_err());
+        assert!(s.as_model().is_err());
+        assert!(s.as_report().is_err());
     }
 }
