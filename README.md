@@ -141,8 +141,9 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
 3. **Run** with `Ctrl ↵`. Each block lights up as it runs, the journal logs every step, and the
    loss curve updates live. Training can be **paused**, **stopped** (the rest of the pipeline
    still runs on the model trained so far) or the whole run **cancelled**.
-4. **Read the results** and try a prediction on your own inputs. For a classifier this gives the
-   probability of *yes*.
+4. **Read the results** and try a prediction on your own inputs. For a regression, the panel then
+   shows how much each column pushed the result above or below that of an average row. For a
+   classifier this gives the probability of *yes*.
 5. **Save the project** (`Ctrl S`) as a `.forge` file: blocks, settings, positions and wires, as
    JSON. CSV paths under the project folder are stored relative to it, so the folder can be moved.
    Run results are not saved.

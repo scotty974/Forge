@@ -127,6 +127,13 @@ impl DataInfo {
     }
 }
 
+/// Résultat de « Prédire », figé avec les valeurs saisies à ce moment-là.
+#[derive(Debug, Clone)]
+pub struct Prediction {
+    pub value: f32,
+    pub explanation: Option<ml::model::explain::Explanation>,
+}
+
 /// Valeurs en cours de saisie dans l'inspecteur.
 #[derive(Debug, Clone, Default)]
 pub struct Draft {
@@ -461,7 +468,7 @@ pub struct App {
     /// Modèle affiché en détail sur la page Résultats, quand plusieurs sont comparés.
     pub active_model: Option<usize>,
     pub predict_inputs: Vec<String>,
-    pub prediction: Option<f32>,
+    pub prediction: Option<Prediction>,
     /// Le fichier `.forge` du pipeline affiché, s'il a été enregistré ou ouvert.
     pub project_path: Option<PathBuf>,
     pub recent_projects: Vec<String>,
@@ -1451,7 +1458,7 @@ impl App {
             Message::Predict => {
                 let values: Option<Vec<f32>> = self.predict_inputs.iter().map(|s| fmt::parse(s)).collect();
                 match (values, self.model_out()) {
-                    (Some(v), Some(m)) => self.prediction = Some(m.predict(&v)),
+                    (Some(v), Some(m)) => self.prediction = Some(Prediction { value: m.predict(&v), explanation: m.explain(&v) }),
                     (None, _) => self.notice = Some("Chaque champ doit contenir une valeur numérique.".into()),
                     _ => {}
                 }

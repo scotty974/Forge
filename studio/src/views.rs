@@ -12,6 +12,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
+use ml::model::explain::Explanation;
+
 use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
@@ -2375,7 +2377,8 @@ fn results_page(app: &App) -> El<'_> {
         );
     }
     side = side.push(gap(6.0)).push(pill_wide("Prédire", Pill::Primary).on_press(Message::Predict));
-    if let Some(p) = app.prediction {
+    if let Some(crate::Prediction { value: p, explanation }) = &app.prediction {
+        let p = *p;
         let (caption, value) = if classifier {
             (format!("{target_title} : {} % de chances que ce soit oui", fmt::num(p * 100.0, 0)), if p > 0.5 { "Oui" } else { "Non" }.to_string())
         } else {
@@ -2387,6 +2390,9 @@ fn results_page(app: &App) -> El<'_> {
                 .width(Fill)
                 .style(style::rounded_fill(style::COPPER_SOFT, 12.0)),
         );
+        if let Some(e) = explanation {
+            side = side.push(explanation_card(&m.features, e));
+        }
     }
     side = side
         .push(gap(16.0))
@@ -2398,6 +2404,69 @@ fn results_page(app: &App) -> El<'_> {
         .push(text("Calculé sur cet ordinateur. Vos données ne le quittent jamais.").size(12).color(style::MUTED));
 
     page_frame(main, side.into())
+}
+
+/// Colonnes détaillées dans une explication ; les suivantes sont regroupées.
+const EXPLAINED: usize = 5;
+
+/// Les contributions, de la plus forte à la plus faible (sans tenir compte du signe).
+/// Au-delà de `EXPLAINED`, le reste est additionné : la somme des lignes ne change pas.
+fn ranked_contributions(features: &[String], e: &Explanation) -> Vec<(String, f32)> {
+    let mut items: Vec<(String, f32)> = features.iter().map(|f| pretty(f)).zip(e.contributions.iter().copied()).collect();
+    items.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    if items.len() > EXPLAINED + 1 {
+        let rest = items.split_off(EXPLAINED);
+        items.push((format!("{} autres colonnes", rest.len()), rest.iter().map(|i| i.1).sum()));
+    }
+    items
+}
+
+/// « +45,2 », « −12,1 » ; plus de décimales quand tous les effets sont petits.
+fn signed(v: f32, largest: f32) -> String {
+    let s = fmt::num(v.abs(), if largest >= 10.0 { 1 } else if largest >= 1.0 { 2 } else { 4 });
+    if s.chars().all(|c| matches!(c, '0' | ',')) {
+        s
+    } else {
+        format!("{}{s}", if v < 0.0 { "−" } else { "+" })
+    }
+}
+
+/// L'explication en une phrase, au-dessus du détail. `items` : `ranked_contributions`.
+/// Cite au plus deux colonnes, et la seconde seulement si elle pèse au moins 10 % de
+/// la première. `None` sans aucune colonne.
+fn explanation_sentence(items: &[(String, f32)]) -> Option<String> {
+    let (name, first) = items.first()?;
+    let largest = first.abs();
+    let amount = |v: f32| signed(v.abs(), largest).trim_start_matches('+').to_string();
+    let verb = |v: f32| if v < 0.0 { "baisser" } else { "monter" };
+    if !signed(*first, largest).starts_with(['+', '−']) {
+        return Some("Cette ligne est proche de la moyenne : aucune colonne ne change vraiment la prédiction.".into());
+    }
+    let mut s = format!("« {name} » fait {} la prédiction de {}", verb(*first), amount(*first));
+    if let Some((name, v)) = items.get(1).filter(|i| i.1.abs() >= 0.1 * largest) {
+        let also = if (*v < 0.0) == (*first < 0.0) { "aussi " } else { "" };
+        s.push_str(&format!(" ; « {name} » la fait {also}{} de {}", verb(*v), amount(*v)));
+    }
+    Some(s + ".")
+}
+
+/// Sous la prédiction : d'où part le modèle, et l'effet de chaque colonne.
+fn explanation_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
+    let items = ranked_contributions(features, e);
+    let largest = items.iter().map(|i| i.1.abs()).fold(0.0, f32::max);
+    let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
+    if let Some(s) = explanation_sentence(&items) {
+        col = col.push(text(s).size(14));
+    }
+    let line = |name: String, value: String| row![text(name).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
+    col = col.push(line("Pour une ligne moyenne".into(), format!("≈ {}", fmt::num(e.base, 1)))).push(hline());
+    for (name, c) in items {
+        col = col.push(line(name, signed(c, largest)));
+    }
+    col.push(hline())
+        .push(line("Prédiction".into(), format!("≈ {}", fmt::num(e.total(), 1))))
+        .push(text("Chaque effet compare votre valeur à la moyenne de la colonne.").size(12).color(style::MUTED))
+        .into()
 }
 
 // ---------- page Données ----------
@@ -2590,7 +2659,7 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{one_hot_sentence, stability_note, validation_sentence};
+    use super::{Explanation, explanation_sentence, one_hot_sentence, ranked_contributions, signed, stability_note, validation_sentence};
     use crate::graph::BlockType;
     use crate::runner::ValidationOut;
     use ml::model_selection::{
@@ -2652,6 +2721,47 @@ mod tests {
         assert!(note(Scoring::Mae, 5, 0.0, 0.0).unwrap().starts_with("Score stable"));
         assert_eq!(note(Scoring::R2, 2, 0.8, 0.01), None);
         assert_eq!(note(Scoring::R2, 5, f32::NAN, f32::NAN), None);
+    }
+
+    // ---------- explication ----------
+
+    #[test]
+    fn ranked_contributions_keep_their_sum() {
+        let names: Vec<String> = (0..9).map(|i| format!("col_{i}")).collect();
+        let e = Explanation { base: 10.0, contributions: vec![1.0, -8.0, 2.0, 0.5, 3.0, -4.0, 5.0, 0.25, -1.5] };
+        let items = ranked_contributions(&names, &e);
+        assert_eq!(items[0], ("Col 1".to_string(), -8.0));
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[5], ("4 autres colonnes".to_string(), 0.25));
+        assert_eq!(e.base + items.iter().map(|i| i.1).sum::<f32>(), e.total());
+        // une seule colonne de trop : la nommer prend autant de place
+        let six = Explanation { base: 0.0, contributions: e.contributions[..6].to_vec() };
+        assert!(ranked_contributions(&names[..6], &six).iter().all(|i| i.0.starts_with("Col ")));
+    }
+
+    #[test]
+    fn signed_effects_are_readable() {
+        assert_eq!(signed(45.23, 45.23), "+45,2");
+        assert_eq!(signed(-12.1, 45.23), "−12,1");
+        assert_eq!(signed(-0.01, 45.23), "0,0");
+        assert_eq!(signed(0.0312, 0.0312), "+0,0312");
+    }
+
+    #[test]
+    fn explanation_sentence_names_the_columns_that_matter() {
+        let say = |items: &[(&str, f32)]| explanation_sentence(&items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>());
+        assert_eq!(
+            say(&[("Surface m2", 121.4), ("Distance", -33.6), ("Etage", 0.1)]).unwrap(),
+            "« Surface m2 » fait monter la prédiction de 121,4 ; « Distance » la fait baisser de 33,6."
+        );
+        assert_eq!(
+            say(&[("Surface m2", -121.4), ("Distance", -33.6)]).unwrap(),
+            "« Surface m2 » fait baisser la prédiction de 121,4 ; « Distance » la fait aussi baisser de 33,6."
+        );
+        // la seconde pèse trop peu pour être citée
+        assert_eq!(say(&[("Surface m2", 121.4), ("Etage", 0.3)]).unwrap(), "« Surface m2 » fait monter la prédiction de 121,4.");
+        assert!(say(&[("Surface m2", 0.0), ("Etage", 0.0)]).unwrap().contains("proche de la moyenne"));
+        assert_eq!(say(&[]), None);
     }
 
     // ---------- one_hot_sentence ----------
