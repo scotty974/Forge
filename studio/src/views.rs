@@ -14,10 +14,10 @@ use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
 use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart};
 use crate::editor::Editor;
-use crate::graph::{BlockType, Category, Node, Params};
-use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput};
+use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
+use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, score_pm, score_text, scoring_label, split_text};
 use crate::style::{self, BOLD};
-use crate::{App, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
+use crate::{App, Draft, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
 
 // ---------- petites briques ----------
 
@@ -271,10 +271,10 @@ fn header(app: &App) -> El<'_> {
     status = status.push(text(label).size(13).color(status_color));
 
     let actions: El = if app.is_running() {
-        let stop = button(row![text("■").size(10), text("Arrêter").size(14).font(BOLD)].spacing(8).align_y(Alignment::Center))
+        let stop = button(row![text("■").size(10), text(stop_label(app)).size(14).font(BOLD)].spacing(8).align_y(Alignment::Center))
             .padding([9, 18])
             .style(style::btn_outline)
-            .on_press(Message::StopTraining);
+            .on_press_maybe((!app.stop_requested).then_some(Message::StopTraining));
         let pause = if app.paused {
             pill("Reprendre", Pill::Primary).on_press(Message::TogglePause)
         } else {
@@ -509,15 +509,23 @@ fn run_panel(app: &App) -> El<'_> {
     let n = losses.len();
     let x_max = if app.is_running() { nice_ceil(n as f32 * 1.4) } else { n.max(1) };
     let early = app.model_out().is_some_and(ModelOut::early_stopped);
-    let digits = loss_digits(model.and_then(|m| app.graph.kind(m)));
-    let summary = match losses.last() {
-        Some(l) => format!("passe {} · erreur {}", fmt::int(n), fmt::num(*l, digits)),
-        None => String::new(),
+    let digits = loss_digits(model.and_then(|m| app.graph.model_kind(m)));
+    let searching = model.and_then(|m| app.search_progress.get(&m)).filter(|(done, total)| app.is_running() && done < total);
+    let validating = app.run_progress().2.filter(|id| app.is_running() && app.graph.kind(*id) == Some(BlockType::CrossValidate)).and_then(|id| app.fold_progress(id));
+    // seulement une « Validation croisée » : pas de courbe d'erreur à montrer
+    let only_folds = model.is_none() && app.graph.first(|k| k == BlockType::CrossValidate).is_some();
+    let summary = match (searching, losses.last()) {
+        _ if validating.is_some() => format!("validation croisée : {}", validating.as_deref().unwrap_or_default()),
+        (Some((done, total)), _) => format!("recherche : entraînement {} / {}", fmt::int(done + 1), fmt::int(*total)),
+        (None, Some(l)) => format!("passe {} · erreur {}", fmt::int(n), fmt::num(*l, digits)),
+        (None, None) => String::new(),
     };
 
     let mut head = row![
-        text("Erreur du modèle").size(14).font(BOLD),
-        text("plus la valeur est basse, meilleur est le modèle").size(12).color(style::MUTED),
+        text(if only_folds { "Validation croisée" } else { "Erreur du modèle" }).size(14).font(BOLD),
+        text(if only_folds { "chaque pli est noté par un modèle entraîné sur les autres" } else { "plus la valeur est basse, meilleur est le modèle" })
+            .size(12)
+            .color(style::MUTED),
         fill_x(),
         text(summary).size(12).color(style::MUTED),
     ]
@@ -540,10 +548,22 @@ fn run_panel(app: &App) -> El<'_> {
         );
     }
 
+    let left: El = if only_folds {
+        let (big, small) = match (app.is_running(), app.validations().first()) {
+            (true, _) => (validating.unwrap_or_default(), "le score moyen s'affiche à la fin".to_string()),
+            (false, Some((_, v))) => (v.score(), validation_sentence(v)),
+            (false, None) => (String::new(), "Aucun pli noté.".into()),
+        };
+        container(column![text(big).size(26).font(BOLD).color(style::COPPER), muted(small).size(13)].spacing(6).align_x(Alignment::Center))
+            .center(Fill)
+            .into()
+    } else {
+        canvas(LossChart { losses, x_max, live: app.is_running(), early_stop: early }).width(Fill).height(Fill).into()
+    };
     column![
         container(head).padding(Padding { top: 12.0, right: 16.0, bottom: 8.0, left: 20.0 }),
         row![
-            container(canvas(LossChart { losses, x_max, live: app.is_running(), early_stop: early }).width(Fill).height(Fill))
+            container(left)
                 .padding([6, 14])
                 .width(FillPortion(3)),
             vline(),
@@ -664,27 +684,75 @@ fn pipeline_order(app: &App) -> Vec<&Node> {
     out
 }
 
+/// Libellé du bouton d'arrêt : montre que le clic a été reçu.
+fn stop_label(app: &App) -> &'static str {
+    if app.stop_requested { "Arrêt demandé…" } else { "Arrêter" }
+}
+
 /// Pendant l'entraînement : les étapes, comme dans la maquette 02.
 fn run_inspector(app: &App) -> El<'_> {
-    let model = app.model_id().and_then(|m| app.graph.node(m));
+    // le modèle en cours d'entraînement, sinon le modèle affiché
+    let current = app.run_progress().2.and_then(|id| app.graph.node(id));
+    let running = current.filter(|n| n.kind.is_model());
+    let model = running.or_else(|| app.model_id().and_then(|m| app.graph.node(m)));
     let losses = model.and_then(|m| app.live_losses.get(&m.id)).map_or(&[][..], Vec::as_slice);
-    let digits = loss_digits(model.map(|m| m.kind));
+    let digits = loss_digits(model.map(Node::model_kind));
     let max = model.filter(|m| m.kind.is_iterative()).map(|m| m.params.epochs);
+    // « Optimiser les paramètres » en cours de validation croisée
+    let searching = running
+        .filter(|n| n.kind == BlockType::GridSearch)
+        .and_then(|n| app.search_progress.get(&n.id).map(|p| (n, *p)));
 
-    let mut body = column![
-        row![
-            mini_card("Passes", fmt::int(losses.len())),
-            mini_card("Erreur", losses.last().map_or("—".into(), |l| fmt::num(*l, digits))),
-        ]
-        .spacing(10),
-        gap(4.0),
-        match max {
-            Some(m) => text(format!("sur {} passes au maximum", fmt::int(m))).size(12).color(style::MUTED),
-            None => text("calcul direct, sans passes").size(12).color(style::MUTED),
-        },
-        gap(12.0),
-        text("Étapes").size(12).color(style::MUTED),
-    ]
+    // « Validation croisée » en cours, ou seule à produire un résultat dans ce graphe
+    let validating = current.filter(|n| n.kind == BlockType::CrossValidate).or_else(|| match model {
+        Some(_) => None,
+        None => app.graph.nodes.iter().find(|n| n.kind == BlockType::CrossValidate),
+    });
+
+    let mut body = match searching {
+        _ if validating.is_some() => {
+            let n = validating.expect("testé juste au-dessus");
+            let fold = app.search_progress.get(&n.id).map_or("—".into(), |(done, total)| format!("{} / {total}", done + 1));
+            column![
+                row![mini_card("Pli", fold), mini_card("Mesure", n.params.scoring.short().to_string())].spacing(10),
+                gap(4.0),
+                text(format!("{} : un entraînement par pli, noté sur le pli mis de côté", n.model_kind().title())).size(12).color(style::MUTED),
+            ]
+        }
+        Some((n, (done, total))) if done < total => {
+            let splits = n.params.n_splits.max(1);
+            column![
+                row![
+                    mini_card("Entraînements", format!("{} / {}", fmt::int(done + 1), fmt::int(total))),
+                    mini_card("Combinaison", format!("{} / {}", fmt::int(done / splits + 1), fmt::int(total.div_ceil(splits)))),
+                ]
+                .spacing(10),
+                gap(4.0),
+                text(format!("validation croisée sur {splits} plis, puis ré-entraînement du meilleur réglage")).size(12).color(style::MUTED),
+            ]
+        }
+        _ => column![
+            row![
+                mini_card("Passes", fmt::int(losses.len())),
+                mini_card("Erreur", losses.last().map_or("—".into(), |l| fmt::num(*l, digits))),
+            ]
+            .spacing(10),
+            gap(4.0),
+            match (max, model.map(|m| m.kind)) {
+                (Some(m), _) => text(format!("sur {} passes au maximum", fmt::int(m))).size(12).color(style::MUTED),
+                (None, Some(BlockType::GridSearch)) => text(match (searching, model.map(|m| app.node_run(m.id))) {
+                    (Some(_), _) => "ré-entraînement du meilleur réglage",
+                    (None, Some(NodeRun::Done)) => "recherche terminée",
+                    _ => "la recherche n'a pas encore commencé",
+                })
+                .size(12)
+                .color(style::MUTED),
+                (None, _) => text("calcul direct, sans passes").size(12).color(style::MUTED),
+            },
+        ],
+    }
+    .push(gap(12.0))
+    .push(text("Étapes").size(12).color(style::MUTED))
     .spacing(4);
     for node in pipeline_order(app) {
         let run = app.node_run(node.id);
@@ -704,12 +772,25 @@ fn run_inspector(app: &App) -> El<'_> {
         let c = container(line).padding([9, 12]).width(Fill);
         body = body.push(if current { c.style(style::rounded_fill(style::COPPER_SOFT, 10.0)) } else { c });
     }
-    body = body.push(gap(12.0)).push(muted(
-        "La pause conserve ce que le modèle a déjà appris. « Arrêter » fige le modèle dans son état actuel et passe à « Évaluer ».",
-    ));
+    body = body.push(gap(12.0));
+    if model.is_some() {
+        body = body.push(muted(
+            "La pause conserve ce que le modèle a déjà appris. « Arrêter » fige le modèle dans son état actuel et passe à « Évaluer ».",
+        ));
+    }
+    if app.graph.first(|k| k == BlockType::CrossValidate).is_some() {
+        body = body.push(muted(
+            "Pendant « Validation croisée », pause, arrêt et annulation prennent effet à la fin du pli en cours. « Arrêter » garde les plis déjà notés, s'il y en a au moins 2, puis la suite s'exécute.",
+        ));
+    }
+    if app.graph.first(|k| k == BlockType::GridSearch).is_some() {
+        body = body.push(muted(
+            "Pendant « Optimiser les paramètres », « Arrêter » met fin à la recherche : la meilleure combinaison déjà évaluée sur tous ses plis est ré-entraînée, puis la suite s'exécute.",
+        ));
+    }
     let footer = row![
         pill_wide("Tout annuler", Pill::Outline).on_press(Message::CancelAll),
-        pill_wide("Arrêter", Pill::Dark).on_press(Message::StopTraining),
+        pill_wide(stop_label(app), Pill::Dark).on_press_maybe((!app.stop_requested).then_some(Message::StopTraining)),
     ]
     .spacing(10);
     panel(
@@ -766,6 +847,7 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
         BlockType::LoadCsv => vec![("Fichier", "à choisir".into())],
         BlockType::SelectTarget => vec![("Colonne à prédire", "dernière colonne".into())],
         BlockType::TrainTestSplit => vec![("Part mise de côté", format!("{} %", d.test_size * 100.0)), ("Mélange", "oui".into())],
+        BlockType::OneHotEncode => vec![("Encodage", "une colonne 0 / 1 par valeur".into())],
         BlockType::Impute => vec![("Remplacer par", d.fill.label().into())],
         BlockType::Normalisation => vec![("Méthode", "standard".into())],
         BlockType::SimpleRegression => vec![("Méthode", "calcul direct".into())],
@@ -781,6 +863,19 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Pénalité", fmt::short(d.alpha)),
         ],
         BlockType::KNearestNeighbors => vec![("Voisins consultés", d.k.to_string()), ("Décision", "vote majoritaire".into())],
+        BlockType::GridSearch => vec![
+            ("Modèle", d.search_model.to_string()),
+            ("Combinaisons", fmt::int(d.combinations())),
+            ("Plis", d.n_splits.to_string()),
+            ("Découpage", d.split.label(d.search_model.is_classifier()).into()),
+            ("Mesure", d.scoring.label(d.search_model.is_classifier()).into()),
+        ],
+        BlockType::CrossValidate => vec![
+            ("Modèle", d.search_model.to_string()),
+            ("Plis", d.n_splits.to_string()),
+            ("Découpage", d.split.label(d.search_model.is_classifier()).into()),
+            ("Mesure", d.scoring.label(d.search_model.is_classifier()).into()),
+        ],
         BlockType::Evaluate => vec![("Mesures", "adaptées au modèle".into())],
     }
 }
@@ -825,6 +920,32 @@ fn training_sentence(m: &ModelOut) -> String {
     }
 }
 
+/// « 2 colonnes de texte transformées en 5 colonnes 0 / 1. 1 colonne constante retirée. »
+/// `columns` compte aussi les colonnes constantes (`skipped`), retirées sans colonne 0 / 1.
+pub(crate) fn one_hot_sentence(columns: usize, added: usize, skipped: usize) -> String {
+    let s = |n: usize| if n > 1 { "s" } else { "" };
+    let encoded = columns.saturating_sub(skipped);
+    let mut out = if encoded > 0 {
+        format!(
+            "{encoded} colonne{} de texte transformée{} en {added} colonne{} 0 / 1.",
+            s(encoded),
+            s(encoded),
+            s(added)
+        )
+    } else {
+        "Aucune colonne 0 / 1 créée.".to_string()
+    };
+    if skipped > 0 {
+        out.push_str(&format!(
+            " {skipped} colonne{} de texte constante{} (une seule valeur) retirée{}.",
+            s(skipped),
+            s(skipped),
+            s(skipped)
+        ));
+    }
+    out
+}
+
 /// « Le modèle explique 98,6 % des différences. »
 fn score_sentence(metrics: &Metrics) -> String {
     match *metrics {
@@ -844,6 +965,8 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             | BlockType::TrainTestSplit
             | BlockType::SelectTarget
             | BlockType::Impute
+            | BlockType::GridSearch
+            | BlockType::CrossValidate
     );
     let mut body = column![muted(node.kind.description()), gap(12.0)].spacing(8);
 
@@ -864,7 +987,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 body = body
                     .push(gap(4.0))
                     .push(kv("Lignes", val(fmt::int(data.dataset.n_row()))))
-                    .push(kv("Colonnes", val(data.dataset.n_cols().to_string())))
+                    .push(kv("Colonnes", val((data.dataset.n_cols() + data.dataset.text_columns().len()).to_string())))
                     .push(kv("Séparateur", val(data.separator)));
             }
             // chargement en un clic, sans passer par le sélecteur Windows
@@ -891,6 +1014,23 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 body.push(pick_list(headers, d.target.clone(), Message::DraftTarget).padding(10).width(Fill).style(style::select))
                     .push(muted("Les autres colonnes servent de base à la prédiction."))
             };
+        }
+        BlockType::OneHotEncode => {
+            let texts = app.text_columns_for(node.id);
+            body = body.push(field("Colonnes de texte du fichier"));
+            body = if texts.is_empty() {
+                body.push(muted("Aucune colonne de texte : les données passeront telles quelles."))
+            } else {
+                texts.iter().fold(body, |b, (name, n)| {
+                    b.push(row![text(pretty(name)).size(14).width(Fill), val(format!("{n} valeur{}", if *n > 1 { "s" } else { "" }))])
+                })
+            };
+            body = body.push(gap(4.0)).push(
+                container(text("Placez ce bloc juste après « Charger CSV » et avant « Choisir la cible ». Chaque valeur devient une colonne « nom_valeur » à 1 sur ses lignes, 0 ailleurs ; une case vide donne des 0 partout. Une colonne de texte ne peut pas être la cible.").size(13))
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(style::soft_card),
+            );
         }
         BlockType::Impute => {
             body = body
@@ -919,43 +1059,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
         }
         BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
             let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
-            let lr_i = fmt::parse(&d.lr).map_or(6, lr_index);
-            body = body
-                .push(field("Réglages"))
-                .push(text("Vitesse d'apprentissage").size(13).color(style::MUTED))
-                .push(text_input("0,01", &d.lr).on_input(Message::DraftLr).padding(10).size(14).style(style::input))
-                .push(
-                    slider(0.0..=(LRS.len() - 1) as f32, lr_i as f32, |v| Message::DraftLrIndex(v.round() as usize))
-                        .step(1.0_f32)
-                        .style(style::range),
-                )
-                .push(text("Trop élevée, l'apprentissage devient instable ; trop faible, il est lent.").size(12).color(style::MUTED))
-                .push(gap(6.0))
-                .push(text("Passes maximum").size(13).color(style::MUTED))
-                .push(text_input("1000", &d.epochs).on_input(Message::DraftEpochs).padding(10).size(14).style(style::input))
-                .push(gap(6.0))
-                .push(row![
-                    text("Arrêt automatique").size(14),
-                    fill_x(),
-                    toggler(d.early_stop).on_toggle(Message::DraftEarlyStop).size(20).style(style::switch)
-                ]);
-            if d.early_stop {
-                body = body
-                    .push(text("Seuil d'arrêt").size(13).color(style::MUTED))
-                    .push(text_input("1e-6", &d.tol).on_input(Message::DraftTol).padding(10).size(14).style(style::input))
-                    .push(text("L'entraînement s'arrête automatiquement lorsque l'erreur diminue de moins que ce seuil.").size(12).color(style::MUTED));
-            }
-            if node.kind == BlockType::RidgeRegression {
-                body = body
-                    .push(gap(6.0))
-                    .push(text("Pénalité sur les poids").size(13).color(style::MUTED))
-                    .push(text_input("1", &d.alpha).on_input(Message::DraftAlpha).padding(10).size(14).style(style::input))
-                    .push(
-                        text("0 : régression multiple classique ; plus elle est forte, plus les poids restent petits. Vitesse × pénalité doit rester sous 1, sinon l'apprentissage diverge.")
-                            .size(12)
-                            .color(style::MUTED),
-                    );
-            }
+            body = training_settings(d, node.kind == BlockType::RidgeRegression, body);
             let hint = match (node.kind.is_classifier(), normalized) {
                 (false, true) => "Les colonnes sont à la même échelle : une vitesse comprise entre 0,001 et 0,05 est recommandée.",
                 (false, false) => {
@@ -970,17 +1074,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
         }
         BlockType::KNearestNeighbors => {
             let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
-            let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
-            body = body
-                .push(field("Réglages"))
-                .push(text("Nombre de voisins consultés").size(13).color(style::MUTED))
-                .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
-                .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
-                .push(
-                    text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Un nombre impair évite les égalités.")
-                        .size(12)
-                        .color(style::MUTED),
-                );
+            body = neighbors_settings(d, body);
             let hint = if normalized {
                 "Les colonnes sont à la même échelle : chacune pèse autant dans la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
             } else {
@@ -988,6 +1082,8 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
+        BlockType::GridSearch => body = grid_search_settings(app, node, body),
+        BlockType::CrossValidate => body = cross_validation_settings(app, node, body),
         _ => {}
     }
     if let Some(e) = &d.error {
@@ -1023,12 +1119,26 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             NodeOutput::Target { features } => format!("{features} colonnes utilisées pour la prédiction."),
             NodeOutput::Split { train, test } => format!("{} lignes pour apprendre, {} pour vérifier.", fmt::int(*train), fmt::int(*test)),
             NodeOutput::Model(m) => format!("{} Durée : {}.", training_sentence(m), fmt::duration_ms(m.duration)),
+            NodeOutput::Search(sr) => search_sentence(sr),
+            NodeOutput::Validation(v) => validation_sentence(v),
             NodeOutput::Eval(e) => score_sentence(&e.metrics),
             NodeOutput::Norm => "Colonnes mises à la même échelle.".into(),
+            NodeOutput::OneHot { columns: 0, .. } => "Aucune colonne de texte : les données passent telles quelles.".into(),
+            NodeOutput::OneHot { columns, added, skipped } => one_hot_sentence(*columns, *added, *skipped),
             NodeOutput::Impute { filled: 0 } => "Aucune case vide : les données passent telles quelles.".into(),
             NodeOutput::Impute { filled } => format!("{} cases vides complétées.", fmt::int(*filled)),
         };
-        let mut info = column![text(sentence).size(14)].spacing(6);
+        let mut info = column![].spacing(6);
+        if let NodeOutput::Validation(v) = out {
+            info = info.push(text(v.score()).size(26).font(BOLD).color(style::COPPER));
+        }
+        info = info.push(text(sentence).size(14));
+        if let NodeOutput::Validation(v) = out {
+            info = info.push(gap(4.0)).push(fold_table(v));
+        }
+        if let NodeOutput::Search(sr) = out {
+            info = info.push(gap(4.0)).push(search_table(sr, 8, "page Résultats"));
+        }
         if app.dirty {
             info = info.push(text("Les réglages ont été modifiés depuis : relancez l'entraînement.").size(12).color(style::COPPER));
         }
@@ -1061,6 +1171,65 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
     panel(node.kind.category().label(), node.kind.title().into(), String::new(), body.into(), Some(footer))
 }
 
+/// Réglages d'un modèle à passes : vitesse, passes, arrêt automatique et, pour une
+/// ridge, la pénalité.
+fn training_settings<'a>(d: &'a Draft, ridge: bool, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let lr_i = fmt::parse(&d.lr).map_or(6, lr_index);
+    body = body
+        .push(field("Réglages"))
+        .push(text("Vitesse d'apprentissage").size(13).color(style::MUTED))
+        .push(text_input("0,01", &d.lr).on_input(Message::DraftLr).padding(10).size(14).style(style::input))
+        .push(
+            slider(0.0..=(LRS.len() - 1) as f32, lr_i as f32, |v| Message::DraftLrIndex(v.round() as usize))
+                .step(1.0_f32)
+                .style(style::range),
+        )
+        .push(text("Trop élevée, l'apprentissage devient instable ; trop faible, il est lent.").size(12).color(style::MUTED))
+        .push(gap(6.0))
+        .push(text("Passes maximum").size(13).color(style::MUTED))
+        .push(text_input("1000", &d.epochs).on_input(Message::DraftEpochs).padding(10).size(14).style(style::input))
+        .push(gap(6.0))
+        .push(row![
+            text("Arrêt automatique").size(14),
+            fill_x(),
+            toggler(d.early_stop).on_toggle(Message::DraftEarlyStop).size(20).style(style::switch)
+        ]);
+    if d.early_stop {
+        body = body
+            .push(text("Seuil d'arrêt").size(13).color(style::MUTED))
+            .push(text_input("1e-6", &d.tol).on_input(Message::DraftTol).padding(10).size(14).style(style::input))
+            .push(text("L'entraînement s'arrête automatiquement lorsque l'erreur diminue de moins que ce seuil.").size(12).color(style::MUTED));
+    }
+    if ridge {
+        body = body
+            .push(gap(6.0))
+            .push(text("Pénalité sur les poids").size(13).color(style::MUTED))
+            .push(text_input("1", &d.alpha).on_input(Message::DraftAlpha).padding(10).size(14).style(style::input))
+            .push(
+                text("0 : régression multiple classique ; plus elle est forte, plus les poids restent petits. Vitesse × pénalité doit rester sous 1, sinon l'apprentissage diverge.")
+                    .size(12)
+                    .color(style::MUTED),
+            );
+    }
+    body
+}
+
+/// Réglage des plus proches voisins.
+fn neighbors_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let k = d.k.trim().parse::<usize>().unwrap_or(5).clamp(1, 25);
+    body = body
+        .push(field("Réglages"))
+        .push(text("Nombre de voisins consultés").size(13).color(style::MUTED))
+        .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
+        .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
+        .push(
+            text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Un nombre impair évite les égalités.")
+                .size(12)
+                .color(style::MUTED),
+        );
+    body
+}
+
 fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a> {
     let model = app.fresh_result().and_then(|r| r.model(e.model));
     let (big, caption) = match e.metrics {
@@ -1084,6 +1253,13 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
             Some(n) => body.push(kv("Voisins consultés", val(n.k.to_string()))),
             None => body.push(kv("Passes", val(fmt::int(m.epochs)))),
         };
+    }
+    if let Some(sr) = app.fresh_result().and_then(|r| r.search(e.model)) {
+        body = body
+            .push(gap(6.0))
+            .push(field("Réglages retenus par la recherche"))
+            .push(text(sr.best_params()).size(13))
+            .push(text(format!("{} en validation croisée : {}", scoring_label(sr.report.scoring), score_text(sr.report.scoring, sr.report.best_score))).size(12).color(style::MUTED));
     }
     body = body.push(gap(10.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 200.0));
     if let Some(m) = model.filter(|m| m.neighbors.is_none()) {
@@ -1134,14 +1310,29 @@ fn overview_inspector(app: &App) -> El<'_> {
                 hline()
             ]);
         }
-        if let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) {
+        let evaluated = app.model_out().zip(app.eval_out());
+        let validations = app.validations();
+        let has_results = evaluated.is_some() || !validations.is_empty();
+        if has_results {
             body = body.push(gap(12.0)).push(field("Dernier entraînement"));
+        }
+        if let Some((m, e)) = evaluated {
             body = body.push(
                 container(column![text(score_sentence(&e.metrics)).size(14).font(BOLD), text(training_sentence(m)).size(13).color(style::MUTED)].spacing(6))
                     .padding([12, 14])
                     .width(Fill)
                     .style(style::soft_card),
             );
+        }
+        for (_, v) in validations {
+            body = body.push(
+                container(column![text(format!("Validation croisée : {}", v.score())).size(14).font(BOLD), text(validation_sentence(v)).size(13).color(style::MUTED)].spacing(6))
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(style::soft_card),
+            );
+        }
+        if has_results {
             body = body
                 .push(gap(2.0))
                 .push(button(text("Voir les résultats").size(13)).padding(0).style(style::btn_link).on_press(Message::Nav(Page::Resultats)));
@@ -1351,6 +1542,7 @@ fn knn_curve(e: &EvalOut) -> Option<El<'_>> {
     )
 }
 
+<<<<<<< HEAD
 /// Courbe ROC d'un classifieur et ce que veut dire son aire.
 fn roc_card(e: &EvalOut) -> Option<El<'_>> {
     let roc = e.roc.as_ref()?;
@@ -1393,13 +1585,421 @@ fn roc_card(e: &EvalOut) -> Option<El<'_>> {
         )
         .into(),
     )
+=======
+// ---------- optimiser les paramètres ----------
+
+/// Réglages d'« Optimiser les paramètres » dans l'inspecteur : modèle, valeurs à
+/// essayer (texte libre + jeux tout prêts), plis, mesure, et le nombre d'entraînements.
+fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let d = &app.draft;
+    let model = d.search_model;
+    let classifier = model.is_classifier();
+    let grid = d.grid();
+    let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
+
+    // une liste de valeurs : le champ, puis ce qui a été compris ou ce qui ne va pas
+    fn list_field<'a>(label: &'a str, placeholder: &'a str, value: &'a str, on: fn(String) -> Message, parsed: Result<Vec<String>, String>) -> El<'a> {
+        let note = match parsed {
+            Ok(v) => text(format!("{} valeur{} : {}", v.len(), if v.len() > 1 { "s" } else { "" }, v.join(" · "))).size(12).color(style::MUTED),
+            Err(e) => text(e).size(12).color(style::COPPER),
+        };
+        column![
+            text(label).size(13).color(style::MUTED),
+            text_input(placeholder, value).on_input(on).padding(10).size(14).style(style::input),
+            note
+        ]
+        .spacing(4)
+        .into()
+    }
+    let floats = |r: &Result<Vec<f32>, String>| r.clone().map(|v| v.iter().map(|x| fmt::exact(*x)).collect());
+    let ints = |r: &Result<Vec<usize>, String>| r.clone().map(|v| v.iter().map(|x| fmt::int(*x)).collect());
+
+    let mut presets = row![].spacing(6);
+    for p in Preset::ALL {
+        presets = presets.push(button(text(p.label()).size(12)).padding([4, 10]).style(style::btn_outline).on_press(Message::DraftPreset(p)));
+    }
+
+    body = body
+        .push(field("Modèle à optimiser"))
+        .push(pick_list(SearchModel::ALL, Some(model), Message::DraftSearchModel).padding(10).width(Fill).style(style::select))
+        .push(gap(6.0))
+        .push(field("Valeurs à essayer"))
+        .push(presets);
+    if matches!(model, SearchModel::Ridge | SearchModel::Logistic) {
+        body = body
+            .push(list_field("Vitesses d'apprentissage", "0,01 ; 0,1", &d.grid_lr, Message::DraftGridLr, floats(&grid.lr)))
+            .push(list_field("Passes", "500 ; 1000", &d.grid_epochs, Message::DraftGridEpochs, ints(&grid.epochs)));
+    }
+    if model == SearchModel::Ridge {
+        body = body.push(list_field("Pénalités sur les poids", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
+    }
+    if model == SearchModel::Knn {
+        body = body.push(list_field("Nombres de voisins", "1 ; 3 ; 5", &d.grid_k, Message::DraftGridK, ints(&grid.k)));
+    }
+    body = body.push(
+        text("Séparez les valeurs par des points-virgules, avec la virgule décimale (0,01 ; 0,1 ; 1), ou par des virgules avec le point décimal (0.01, 0.1, 1). Chaque combinaison de valeurs est essayée.")
+            .size(12)
+            .color(style::MUTED),
+    );
+
+    let splits = d.n_splits;
+    body = fold_settings(
+        d,
+        "Les lignes d'apprentissage sont partagées en plis : chaque combinaison est entraînée une fois par pli, sur les autres plis, puis notée sur le pli mis de côté.",
+        "Mesure à optimiser",
+        body,
+    );
+
+    // le nombre d'entraînements, en direct
+    let count: El = match grid.combinations(model) {
+        Some(c) => {
+            let total = c * splits;
+            let mut col = column![
+                text(format!("{} × {splits} plis = {} entraînements", fmt::count(c, "combinaison"), fmt::int(total)))
+                    .size(14)
+                    .font(BOLD),
+                text("puis 1 ré-entraînement du meilleur réglage sur toutes les lignes d'apprentissage").size(12).color(style::MUTED),
+            ]
+            .spacing(2);
+            if total > 500 {
+                col = col.push(text("C'est beaucoup : la recherche risque d'être longue. Retirez des valeurs ou réduisez les plis.").size(12).color(style::COPPER));
+            }
+            container(col).padding([12, 14]).width(Fill).style(style::rounded_fill(style::COPPER_SOFT, 10.0)).into()
+        }
+        None => container(text("Corrigez les valeurs signalées pour voir le nombre d'entraînements.").size(13).color(style::COPPER))
+            .padding([12, 14])
+            .width(Fill)
+            .style(style::soft_card)
+            .into(),
+    };
+    body = body.push(gap(4.0)).push(count);
+
+    let mut hint = String::from(
+        "À placer après « Séparer », sur x_train / y_train. Les lignes de vérification restent pour « Évaluer » : elles ne servent ni à entraîner ni à choisir le réglage.",
+    );
+    hint.push_str(folds_note(normalized));
+    if classifier {
+        hint.push_str(BINARY_NOTE);
+    }
+    body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
+}
+
+/// Ce que « Normaliser » change aux scores des plis, présent ou absent en amont.
+fn folds_note(normalized: bool) -> &'static str {
+    if normalized {
+        " « Normaliser » calcule ses moyennes sur toutes les lignes qu'il reçoit, avant le découpage en plis : les scores peuvent être légèrement optimistes."
+    } else {
+        " Ajoutez « Normaliser » en amont pour des résultats plus stables."
+    }
+}
+
+const BINARY_NOTE: &str = " La colonne à prédire doit valoir 0 ou 1.";
+
+/// Plis, découpage et mesure : réglages communs à « Optimiser les paramètres » et
+/// « Validation croisée ». `explain` : ce qui est entraîné et noté à chaque pli.
+fn fold_settings<'a>(d: &'a Draft, explain: &'a str, score_title: &'a str, body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let classifier = d.search_model.is_classifier();
+    body.push(gap(6.0))
+        .push(row![field("Plis de validation croisée"), fill_x(), val(d.n_splits.to_string())])
+        .push(slider(2.0..=10.0, d.n_splits as f32, |v| Message::DraftSplits(v.round() as usize)).step(1.0_f32).style(style::range))
+        .push(text(explain).size(12).color(style::MUTED))
+        .push(gap(6.0))
+        .push(field("Découpage"))
+        .push(
+            pick_list(
+                SplitChoice::for_task(classifier).into_iter().map(|choice| SplitOption { choice, classifier }).collect::<Vec<_>>(),
+                Some(SplitOption { choice: d.split, classifier }),
+                |o| Message::DraftSplit(o.choice),
+            )
+            .padding(10)
+            .width(Fill)
+            .style(style::select),
+        )
+        .push(text(d.split.sentence(classifier)).size(12).color(style::MUTED))
+        .push(gap(6.0))
+        .push(field(score_title))
+        .push(
+            pick_list(
+                ScoreChoice::for_task(classifier).into_iter().map(|choice| ScoreOption { choice, classifier }).collect::<Vec<_>>(),
+                Some(ScoreOption { choice: d.scoring, classifier }),
+                |o| Message::DraftScoring(o.choice),
+            )
+            .padding(10)
+            .width(Fill)
+            .style(style::select),
+        )
+}
+
+/// Réglages de « Validation croisée » : un modèle et ses réglages, puis les plis.
+fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let d = &app.draft;
+    let model = d.search_model;
+    let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
+    body = body
+        .push(field("Modèle à noter"))
+        .push(pick_list(SearchModel::ALL, Some(model), Message::DraftSearchModel).padding(10).width(Fill).style(style::select))
+        .push(gap(6.0));
+    body = match model {
+        SearchModel::Knn => neighbors_settings(d, body),
+        _ => training_settings(d, model == SearchModel::Ridge, body),
+    };
+    body = fold_settings(
+        d,
+        "Les lignes reçues sont partagées en plis : le modèle est entraîné une fois par pli, sur les autres plis, puis noté sur le pli mis de côté.",
+        "Mesure",
+        body,
+    );
+    let mut hint = String::from(
+        "Pour comparer des réglages, placez ce bloc après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ». Pour simplement estimer un score, reliez-le directement à toutes les lignes.",
+    );
+    hint.push_str(folds_note(normalized));
+    if model.is_classifier() {
+        hint.push_str(BINARY_NOTE);
+    }
+    body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
+}
+
+/// « Bonnes réponses, moyenne ± écart-type sur 5 plis stratifiés. »
+fn validation_sentence(v: &ValidationOut) -> String {
+    let r = &v.report;
+    let mut s = format!("{}, moyenne ± écart-type", scoring_label(r.scoring));
+    match v.cut() {
+        Some(cut) => s.push_str(&format!(". {cut}")),
+        None => s.push_str(&format!(" sur {}.", split_text(r.split, r.n_splits))),
+    }
+    s
+}
+
+/// Une ligne par pli : score, lignes apprises et notées, part de 1 pour un oui / non.
+fn fold_table<'a>(v: &ValidationOut) -> El<'a> {
+    let classifier = v.model.is_classifier();
+    let line = |cells: [String; 4], share: Option<String>, head: bool| {
+        let cell = |s: String, portion: u16, bold: bool| {
+            let t = text(s).size(if head { 12 } else { 13 }).width(FillPortion(portion));
+            if head { t.color(style::MUTED) } else { t.font(if bold { BOLD } else { style::REGULAR }) }
+        };
+        let [fold, score, train, test] = cells;
+        let mut r = row![cell(fold, 2, false), cell(score, 4, true), cell(train, 3, false), cell(test, 3, false)].spacing(6).padding([6, 0]);
+        if let Some(s) = share {
+            r = r.push(cell(s, 4, false));
+        }
+        r
+    };
+    let mut table = column![line(
+        ["Pli".into(), "Score".into(), "Appris".into(), "Notées".into()],
+        classifier.then(|| "Part de 1".into()),
+        true
+    )];
+    for (i, fold) in v.report.folds.iter().enumerate() {
+        table = table.push(hline()).push(line(
+            [(i + 1).to_string(), score_text(v.report.scoring, fold.score), fmt::int(fold.n_train), fmt::int(fold.n_test)],
+            classifier.then(|| fold.positive_share.map_or("—".into(), pct)),
+            false,
+        ));
+    }
+    let note = if classifier {
+        "Appris : lignes servant à entraîner ; notées : lignes du pli mis de côté ; part de 1 : part de oui parmi les lignes notées."
+    } else {
+        "Appris : lignes servant à entraîner ; notées : lignes du pli mis de côté."
+    };
+    table.push(gap(6.0)).push(text(note).size(12).color(style::MUTED)).into()
+}
+
+/// Carte de la page Résultats : le score moyen, son écart et le détail des plis.
+fn validation_card<'a>(v: &'a ValidationOut) -> El<'a> {
+    let r = &v.report;
+    let mut col = column![
+        column![
+            section(format!("Validation croisée · {}", v.model.title())),
+            text(v.settings.as_str()).size(12).color(style::MUTED),
+        ]
+        .spacing(2),
+        row![
+            stat_card(scoring_label(r.scoring), v.score(), format!("moyenne ± écart-type sur {}", fmt::count(r.folds.len(), "pli"))),
+            stat_card(
+                "Découpage",
+                if r.split == ml::model_selection::kfold::SplitKind::Stratified { "Stratifié" } else { "K-fold" }.to_string(),
+                format!("{} prévus", fmt::count(r.n_splits, "pli")),
+            ),
+            stat_card("Temps de calcul", fmt::duration_ms(v.duration), "sur cet ordinateur".into()),
+        ]
+        .spacing(16),
+    ]
+    .spacing(18);
+    if let Some(cut) = v.cut() {
+        col = col.push(text(cut).size(13).color(style::COPPER));
+    }
+    col = col.push(fold_table(v)).push(
+        text("Un écart faible : le score dépend peu des lignes choisies. Un écart élevé : il change beaucoup d'un pli à l'autre. Ce bloc ne garde aucun modèle : pour prédire, ajoutez un bloc modèle.")
+            .size(12)
+            .color(style::MUTED),
+    );
+    card(col).into()
+}
+
+/// Page Résultats d'un graphe sans modèle évalué : seulement des validations croisées.
+fn validation_page<'a>(app: &'a App, validations: Vec<(usize, &'a ValidationOut)>) -> El<'a> {
+    let target = app.target_name().map_or("la valeur".into(), |t| in_sentence(&t));
+    let first = validations[0].1;
+    let (kick, headline, detail) = if validations.len() == 1 {
+        (
+            format!("{} · {target}", first.model.title()),
+            format!("Score estimé : {}", first.score()),
+            validation_sentence(first),
+        )
+    } else {
+        (target, "Vos validations croisées".to_string(), "Le score estimé de chaque modèle, pli par pli.".to_string())
+    };
+    let mut intro = column![kicker(kick), h1(headline), text(detail).size(16).color(style::MUTED)].spacing(8);
+    if app.dirty {
+        intro = intro.push(stale_note());
+    }
+    let classifier = first.model.is_classifier();
+    let mut main = column![intro].spacing(32);
+    for (_, v) in validations {
+        main = main.push(validation_card(v));
+    }
+    let side = column![
+        section("Conserver ces résultats"),
+        pill_wide("Exporter le rapport", Pill::Dark).on_press(Message::ExportReport),
+        pill_wide("Copier le rapport", Pill::Outline).on_press(Message::CopyReport),
+        gap(4.0),
+        text("Calculé sur cet ordinateur. Vos données ne le quittent jamais.").size(12).color(style::MUTED),
+    ]
+    .spacing(8);
+    page_frame(main.push(history_block(app, classifier)), side.into())
+}
+
+fn stale_note<'a>() -> text::Text<'a> {
+    text("Les blocs ont été modifiés depuis cet entraînement : relancez-le pour mettre ces résultats à jour.").size(13).color(style::COPPER)
+}
+
+/// « 9 combinaisons évaluées sur 5 plis. Meilleur réglage : … »
+fn search_sentence(sr: &SearchOut) -> String {
+    let r = &sr.report;
+    let mut s = format!(
+        "{} évaluée{} sur {} plis. Meilleur réglage : {} ({} {}).",
+        fmt::count(r.candidates.len(), "combinaison"),
+        if r.candidates.len() > 1 { "s" } else { "" },
+        r.n_splits,
+        sr.best_params(),
+        fmt::lower_first(scoring_label(r.scoring)),
+        score_text(r.scoring, r.best_score),
+    );
+    if r.stopped_early {
+        s.push_str(&format!(" Recherche arrêtée avant la fin ({} à essayer au départ).", fmt::count(r.n_candidates, "combinaison")));
+    }
+    if let Some(cut) = sr.refit_cut() {
+        s.push_str(&format!(" {cut}"));
+    }
+    let failed = sr.ranked.iter().filter(|c| c.score.is_none()).count();
+    if failed > 0 {
+        s.push_str(&format!(" {failed} en échec."));
+    }
+    s
+}
+
+/// Les combinaisons essayées, la meilleure en tête et surlignée. `max` : nombre de
+/// lignes affichées ; `elsewhere` : où trouver les autres.
+fn search_table<'a>(sr: &'a SearchOut, max: usize, elsewhere: &str) -> El<'a> {
+    let scoring = sr.report.scoring;
+    let mut table = column![
+        row![
+            text("Réglages").size(12).color(style::MUTED).width(FillPortion(3)),
+            text(format!("{} (moyenne ± écart)", scoring_label(scoring))).size(12).color(style::MUTED).width(FillPortion(2)),
+        ]
+        .spacing(10)
+        .padding([6, 10])
+    ]
+    .spacing(2);
+    for c in sr.ranked.iter().take(max) {
+        let score: El = match (c.score, &c.error) {
+            (Some((mean, std)), _) => text(score_pm(scoring, mean, std)).size(13).font(if c.best { BOLD } else { style::REGULAR }).into(),
+            (None, Some(e)) => text(format!("échec : {e}")).size(12).color(style::MUTED).into(),
+            (None, None) => text("—").size(13).into(),
+        };
+        let mut name = column![text(c.params.as_str()).size(13).font(if c.best { BOLD } else { style::REGULAR })];
+        if c.best {
+            name = name.push(text("Retenu").size(11).color(style::COPPER));
+        }
+        let line = row![
+            name.width(FillPortion(3)),
+            container(score).width(FillPortion(2)),
+        ]
+        .spacing(10)
+        .padding([8, 10])
+        .align_y(Alignment::Center);
+        table = table.push(if c.best { container(line).width(Fill).style(style::rounded_fill(style::COPPER_SOFT, 8.0)) } else { container(line).width(Fill) });
+    }
+    if sr.ranked.len() > max {
+        table = table.push(text(format!("… et {} ({elsewhere})", fmt::count(sr.ranked.len() - max, "autre"))).size(12).color(style::MUTED));
+    }
+    table.into()
+}
+
+/// Carte de la page Résultats : le meilleur réglage et toutes les combinaisons.
+fn search_card<'a>(sr: &'a SearchOut, held_out: bool) -> El<'a> {
+    let r = &sr.report;
+    let scoring = r.scoring;
+    let best = sr.ranked.iter().find(|c| c.best);
+    let mut col = column![
+        column![
+            section("Recherche des meilleurs paramètres"),
+            text(format!(
+                "{} × {} = {} entraînements sur les lignes d'apprentissage, départagés par : {}.",
+                fmt::count(r.n_candidates, "combinaison"),
+                split_text(r.split, r.n_splits),
+                fmt::int(sr.trainings()),
+                fmt::lower_first(scoring_label(scoring))
+            ))
+            .size(12)
+            .color(style::MUTED),
+        ]
+        .spacing(2),
+        row![
+            stat_card("Réglages retenus", sr.best_params(), sr.model.kind.title().into()),
+            stat_card(
+                format!("{} en validation croisée", scoring_label(scoring)),
+                score_text(scoring, r.best_score),
+                best.and_then(|c| c.score).map_or(String::new(), |(m, s)| format!("moyenne ± écart : {}", score_pm(scoring, m, s))),
+            ),
+        ]
+        .spacing(16),
+    ]
+    .spacing(18);
+    if r.stopped_early {
+        col = col.push(
+            text(format!(
+                "Recherche arrêtée avant la fin : {} sur {}. Le meilleur réglage a été retenu parmi ce qui a été évalué.",
+                fmt::count(r.candidates.len(), "combinaison"),
+                fmt::int(r.n_candidates)
+            ))
+            .size(13)
+            .color(style::COPPER),
+        );
+    }
+    if let Some(cut) = sr.refit_cut() {
+        col = col.push(text(cut).size(13).color(style::COPPER));
+    }
+    let mut note = String::from("Le réglage retenu est ré-entraîné sur toutes les lignes d'apprentissage.");
+    if held_out {
+        note.push_str(" Les mesures de vérification portent sur les lignes mises de côté par « Séparer » : elles n'ont servi ni à entraîner ni à choisir le réglage.");
+    }
+    // au-delà, la page deviendrait lente à afficher
+    col = col.push(search_table(sr, 50, "toutes dans le rapport exporté")).push(text(note).size(12).color(style::MUTED));
+    card(col).into()
+>>>>>>> origin/dev
 }
 
 /// Nom d'un modèle dans la comparaison, avec le réglage qui le distingue.
-fn model_label(app: &App, id: usize) -> String {
+pub fn model_label(app: &App, id: usize) -> String {
     let Some(n) = app.graph.node(id) else { return "Modèle".into() };
     let title = n.kind.title();
-    if n.kind == BlockType::KNearestNeighbors {
+    if n.kind == BlockType::GridSearch {
+        // le modèle entraîné : le réglage du bloc a pu changer depuis
+        let trained = app.result.as_deref().and_then(|r| r.model(id)).map_or(n.model_kind(), |m| m.kind);
+        format!("{} · paramètres optimisés", trained.title())
+    } else if n.kind == BlockType::KNearestNeighbors {
         format!("{title} · k = {}", n.params.k)
     } else if n.kind.is_iterative() {
         format!("{title} · vitesse {}", fmt::short(n.params.lr))
@@ -1486,12 +2086,74 @@ fn comparison<'a>(app: &'a App) -> Option<El<'a>> {
     Some(block.into())
 }
 
+/// Historique des entraînements (maquette 11). `classifier` : le type de prédiction affiché.
+fn history_block(app: &App, classifier: bool) -> El<'_> {
+    let score_head = if classifier { "Bonnes réponses" } else { "Part expliquée" };
+    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
+    let mut history = column![
+        row![head("Essai"), head("Modèle"), head(score_head), head("Vitesse"), head("Même échelle"), head("Fin"), head("")].padding([10, 20])
+    ];
+    let last = app.history.last().map_or(0, |r| r.run);
+    let active = app.model_id();
+    for r in &app.history {
+        let current = r.run == last && Some(r.node) == active;
+        let end = match r.stop {
+            _ if r.validation.is_some() => r.validation.as_ref().map_or(String::new(), |v| {
+                format!("{} sur {}{}", fmt::count(v.folds.len(), "pli"), v.n_splits, if v.stopped_early { ", arrêt manuel" } else { "" })
+            }),
+            Some(s) if r.lr.is_some() => format!("{} passes, {s}", fmt::int(r.epochs)),
+            Some(s) => s.to_string(),
+            None => "—".into(),
+        };
+        let line = row![
+            text(format!("Essai {}", r.run)).size(14).width(Fill),
+            match (&r.searched, &r.validation) {
+                (Some(p), _) => column![text(r.model).size(14), text(format!("optimisé : {p}")).size(12).color(style::MUTED)],
+                (None, Some(_)) => column![text(r.model).size(14), text("validation croisée").size(12).color(style::MUTED)],
+                (None, None) => column![text(r.model).size(14)],
+            }
+            .width(Fill),
+            match &r.validation {
+                // la mesure choisie n'est pas toujours celle de la colonne
+                Some(v) => column![
+                    text(score_pm(v.scoring, v.mean, v.std)).size(14).font(BOLD),
+                    text(scoring_label(v.scoring)).size(12).color(style::MUTED)
+                ],
+                None => column![text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD)],
+            }
+            .width(Fill),
+            text(r.lr.map_or("—".into(), fmt::short)).size(14).width(Fill),
+            text(if r.normalized { "oui" } else { "non" }).size(14).width(Fill),
+            text(end).size(13).color(style::MUTED).width(Fill),
+            text(if current { "Modèle actif" } else { "" }).size(12).color(style::COPPER).width(Fill),
+        ]
+        .padding([12, 20])
+        .align_y(Alignment::Center);
+        history = history.push(hline()).push(if current {
+            container(line).width(Fill).style(style::fill(style::COPPER_SOFT))
+        } else {
+            container(line).width(Fill)
+        });
+    }
+    column![
+        column![section("Vos entraînements"), text("Comparez vos essais : chaque nouvel entraînement apparaît ici.").size(13).color(style::MUTED)]
+            .spacing(4),
+        container(history).width(Fill).clip(true).style(style::card),
+    ]
+    .spacing(14)
+    .into()
+}
+
 fn results_page(app: &App) -> El<'_> {
     let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) else {
+        let validations = app.validations();
+        if !validations.is_empty() {
+            return validation_page(app, validations);
+        }
         let action = (!app.is_running()).then_some(("Entraîner", Message::Launch));
         return placeholder(
             "Aucun résultat pour l'instant",
-            "Reliez vos blocs jusqu'à « Évaluer » dans l'éditeur, puis entraînez le modèle.",
+            "Reliez vos blocs jusqu'à « Évaluer » ou « Validation croisée » dans l'éditeur, puis lancez l'entraînement.",
             action,
         );
     };
@@ -1529,14 +2191,12 @@ fn results_page(app: &App) -> El<'_> {
         ),
     };
     let model_title = match app.model_id() {
-        Some(id) if app.compared().len() > 1 => model_label(app, id),
+        Some(id) if app.compared().len() > 1 || app.graph.kind(id) == Some(BlockType::GridSearch) => model_label(app, id),
         id => id.and_then(|id| app.graph.kind(id)).map_or("Modèle", BlockType::title).to_string(),
     };
     let mut intro = column![kicker(format!("{model_title} · {target}")), h1(headline), text(detail).size(16).color(style::MUTED)].spacing(8);
     if app.dirty {
-        intro = intro.push(
-            text("Les blocs ont été modifiés depuis cet entraînement : relancez-le pour mettre ces résultats à jour.").size(13).color(style::COPPER),
-        );
+        intro = intro.push(stale_note());
     }
 
     // ce qui compte le plus, et quelques prédictions
@@ -1672,50 +2332,17 @@ fn results_page(app: &App) -> El<'_> {
         }
     }
 
-    // historique des entraînements (maquette 11)
-    let score_head = if classifier { "Bonnes réponses" } else { "Part expliquée" };
-    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(Fill);
-    let mut history = column![
-        row![head("Essai"), head("Modèle"), head(score_head), head("Vitesse"), head("Même échelle"), head("Fin"), head("")].padding([10, 20])
-    ];
-    let last = app.history.last().map_or(0, |r| r.run);
-    let active = app.model_id();
-    for r in &app.history {
-        let current = r.run == last && Some(r.node) == active;
-        let end = match r.stop {
-            Some(s) if r.lr.is_some() => format!("{} passes, {s}", fmt::int(r.epochs)),
-            Some(s) => s.to_string(),
-            None => "—".into(),
-        };
-        let line = row![
-            text(format!("Essai {}", r.run)).size(14).width(Fill),
-            text(r.model).size(14).width(Fill),
-            text(r.metrics.map_or("—".into(), |m| pct(m.score()))).size(14).font(BOLD).width(Fill),
-            text(r.lr.map_or("—".into(), fmt::short)).size(14).width(Fill),
-            text(if r.normalized { "oui" } else { "non" }).size(14).width(Fill),
-            text(end).size(13).color(style::MUTED).width(Fill),
-            text(if current { "Modèle actif" } else { "" }).size(12).color(style::COPPER).width(Fill),
-        ]
-        .padding([12, 20])
-        .align_y(Alignment::Center);
-        history = history.push(hline()).push(if current {
-            container(line).width(Fill).style(style::fill(style::COPPER_SOFT))
-        } else {
-            container(line).width(Fill)
-        });
-    }
-    let history_block = column![
-        column![section("Vos entraînements"), text("Comparez vos essais : chaque nouvel entraînement apparaît ici.").size(13).color(style::MUTED)]
-            .spacing(4),
-        container(history).width(Fill).clip(true).style(style::card),
-    ]
-    .spacing(14);
-
     let mut main = column![intro].spacing(32);
     if let Some(c) = comparison(app) {
         main = main.push(c);
     }
-    let main = main.push(row![weights, predictions].spacing(16)).push(stats).push(details).push(history_block);
+    if let Some((id, sr)) = app.model_id().and_then(|id| Some((id, app.result.as_deref()?.search(id)?))) {
+        main = main.push(search_card(sr, app.graph.evaluated_on_held_out(id)));
+    }
+    for (_, v) in app.validations() {
+        main = main.push(validation_card(v));
+    }
+    let main = main.push(row![weights, predictions].spacing(16)).push(stats).push(details).push(history_block(app, classifier));
 
     // essayer une prédiction
     let target_title = app.target_name().map_or("Valeur".into(), |t| pretty(&t));
@@ -1778,7 +2405,7 @@ fn data_page(app: &App) -> El<'_> {
     let headers = d.dataset.headers();
 
     let intro = column![
-        kicker(format!("{} · {} lignes · {} colonnes", d.name, fmt::int(d.dataset.n_row()), d.dataset.n_cols())),
+        kicker(format!("{} · {} lignes · {} colonnes", d.name, fmt::int(d.dataset.n_row()), d.dataset.n_cols() + d.dataset.text_columns().len())),
         row![
             column![h1("Vos données"), text("Vérifiez que le fichier est correctement lu, puis choisissez ce que vous voulez prédire.").size(16).color(style::MUTED)]
                 .spacing(8)
@@ -1914,7 +2541,116 @@ fn data_page(app: &App) -> El<'_> {
         );
         side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
     }
+    // colonnes de texte : hors aperçu et hors cartes, utilisables seulement après encodage.
+    // On peut les exclure (identifiants, dates…) comme les colonnes numériques.
+    let texts = d.dataset.text_columns();
+    if !texts.is_empty() {
+        side = side.push(gap(10.0)).push(section("Colonnes de texte")).push(gap(2.0));
+        for t in texts {
+            let on = !load.params.excluded.iter().any(|e| e == t.name());
+            let name = t.name().to_string();
+            side = side.push(
+                checkbox(on)
+                    .label(format!("{} · texte", pretty(t.name())))
+                    .size(18)
+                    .text_size(14)
+                    .spacing(10)
+                    .on_toggle(move |b| Message::ToggleFeature(name.clone(), b))
+                    .style(style::check),
+            );
+        }
+        let has_encoder = app.text_is_encoded(load.id);
+        let hint = if has_encoder {
+            "Le bloc « Encoder le texte » transforme les colonnes cochées en colonnes 0 / 1. Décochez les identifiants et les dates : une valeur différente par ligne n'aide pas à prédire."
+        } else {
+            "Elles sont ignorées : ajoutez « Encoder le texte » dans l'éditeur, entre « Charger CSV » et « Choisir la cible », pour les utiliser."
+        };
+        side = side.push(gap(8.0)).push(container(text(hint).size(13)).padding(14).width(Fill).style(style::card));
+    }
     side = side.push(gap(12.0)).push(pill_wide("Retour à l'éditeur", Pill::Primary).on_press(Message::Nav(Page::Editeur)));
 
     page_frame(main, side.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{one_hot_sentence, validation_sentence};
+    use crate::graph::BlockType;
+    use crate::runner::ValidationOut;
+    use ml::model_selection::{
+        cross_validation::{CrossValidationReport, FoldReport},
+        kfold::SplitKind,
+        scoring::Scoring,
+    };
+
+    // ---------- validation_sentence ----------
+
+    #[test]
+    fn validation_sentence_names_the_split_or_the_early_stop() {
+        let fold = FoldReport { score: 0.8, n_train: 40, n_test: 10, positive_share: Some(0.5) };
+        let mut v = ValidationOut {
+            model: BlockType::KNearestNeighbors,
+            settings: "voisins 3".into(),
+            features: vec![],
+            report: CrossValidationReport {
+                scoring: Scoring::Accuracy,
+                split: SplitKind::Stratified,
+                n_splits: 5,
+                folds: vec![fold; 2],
+                mean: 0.8,
+                std: 0.013,
+                stopped_early: false,
+            },
+            duration: Default::default(),
+        };
+        assert_eq!(v.score(), "80,0 % ± 1,3");
+        assert_eq!(validation_sentence(&v), "Bonnes réponses, moyenne ± écart-type sur 5 plis stratifiés.");
+        v.report.stopped_early = true;
+        assert_eq!(
+            validation_sentence(&v),
+            "Bonnes réponses, moyenne ± écart-type. Validation arrêtée avant la fin : la moyenne porte sur 2 plis sur 5."
+        );
+    }
+
+    // ---------- one_hot_sentence ----------
+
+    #[test]
+    fn one_hot_sentence_singular() {
+        assert_eq!(one_hot_sentence(1, 1, 0), "1 colonne de texte transformée en 1 colonne 0 / 1.");
+    }
+
+    #[test]
+    fn one_hot_sentence_plural() {
+        assert_eq!(one_hot_sentence(2, 5, 0), "2 colonnes de texte transformées en 5 colonnes 0 / 1.");
+        assert_eq!(one_hot_sentence(1, 3, 0), "1 colonne de texte transformée en 3 colonnes 0 / 1.");
+    }
+
+    #[test]
+    fn one_hot_sentence_skipped_only() {
+        assert_eq!(
+            one_hot_sentence(1, 0, 1),
+            "Aucune colonne 0 / 1 créée. 1 colonne de texte constante (une seule valeur) retirée."
+        );
+        assert_eq!(
+            one_hot_sentence(2, 0, 2),
+            "Aucune colonne 0 / 1 créée. 2 colonnes de texte constantes (une seule valeur) retirées."
+        );
+    }
+
+    #[test]
+    fn one_hot_sentence_mixed() {
+        assert_eq!(
+            one_hot_sentence(2, 3, 1),
+            "1 colonne de texte transformée en 3 colonnes 0 / 1. 1 colonne de texte constante (une seule valeur) retirée."
+        );
+        assert_eq!(
+            one_hot_sentence(5, 4, 3),
+            "2 colonnes de texte transformées en 4 colonnes 0 / 1. 3 colonnes de texte constantes (une seule valeur) retirées."
+        );
+    }
+
+    #[test]
+    fn one_hot_sentence_zero_columns() {
+        assert_eq!(one_hot_sentence(0, 0, 0), "Aucune colonne 0 / 1 créée.");
+    }
 }

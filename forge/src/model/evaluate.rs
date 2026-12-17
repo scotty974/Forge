@@ -53,7 +53,6 @@ pub fn evaluate(
     y_test: &[f32],
 ) -> Result<EvaluationReport, ForgeError> {
     let y_pred = model.predict(x_test)?;
-    let cm = confusion_matrix(&y_pred, y_test)?;
     Ok(match model.task() {
         Task::Regression => {
             let r2_value = r2(y_test, &y_pred)?;
@@ -67,6 +66,8 @@ pub fn evaluate(
             }
         }
         Task::Classification => {
+            // binaire uniquement : une étiquette autre que 0 / 1 renvoie une erreur
+            let cm = confusion_matrix(&y_pred, y_test)?;
             let precision = precision(cm);
             let recall = recall(cm);
             let roc = match model.predict_proba(x_test)?.map(|scores| roc_curve(y_test, &scores)) {
@@ -385,5 +386,63 @@ mod tests {
         let y_test = vec![1.0, 0.0]; // 2 valeurs pour 5 prédictions
         let result = evaluate(&model, &x_test, &y_test);
         assert!(matches!(result, Err(ForgeError::LengthMismatch { .. })));
+    }
+
+    // ---------- classification binaire uniquement ----------
+
+    #[test]
+    fn classification_with_a_third_class_in_y_test_returns_error() {
+        let model = FakeClassifier { predictions: vec![0.0, 1.0, 1.0] };
+        let x_test = vec![vec![0.0]; 3];
+        let result = evaluate(&model, &x_test, &[0.0, 1.0, 2.0]);
+        assert!(matches!(result, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+    }
+
+    #[test]
+    fn classification_with_a_third_class_in_predictions_returns_error() {
+        let model = FakeClassifier { predictions: vec![0.0, 2.0, 1.0] };
+        let x_test = vec![vec![0.0]; 3];
+        let result = evaluate(&model, &x_test, &[0.0, 1.0, 1.0]);
+        assert!(matches!(result, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+    }
+
+    // Faux régresseur : renvoie des prédictions fixées.
+    struct FakeRegressor {
+        predictions: Vec<f32>,
+    }
+
+    impl Model for FakeRegressor {
+        fn fit(&mut self, _x: &[Vec<f32>], _y: &[f32]) -> Result<(), ForgeError> {
+            Ok(())
+        }
+
+        fn predict(&self, _x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+            Ok(self.predictions.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "fake regressor"
+        }
+
+        fn task(&self) -> Task {
+            Task::Regression
+        }
+    }
+
+    #[test]
+    fn regression_target_outside_zero_one_still_works() {
+        // la matrice de confusion n'est calculée que pour la classification
+        let model = FakeRegressor { predictions: vec![10.0, 20.0, 35.0] };
+        let x_test = vec![vec![0.0]; 3];
+        let report = evaluate(&model, &x_test, &[10.0, 20.0, 35.0]).unwrap();
+        let (r2, mae) = regression_metrics(&report);
+        assert!(close(r2, 1.0), "R2 = {r2}");
+        assert!(close(mae, 0.0), "MAE = {mae}");
+
+        // valeurs négatives et non entières
+        let model = FakeRegressor { predictions: vec![-3.5, 2.25, 7.0] };
+        let report = evaluate(&model, &x_test, &[-3.0, 2.0, 8.0]).unwrap();
+        let (_, mae) = regression_metrics(&report);
+        assert!(close(mae, (0.5 + 0.25 + 1.0) / 3.0), "MAE = {mae}");
     }
 }

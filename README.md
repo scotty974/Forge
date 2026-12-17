@@ -62,6 +62,7 @@ machine learning?**
 | 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
 | 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
+| 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
 | 🧪 **`preprocessing`** | `StandardScaler` (z-score, fitted on train only) |
 | 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target` · per-column statistics with `describe` |
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
@@ -99,6 +100,8 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping) |
 | **Régression logistique** | Model | `x`, `y` → `model` (0/1 target; learning rate, epochs, optional early stopping) |
 | **Plus proches voisins** | Model | `x`, `y` → `model` (0/1 target; number of neighbours *k*) |
+| **Optimiser les paramètres** (grid search) | Model | `x`, `y` → `model`, `search` (model to tune, values to try, folds, split, metric) |
+| **Validation croisée** (cross-validation) | Result | `x`, `y` → `validation` (one model with fixed settings, scored fold by fold; no model output) |
 | **Évaluer** | Result | `model`, `x`, `y` → `report` |
 
 Ports are read straight from the engine, so the GUI and the library can't drift apart. Wires are
@@ -111,6 +114,21 @@ Add several model blocks to the same pipeline, each with its own **Évaluer** bl
 on the same split, and **Résultats** opens with a comparison table: main score, second metric,
 train score and training time for each model. Click a row to see that model's details. The run
 history below it compares your successive runs.
+
+### Tune and validate
+
+- **Optimiser les paramètres** tries every combination of the values you list, scores each one by
+  cross-validation, then retrains the best on all the rows it received. Wire it to `x_train` /
+  `y_train` so the test rows stay unseen for **Évaluer**. Stopping it keeps the best combination
+  already scored on all its folds.
+- **Validation croisée** gives the mean score and its spread for one model. Stopping it keeps the
+  finished folds, as long as there are at least two.
+
+The split is stratified for classifiers and plain k-fold for regression, unless you choose.
+
+> [!NOTE]
+> **Normaliser** runs before the rows are split into folds, so cross-validated scores can be
+> slightly optimistic.
 
 ### Workflow
 
@@ -424,6 +442,7 @@ Forge/
 │       ├── classification/   logistic regression, k-nearest neighbors
 │       ├── model/            Model trait, callbacks, evaluation
 │       ├── pipelines/        blocks, values, graph, validation, executor
+│       ├── model_selection/  k-fold, cross-validation, grid search, scoring
 │       ├── preprocessing/    StandardScaler
 │       ├── input_treat/      CSV loader, Dataset, column statistics
 │       ├── utils/            split, shuffle, statistics, sigmoid
@@ -483,7 +502,8 @@ cd studio
 FORGE_SHOTS=../result/shots cargo run
 ```
 
-It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n*.
+It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n*
+(`20` replays only grid search and cross-validation).
 
 </details>
 
@@ -503,6 +523,7 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] k-Nearest Neighbors
 - [x] RMSE in reports, ROC curve and AUC
 - [x] Compare several models on the same split
+- [x] Cross-validation and grid search
 - [ ] Load an exported model back for prediction
 - [ ] Multi-class classification
 - [ ] Regularization (Ridge / Lasso)

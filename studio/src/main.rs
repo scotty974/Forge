@@ -24,9 +24,11 @@ use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
 use iced::{Color, Element, Point, Size, Subscription, Task, Vector};
 use ml::input_treat::{dataset::Dataset, stats::describe};
+use ml::model_selection::cross_validation::CrossValidationReport;
 use ml::pipelines::value::ValueType;
+use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
-use graph::{BlockType, Fill, Graph};
+use graph::{BlockType, Fill, Graph, Preset, ScoreChoice, SearchModel, SplitChoice};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
 
 /// Valeurs proposées par le curseur du learning rate (échelle logarithmique).
@@ -138,7 +140,138 @@ pub struct Draft {
     pub test_size: f32,
     pub shuffle: bool,
     pub target: Option<String>,
+    // Optimiser les paramètres : listes de valeurs telles que saisies
+    pub search_model: SearchModel,
+    pub grid_lr: String,
+    pub grid_epochs: String,
+    pub grid_alpha: String,
+    pub grid_k: String,
+    // Optimiser les paramètres et Validation croisée
+    pub n_splits: usize,
+    pub split: SplitChoice,
+    pub scoring: ScoreChoice,
     pub error: Option<String>,
+}
+
+/// Listes de valeurs d'« Optimiser les paramètres » relues depuis la saisie :
+/// les valeurs, ou ce qui ne va pas (en français).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridDraft {
+    pub lr: Result<Vec<f32>, String>,
+    pub epochs: Result<Vec<usize>, String>,
+    pub alpha: Result<Vec<f32>, String>,
+    pub k: Result<Vec<usize>, String>,
+}
+
+/// Vérifie une liste : au moins une valeur, chacune acceptée par `ok`.
+fn check_list<T: Copy>(values: Result<Vec<T>, String>, ok: impl Fn(T) -> bool, show: impl Fn(T) -> String, rule: &str) -> Result<Vec<T>, String> {
+    let values = values?;
+    if values.is_empty() {
+        return Err("Indiquez au moins une valeur.".into());
+    }
+    match values.iter().find(|v| !ok(**v)) {
+        Some(v) => Err(format!("« {} » : {rule}.", show(*v))),
+        None => Ok(values),
+    }
+}
+
+impl GridDraft {
+    /// Nombre de combinaisons, si toutes les listes utiles au modèle sont valides.
+    pub fn combinations(&self, model: SearchModel) -> Option<usize> {
+        fn len<T>(r: &Result<Vec<T>, String>) -> Option<usize> {
+            r.as_ref().map(Vec::len).ok()
+        }
+        let (lr, epochs, alpha, k) = match model {
+            SearchModel::Ridge => (len(&self.lr)?, len(&self.epochs)?, len(&self.alpha)?, 1),
+            SearchModel::Logistic => (len(&self.lr)?, len(&self.epochs)?, 1, 1),
+            SearchModel::Knn => (1, 1, 1, len(&self.k)?),
+        };
+        Some(graph::combinations(model, lr, epochs, alpha, k))
+    }
+}
+
+impl Draft {
+    /// Relit les listes de valeurs à essayer.
+    pub fn grid(&self) -> GridDraft {
+        GridDraft {
+            lr: check_list(fmt::parse_list(&self.grid_lr), |v: f32| v > 0.0, fmt::exact, "la vitesse doit être supérieure à 0"),
+            epochs: check_list(fmt::parse_int_list(&self.grid_epochs), |v: usize| v > 0, fmt::int, "il faut au moins 1 passe"),
+            alpha: check_list(fmt::parse_list(&self.grid_alpha), |v: f32| v >= 0.0, fmt::exact, "la pénalité doit être positive ou nulle"),
+            k: check_list(fmt::parse_int_list(&self.grid_k), |v: usize| v > 0, fmt::int, "il faut au moins 1 voisin"),
+        }
+    }
+
+    /// Relit vitesse, passes, arrêt automatique et, pour une ridge, la pénalité.
+    fn apply_training(&self, p: &mut graph::Params, ridge: bool) -> Result<(), String> {
+        let lr = fmt::parse(&self.lr).filter(|v| *v > 0.0);
+        let epochs = self.epochs.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok().filter(|e| *e > 0);
+        let tol = fmt::parse(&self.tol).filter(|v| *v >= 0.0);
+        // la pénalité ne concerne que la ridge : ailleurs on garde la valeur actuelle
+        let alpha = if ridge { fmt::parse(&self.alpha).filter(|v| *v >= 0.0) } else { Some(p.alpha) };
+        match (lr, epochs, tol, alpha) {
+            (Some(lr), Some(e), Some(t), Some(a)) => {
+                (p.lr, p.epochs, p.early_stop, p.tol, p.alpha) = (lr, e, self.early_stop, t, a);
+                Ok(())
+            }
+            _ if ridge => Err("Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6), pénalité positive ou nulle (ex. 1).".into()),
+            _ => Err("Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into()),
+        }
+    }
+
+    /// Relit le nombre de voisins.
+    fn apply_neighbors(&self, p: &mut graph::Params) -> Result<(), String> {
+        match self.k.trim().parse::<usize>().ok().filter(|k| *k > 0) {
+            Some(k) => {
+                p.k = k;
+                Ok(())
+            }
+            None => Err("Valeur attendue : un nombre entier de voisins supérieur à 0 (ex. 5).".into()),
+        }
+    }
+
+    /// Relit le modèle, les plis, le découpage et la mesure d'« Optimiser les
+    /// paramètres » et de « Validation croisée ».
+    fn apply_folds(&self, p: &mut graph::Params) -> Result<(), String> {
+        let classifier = self.search_model.is_classifier();
+        if !self.scoring.fits(classifier) || !self.split.fits(classifier) {
+            return Err("La mesure ou le découpage choisi ne convient pas à ce modèle.".into());
+        }
+        p.search_model = self.search_model;
+        p.n_splits = self.n_splits.clamp(2, 10);
+        p.split = self.split;
+        p.scoring = self.scoring;
+        Ok(())
+    }
+
+    /// Relit les valeurs à essayer d'« Optimiser les paramètres ».
+    fn apply_grid(&self, p: &mut graph::Params) -> Result<(), String> {
+        let grid = self.grid();
+        let model = self.search_model;
+        if grid.combinations(model).is_none() {
+            return Err("Corrigez les valeurs signalées avant d'appliquer.".into());
+        }
+        // seules les listes du modèle sont relues : les autres restent telles quelles
+        if matches!(model, SearchModel::Ridge | SearchModel::Logistic) {
+            p.grid_lr = grid.lr.unwrap_or_default();
+            p.grid_epochs = grid.epochs.unwrap_or_default();
+        }
+        if model == SearchModel::Ridge {
+            p.grid_alpha = grid.alpha.unwrap_or_default();
+        }
+        if model == SearchModel::Knn {
+            p.grid_k = grid.k.unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Remplit les listes avec un jeu tout prêt pour le modèle choisi.
+    fn set_preset(&mut self, preset: Preset) {
+        let (lr, epochs, alpha, k) = preset.values(self.search_model);
+        self.grid_lr = fmt::list(&lr);
+        self.grid_epochs = fmt::int_list(&epochs);
+        self.grid_alpha = fmt::list(&alpha);
+        self.grid_k = fmt::int_list(&k);
+    }
 }
 
 /// Un lien en cours de tracé.
@@ -164,16 +297,20 @@ pub struct JournalLine {
 pub struct RunRecord {
     /// Numéro de l'entraînement (1, 2, …) : plusieurs modèles peuvent partager le même.
     pub run: usize,
-    /// Bloc modèle concerné.
+    /// Bloc modèle ou « Validation croisée » concerné.
     pub node: usize,
-    /// Nom du bloc modèle (« Régression multiple »).
+    /// Nom du modèle (« Régression multiple ») ; pour « Optimiser les paramètres », celui du modèle cherché.
     pub model: &'static str,
+    /// Réglages retenus par « Optimiser les paramètres ».
+    pub searched: Option<String>,
     /// Comment l'entraînement s'est terminé (« arrêté tout seul »).
     pub stop: Option<&'static str>,
     pub lr: Option<f32>,
     pub normalized: bool,
     pub epochs: usize,
     pub metrics: Option<runner::Metrics>,
+    /// Le score pli par pli, pour une « Validation croisée » (`metrics` reste vide).
+    pub validation: Option<CrossValidationReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +350,15 @@ pub enum Message {
     DraftTestSize(f32),
     DraftShuffle(bool),
     DraftTarget(String),
+    DraftSearchModel(SearchModel),
+    DraftGridLr(String),
+    DraftGridEpochs(String),
+    DraftGridAlpha(String),
+    DraftGridK(String),
+    DraftSplits(usize),
+    DraftSplit(SplitChoice),
+    DraftScoring(ScoreChoice),
+    DraftPreset(Preset),
     ApplyDraft,
     ResetDraft,
     DeleteSelected,
@@ -276,6 +422,13 @@ pub struct App {
     pub paused: bool,
     pub node_runs: HashMap<usize, NodeRun>,
     pub live_losses: HashMap<usize, Vec<f32>>,
+    /// « Optimiser les paramètres » et « Validation croisée » en cours :
+    /// (entraînements faits, total) par bloc.
+    pub search_progress: HashMap<usize, (usize, usize)>,
+    /// « Arrêter » a été cliqué et le moteur ne l'a pas encore pris en compte.
+    pub stop_requested: bool,
+    /// Moment où le dernier arrêt a été pris en compte (voir `stop_allowed`).
+    stop_done_at: Option<std::time::Instant>,
     pub journal: Vec<JournalLine>,
     journal_index: HashMap<usize, usize>,
     pub run_panel: bool,
@@ -356,6 +509,9 @@ impl App {
             paused: false,
             node_runs: HashMap::new(),
             live_losses: HashMap::new(),
+            search_progress: HashMap::new(),
+            stop_requested: false,
+            stop_done_at: None,
             journal: Vec::new(),
             journal_index: HashMap::new(),
             run_panel: false,
@@ -449,6 +605,64 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Les blocs « Choisir la cible » alimentés (même indirectement) par ce « Charger CSV ».
+    fn targets_of(&self, load: usize) -> Vec<&graph::Node> {
+        self.graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == BlockType::SelectTarget)
+            .filter(|n| self.graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(load))
+            .collect()
+    }
+
+    /// Les colonnes de texte de ce « Charger CSV » arrivent-elles encodées à la cible ?
+    /// Vrai si au moins un « Choisir la cible » est alimenté par ce fichier, et chacun à
+    /// travers un bloc « Encoder le texte ». Un encodeur branché sur le fichier mais pas
+    /// sur le chemin de la cible (la cible encore reliée directement au fichier) ne compte pas.
+    pub fn text_is_encoded(&self, load: usize) -> bool {
+        let targets = self.targets_of(load);
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| self.graph.upstream(t.id, |k| k == BlockType::OneHotEncode).is_some())
+    }
+
+    /// Colonnes de texte de ce « Charger CSV » qui deviendront des variables : encodées
+    /// jusqu'à la cible (voir `text_is_encoded`), non exclues, pas la cible, et qui
+    /// produisent des colonnes 0 / 1 selon la règle de l'encodeur (ni vides, ni
+    /// constantes, ni trop de valeurs différentes).
+    fn encoded_text_features(&self, load: &graph::Node) -> Vec<String> {
+        if !self.text_is_encoded(load.id) {
+            return Vec::new();
+        }
+        let Some(d) = self.datasets.get(&load.params.path) else { return Vec::new() };
+        let targets: Vec<&str> = self.targets_of(load.id).iter().map(|t| t.params.target.as_str()).collect();
+        // même réglage que le bloc du moteur
+        let encoder = OneHotEncoder::new();
+        d.dataset
+            .text_columns()
+            .iter()
+            .filter(|t| !load.params.excluded.iter().any(|e| e == t.name()))
+            .filter(|t| !targets.contains(&t.name()))
+            .filter(|t| encoder.produces_columns(t))
+            .map(|t| t.name().to_string())
+            .collect()
+    }
+
+    /// Colonnes de texte du fichier qui alimente un bloc, avec leur nombre de valeurs
+    /// distinctes (les cases vides ne comptent pas) : ce qu'« Encoder le texte » va créer.
+    pub fn text_columns_for(&self, id: usize) -> Vec<(String, usize)> {
+        let Some(load) = self.graph.upstream(id, |k| k == BlockType::LoadCsv) else { return Vec::new() };
+        let Some(node) = self.graph.node(load) else { return Vec::new() };
+        let Some(d) = self.datasets.get(&node.params.path) else { return Vec::new() };
+        d.dataset
+            .text_columns()
+            .iter()
+            .filter(|t| !node.params.excluded.iter().any(|e| e == t.name()))
+            .map(|t| (t.name().to_string(), distinct_categories(t).len()))
+            .collect()
+    }
+
     /// Le modèle affiché : celui choisi dans la comparaison, sinon le premier du graphe.
     pub fn model_id(&self) -> Option<usize> {
         self.active_model
@@ -469,6 +683,17 @@ impl App {
                 Some((n.id, m, e))
             })
             .collect()
+    }
+
+    /// Les validations croisées du dernier run, dans l'ordre du graphe.
+    pub fn validations(&self) -> Vec<(usize, &runner::ValidationOut)> {
+        let Some(r) = self.result.as_deref() else { return Vec::new() };
+        self.graph.nodes.iter().filter_map(|n| Some((n.id, r.validation(n.id)?))).collect()
+    }
+
+    /// « Validation croisée » en cours : « pli 3 / 5 ».
+    pub fn fold_progress(&self, id: usize) -> Option<String> {
+        self.search_progress.get(&id).map(|(done, total)| format!("pli {} / {total}", done + 1))
     }
 
     /// Résultat du dernier run, s'il correspond encore au graphe affiché.
@@ -613,6 +838,14 @@ impl App {
             test_size: p.test_size,
             shuffle: p.shuffle,
             target: (!p.target.is_empty()).then(|| p.target.clone()),
+            search_model: p.search_model,
+            grid_lr: fmt::list(&p.grid_lr),
+            grid_epochs: fmt::int_list(&p.grid_epochs),
+            grid_alpha: fmt::list(&p.grid_alpha),
+            grid_k: fmt::int_list(&p.grid_k),
+            n_splits: p.n_splits,
+            split: p.split,
+            scoring: p.scoring,
             error: None,
         };
     }
@@ -699,21 +932,27 @@ impl App {
         self.paused = false;
         self.node_runs.clear();
         self.live_losses.clear();
+        self.search_progress.clear();
+        self.stop_requested = false;
+        self.stop_done_at = None;
         self.journal.clear();
         self.journal_index.clear();
         self.run_panel = true;
         self.prediction = None;
 
         let run = self.history.last().map_or(0, |r| r.run) + 1;
-        self.pending_records = self.graph.nodes.iter().filter(|n| n.kind.is_model()).map(|n| RunRecord {
+        self.pending_records = self.graph.nodes.iter().filter(|n| n.kind.trains()).map(|n| RunRecord {
             run,
             node: n.id,
-            model: n.kind.title(),
+            model: n.model_kind().title(),
+            searched: None,
             stop: None,
-            lr: n.kind.is_iterative().then_some(n.params.lr),
+            // la vitesse retenue par une recherche n'est connue qu'à la fin
+            lr: (n.kind != BlockType::GridSearch && n.model_kind().is_iterative()).then_some(n.params.lr),
             normalized: self.graph.normalizer_of(n.id, ml::pipelines::block::X).is_some(),
             epochs: 0,
             metrics: None,
+            validation: None,
         }).collect();
 
         let controls = Arc::new(Controls::default());
@@ -746,10 +985,27 @@ impl App {
                 self.journal.push(JournalLine { label: title.into(), status: "en cours".into(), color: style::COPPER, sub: false });
             }
             RunEvent::Finished(id) => {
+                self.stop_taken();
                 self.node_runs.insert(id, NodeRun::Done);
                 if let Some(line) = self.journal_index.get(&id).and_then(|&i| self.journal.get_mut(i)) {
                     line.status = "terminé".into();
                     line.color = style::MUTED;
+                }
+            }
+            RunEvent::Progress { node, done, total } => {
+                self.search_progress.insert(node, (done, total));
+                if done >= total {
+                    self.stop_taken();
+                }
+                let fold = self.fold_progress(node).filter(|_| self.graph.kind(node) == Some(BlockType::CrossValidate));
+                if let Some(line) = self.journal_index.get(&node).and_then(|&i| self.journal.get_mut(i)) {
+                    line.status = if let Some(fold) = fold {
+                        fold
+                    } else if done < total {
+                        format!("entraînement {} / {}", fmt::int(done + 1), fmt::int(total))
+                    } else {
+                        "ré-entraînement du meilleur".into()
+                    };
                 }
             }
             RunEvent::Losses { node, chunk } => {
@@ -784,6 +1040,12 @@ impl App {
                         rec.stop = Some(m.stop.label());
                         rec.metrics = Some(e.metrics);
                     }
+                    if let Some(s) = self.result.as_deref().and_then(|r| r.search(rec.node)) {
+                        rec.model = s.model.kind.title();
+                        rec.searched = Some(s.best_params());
+                        rec.lr = s.report.best_params.get_f32(ml::model_selection::search_space::LR).ok();
+                    }
+                    rec.validation = self.result.as_deref().and_then(|r| r.validation(rec.node)).map(|v| v.report.clone());
                 }
                 self.history.extend(records);
                 self.journal.push(JournalLine {
@@ -805,6 +1067,20 @@ impl App {
                 self.notice = Some("Entraînement annulé.".into());
             }
         }
+    }
+
+    /// Le moteur est passé à la suite : l'arrêt demandé, s'il y en avait un, est pris en compte.
+    fn stop_taken(&mut self) {
+        if std::mem::take(&mut self.stop_requested) {
+            self.stop_done_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Un double-clic sur « Arrêter » ne doit pas couper aussi l'entraînement qui
+    /// suit (ré-entraînement du meilleur réglage, autre modèle) : les clics sont
+    /// ignorés tant que l'arrêt est en attente, puis pendant une seconde.
+    fn stop_allowed(&self) -> bool {
+        !self.stop_requested && self.stop_done_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
     }
 
     fn finish_failed(&mut self) {
@@ -957,6 +1233,32 @@ impl App {
             Message::DraftTestSize(v) => self.draft.test_size = v,
             Message::DraftShuffle(b) => self.draft.shuffle = b,
             Message::DraftTarget(t) => self.draft.target = Some(t),
+            Message::DraftSearchModel(m) => {
+                if m != self.draft.search_model {
+                    // un autre modèle : ses valeurs de départ, et une mesure de son type de prédiction
+                    self.draft.search_model = m;
+                    self.draft.set_preset(Preset::Standard);
+                    let start = graph::Params::for_kind(m.kind());
+                    self.draft.lr = fmt::short(start.lr);
+                    self.draft.epochs = start.epochs.to_string();
+                    self.draft.alpha = fmt::short(start.alpha);
+                    self.draft.k = start.k.to_string();
+                    if !self.draft.scoring.fits(m.is_classifier()) {
+                        self.draft.scoring = ScoreChoice::Auto;
+                    }
+                    if !self.draft.split.fits(m.is_classifier()) {
+                        self.draft.split = SplitChoice::Auto;
+                    }
+                }
+            }
+            Message::DraftGridLr(s) => self.draft.grid_lr = s,
+            Message::DraftGridEpochs(s) => self.draft.grid_epochs = s,
+            Message::DraftGridAlpha(s) => self.draft.grid_alpha = s,
+            Message::DraftGridK(s) => self.draft.grid_k = s,
+            Message::DraftSplits(n) => self.draft.n_splits = n.clamp(2, 10),
+            Message::DraftSplit(s) => self.draft.split = s,
+            Message::DraftScoring(c) => self.draft.scoring = c,
+            Message::DraftPreset(p) => self.draft.set_preset(p),
             Message::ResetDraft => {
                 if let Some(id) = self.selected {
                     self.open_draft(id);
@@ -966,54 +1268,39 @@ impl App {
                 let Some(id) = self.selected else { return Task::none() };
                 let d = self.draft.clone();
                 let Some(node) = self.graph.node_mut(id) else { return Task::none() };
-                let before = node.params.clone();
-                match node.kind {
+                // sur une copie : une saisie refusée ne change rien
+                let mut p = node.params.clone();
+                let read = match node.kind {
                     BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
-                        let ridge = node.kind == BlockType::RidgeRegression;
-                        let lr = fmt::parse(&d.lr).filter(|v| *v > 0.0);
-                        let epochs = d.epochs.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok().filter(|e| *e > 0);
-                        let tol = fmt::parse(&d.tol).filter(|v| *v >= 0.0);
-                        // la pénalité ne concerne que la ridge : ailleurs on garde la valeur actuelle
-                        let alpha = if ridge { fmt::parse(&d.alpha).filter(|v| *v >= 0.0) } else { Some(node.params.alpha) };
-                        match (lr, epochs, tol, alpha) {
-                            (Some(lr), Some(e), Some(t), Some(a)) => {
-                                node.params.lr = lr;
-                                node.params.epochs = e;
-                                node.params.early_stop = d.early_stop;
-                                node.params.tol = t;
-                                node.params.alpha = a;
-                            }
-                            _ => {
-                                self.draft.error = Some(if ridge {
-                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6), pénalité positive ou nulle (ex. 1).".into()
-                                } else {
-                                    "Valeurs attendues : vitesse d'apprentissage supérieure à 0, nombre de passes entier, seuil d'arrêt positif (ex. 1e-6).".into()
-                                });
-                                return Task::none();
-                            }
-                        }
+                        d.apply_training(&mut p, node.kind == BlockType::RidgeRegression)
                     }
-                    BlockType::KNearestNeighbors => match d.k.trim().parse::<usize>().ok().filter(|k| *k > 0) {
-                        Some(k) => node.params.k = k,
-                        None => {
-                            self.draft.error = Some("Valeur attendue : un nombre entier de voisins supérieur à 0 (ex. 5).".into());
-                            return Task::none();
-                        }
-                    },
-                    BlockType::Impute => node.params.fill = d.fill,
+                    BlockType::KNearestNeighbors => d.apply_neighbors(&mut p),
+                    BlockType::GridSearch => d.apply_grid(&mut p).and_then(|_| d.apply_folds(&mut p)),
+                    BlockType::CrossValidate => match d.search_model {
+                        SearchModel::Knn => d.apply_neighbors(&mut p),
+                        m => d.apply_training(&mut p, m == SearchModel::Ridge),
+                    }
+                    .and_then(|_| d.apply_folds(&mut p)),
+                    BlockType::Impute => {
+                        p.fill = d.fill;
+                        Ok(())
+                    }
                     BlockType::TrainTestSplit => {
-                        node.params.test_size = d.test_size;
-                        node.params.shuffle = d.shuffle;
+                        p.test_size = d.test_size;
+                        p.shuffle = d.shuffle;
+                        Ok(())
                     }
                     BlockType::SelectTarget => {
                         if let Some(t) = d.target {
-                            node.params.target = t;
+                            p.target = t;
                         }
+                        Ok(())
                     }
-                    _ => {}
-                }
-                self.draft.error = None;
-                if node.params != before {
+                    _ => Ok(()),
+                };
+                self.draft.error = read.err();
+                if self.draft.error.is_none() && node.params != p {
+                    node.params = p;
                     self.touch();
                 }
             }
@@ -1075,11 +1362,22 @@ impl App {
                 }
             }
             Message::ToggleFeature(col, on) => {
-                let n_features = self.features().len();
-                if let Some(load) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
+                // variables réellement utilisées : colonnes numériques, plus les colonnes
+                // de texte qu'« Encoder le texte » transforme en colonnes 0 / 1 sur le
+                // chemin de la cible (voir `encoded_text_features`)
+                let load_id = self.load_node().map(|n| n.id);
+                let encoded_texts = self.load_node().map(|l| self.encoded_text_features(l)).unwrap_or_default();
+                let is_text = self.data().is_some_and(|d| d.dataset.text_column(&col).is_ok());
+                let n_features = self.features().len() + encoded_texts.len();
+                // une colonne de texte qui ne produit aucune variable (pas d'encodeur sur le
+                // chemin, constante, trop de valeurs…) peut toujours être exclue
+                let counts = !is_text || encoded_texts.contains(&col);
+                if let Some(load) = load_id.and_then(|l| self.graph.node_mut(l)) {
                     if on {
                         load.params.excluded.retain(|c| *c != col);
-                    } else if n_features > 1 {
+                    } else if load.params.excluded.contains(&col) {
+                        return Task::none();
+                    } else if !counts || n_features > 1 {
                         load.params.excluded.push(col);
                     } else {
                         self.notice = Some("Conservez au moins une variable.".into());
@@ -1098,8 +1396,9 @@ impl App {
                 }
             }
             Message::StopTraining => {
-                if let Some(c) = &self.controls {
-                    c.stop.store(true, Ordering::Relaxed);
+                if let Some(c) = self.controls.as_ref().filter(|_| self.stop_allowed()) {
+                    c.request_stop();
+                    self.stop_requested = true;
                     self.paused = false;
                 }
             }
@@ -1341,6 +1640,30 @@ impl App {
                 "score_train": { "name": m.score_name(), "value": m.train_score },
                 "n_train": m.n_train,
             },
+            "search": self.model_id().and_then(|id| self.result.as_deref()?.search(id)).map(|s| {
+                use ml::model_selection::grid_search::ParamValue;
+                let best: serde_json::Map<String, serde_json::Value> = s
+                    .report
+                    .best_params
+                    .iter()
+                    .map(|(name, v)| {
+                        let v = match v {
+                            ParamValue::F32(v) => serde_json::json!(v),
+                            ParamValue::Usize(v) => serde_json::json!(v),
+                        };
+                        (name.to_string(), v)
+                    })
+                    .collect();
+                serde_json::json!({
+                    "best_params": best,
+                    "scoring": format!("{:?}", s.report.scoring).to_lowercase(),
+                    "best_score": s.report.best_score,
+                    "n_splits": s.report.n_splits,
+                    "evaluated": s.report.candidates.len(),
+                    "candidates": s.report.n_candidates,
+                    "stopped_early": s.report.stopped_early,
+                })
+            }),
             "evaluation": self.eval_out().map(|e| {
                 let mut v = match e.metrics {
                     runner::Metrics::Regression { r2, mae, rmse } => serde_json::json!({ "r2": r2, "mae": mae, "rmse": rmse }),
@@ -1356,7 +1679,11 @@ impl App {
     }
 
     fn report_markdown(&self) -> Option<String> {
-        let m = self.model_out()?;
+        let model = self.model_out();
+        let validations = self.validations();
+        if model.is_none() && validations.is_empty() {
+            return None;
+        }
         let mut s = format!("# Rapport Forge Lab · {}\n\n", self.project_name());
         if let Some(d) = self.data() {
             s += &format!("- Fichier : `{}` ({} lignes)\n", d.name, d.dataset.n_row());
@@ -1364,7 +1691,46 @@ impl App {
         if let Some(t) = self.target_name() {
             s += &format!("- Cible : {t}\n");
         }
-        s += &format!("- Variables : {}\n", m.features.join(", "));
+        if let Some(m) = model {
+            s += &self.model_markdown(m);
+        } else if let Some((_, v)) = validations.first() {
+            s += &format!("- Variables : {}\n", v.features.join(", "));
+        }
+        for (_, v) in &validations {
+            s += &validation_markdown(v);
+        }
+        if !self.history.is_empty() {
+            s += "\n## Historique des exécutions\n\n| Essai | Modèle | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|---|\n";
+            for (i, r) in self.history.iter().enumerate() {
+                s += &format!(
+                    "| {} | {} | {} | {} | {} | {} | {} |\n",
+                    i + 1,
+                    match (&r.searched, &r.validation) {
+                        (Some(p), _) => format!("{} (optimisé : {p})", r.model),
+                        (None, Some(v)) => format!("{} (validation croisée, {} sur {})", r.model, fmt::count(v.folds.len(), "pli"), v.n_splits),
+                        (None, None) => r.model.to_string(),
+                    },
+                    r.lr.map_or("—".into(), fmt::short),
+                    if r.normalized { "Oui" } else { "Non" },
+                    if r.validation.is_some() { "—".into() } else { r.epochs.to_string() },
+                    match &r.validation {
+                        // pas une mesure sur les lignes de vérification : le dire
+                        Some(v) => format!("{} {} (plis)", runner::scoring_label(v.scoring), runner::score_pm(v.scoring, v.mean, v.std)),
+                        None => r.metrics.map_or("—".into(), |m| format!("{} {}", m.score_name(), fmt::num(m.score(), 3))),
+                    },
+                    r.metrics.map_or("—".into(), |m| {
+                        let (n, v) = m.second();
+                        format!("{n} {v}")
+                    }),
+                );
+            }
+        }
+        Some(s)
+    }
+
+    /// Le modèle affiché : entraînement, scores, recherche éventuelle et poids.
+    fn model_markdown(&self, m: &ModelOut) -> String {
+        let mut s = format!("- Variables : {}\n", m.features.join(", "));
         s += &format!("- Passes : {} (maximum {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
         s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
         s += &format!("- Modèle : {}\n", m.kind.title());
@@ -1372,6 +1738,30 @@ impl App {
         if let Some(e) = self.eval_out() {
             for (name, value) in e.metrics.all() {
                 s += &format!("- {name} (vérification) : {value}\n");
+            }
+        }
+        if let Some(search) = self.model_id().and_then(|id| self.result.as_deref()?.search(id)) {
+            let scoring = search.report.scoring;
+            s += &format!(
+                "\n## Recherche des meilleurs paramètres\n\n- Meilleurs réglages : {}\n- {}, moyenne sur {} plis : {}\n- Découpage : {}\n- Combinaisons évaluées : {} sur {}{}\n{}\n| Réglages | {} (moyenne ± écart-type) |\n|---|---|\n",
+                search.best_params(),
+                runner::scoring_label(scoring),
+                search.report.n_splits,
+                runner::score_text(scoring, search.report.best_score),
+                runner::split_text(search.report.split, search.report.n_splits),
+                search.report.candidates.len(),
+                search.report.n_candidates,
+                if search.report.stopped_early { " (recherche arrêtée avant la fin)" } else { "" },
+                search.refit_cut().map_or(String::new(), |s| format!("- {s}\n")),
+                runner::scoring_label(scoring),
+            );
+            for c in &search.ranked {
+                let score = match (c.score, &c.error) {
+                    (Some((mean, std)), _) => runner::score_pm(scoring, mean, std),
+                    (None, Some(e)) => format!("échec : {e}"),
+                    (None, None) => "—".into(),
+                };
+                s += &format!("| {}{} | {score} |\n", c.params, if c.best { " (retenu)" } else { "" });
             }
         }
         if let Some(n) = &m.neighbors {
@@ -1391,25 +1781,39 @@ impl App {
             }
             s += &format!("| (biais) | {} |\n", fmt::num(m.bias, 3));
         }
-        if !self.history.is_empty() {
-            s += "\n## Historique des exécutions\n\n| Essai | Vitesse d'apprentissage | Normalisation | Passes | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|\n";
-            for (i, r) in self.history.iter().enumerate() {
-                s += &format!(
-                    "| {} | {} | {} | {} | {} | {} |\n",
-                    i + 1,
-                    r.lr.map_or("—".into(), fmt::short),
-                    if r.normalized { "Oui" } else { "Non" },
-                    r.epochs,
-                    r.metrics.map_or("—".into(), |m| format!("{} {}", m.score_name(), fmt::num(m.score(), 3))),
-                    r.metrics.map_or("—".into(), |m| {
-                        let (n, v) = m.second();
-                        format!("{n} {v}")
-                    }),
-                );
-            }
-        }
-        Some(s)
+        s
     }
+}
+
+/// Section du rapport pour une « Validation croisée » : la moyenne, puis chaque pli.
+fn validation_markdown(v: &runner::ValidationOut) -> String {
+    let r = &v.report;
+    let classifier = v.model.is_classifier();
+    let mut s = format!(
+        "\n## Validation croisée · {}\n\n- Réglages : {}\n- {}, moyenne ± écart-type : {}\n- Découpage : {}\n- Temps de calcul : {}\n",
+        v.model.title(),
+        v.settings,
+        runner::scoring_label(r.scoring),
+        v.score(),
+        runner::split_text(r.split, r.n_splits),
+        fmt::duration_ms(v.duration),
+    );
+    if let Some(cut) = v.cut() {
+        s += &format!("- {cut}\n");
+    }
+    s += &format!(
+        "\n| Pli | Score | Lignes apprises | Lignes notées |{}\n|---|---|---|---|{}\n",
+        if classifier { " Part de 1 |" } else { "" },
+        if classifier { "---|" } else { "" },
+    );
+    for (i, fold) in r.folds.iter().enumerate() {
+        s += &format!("| {} | {} | {} | {} |", i + 1, runner::score_text(r.scoring, fold.score), fold.n_train, fold.n_test);
+        if let Some(share) = fold.positive_share {
+            s += &format!(" {} % |", fmt::num(share * 100.0, 1));
+        }
+        s += "\n";
+    }
+    s
 }
 
 fn save_file(name: &'static str, content: String) -> Task<Message> {
@@ -1437,3 +1841,818 @@ where
 }
 
 pub type El<'a> = Element<'a, Message>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml::pipelines::block::DATASET;
+
+    // ---------- text_is_encoded / ToggleFeature ----------
+
+    /// a numérique, ville et pays texte, y cible.
+    fn text_csv(name: &str) -> String {
+        let mut s = String::from("a,ville,pays,y\n");
+        for i in 0..12 {
+            let ville = ["Paris", "Lyon", "Nice"][i % 3];
+            let pays = ["France", "Italie"][i % 2];
+            s.push_str(&format!("{i},{ville},{pays},{}\n", 2 * i));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Une app avec la démo (« Charger CSV » → « Choisir la cible »), fichier chargé.
+    fn app(name: &str) -> App {
+        let path = text_csv(name);
+        let mut app = App::init();
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        app.graph = Graph::demo(path, "y".into());
+        app
+    }
+
+    fn load_id(app: &App) -> usize {
+        app.load_node().unwrap().id
+    }
+
+    /// Ajoute « Encoder le texte » entre « Charger CSV » et « Choisir la cible ».
+    fn wire_encoder(app: &mut App) -> usize {
+        let load = load_id(app);
+        let select = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select, DATASET).unwrap();
+        enc
+    }
+
+    fn excluded(app: &App) -> Vec<String> {
+        app.load_node().unwrap().params.excluded.clone()
+    }
+
+    #[test]
+    fn text_is_encoded_is_false_without_encoder() {
+        let app = app("forge_main_enc_none.csv");
+        assert!(!app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_ignores_an_unconnected_encoder() {
+        let mut app = app("forge_main_enc_loose.csv");
+        app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        assert!(!app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_is_true_when_wired_downstream() {
+        let mut app = app("forge_main_enc_wired.csv");
+        wire_encoder(&mut app);
+        assert!(app.text_is_encoded(load_id(&app)));
+    }
+
+    #[test]
+    fn text_is_encoded_is_per_load_block() {
+        let mut app = app("forge_main_enc_other.csv");
+        let load = load_id(&app);
+        let other = app.graph.add(BlockType::LoadCsv, Point::new(0.0, 0.0));
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        let select = app.graph.add(BlockType::SelectTarget, Point::new(0.0, 0.0));
+        app.graph.connect(other, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+        assert!(app.text_is_encoded(other));
+    }
+
+    #[test]
+    fn toggle_text_without_encoder_is_always_allowed() {
+        let mut app = app("forge_main_toggle_noenc.csv");
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["ville", "pays"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn toggle_last_numeric_without_encoder_is_refused() {
+        // sans encodeur, les colonnes de texte ne comptent pas : « a » est la seule variable
+        let mut app = app("forge_main_toggle_last.csv");
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn toggle_numeric_with_encoder_counts_text_columns() {
+        let mut app = app("forge_main_toggle_enc.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn toggle_with_encoder_keeps_at_least_one_variable() {
+        let mut app = app("forge_main_toggle_guard.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        assert_eq!(excluded(&app), ["a", "ville"]);
+        // « pays » est la dernière variable
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["a", "ville"]);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn toggle_twice_does_not_duplicate_the_exclusion() {
+        let mut app = app("forge_main_toggle_dup.csv");
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        assert_eq!(excluded(&app), ["ville"]);
+
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["ville", "pays"]);
+    }
+
+    #[test]
+    fn toggle_text_back_on_removes_the_exclusion() {
+        let mut app = app("forge_main_toggle_on.csv");
+        wire_encoder(&mut app);
+        let _ = app.update(Message::ToggleFeature("ville".into(), false));
+        let _ = app.update(Message::ToggleFeature("ville".into(), true));
+        assert!(excluded(&app).is_empty());
+    }
+
+    #[test]
+    fn text_columns_for_counts_distinct_values_after_exclusion() {
+        let mut app = app("forge_main_text_for.csv");
+        let enc = wire_encoder(&mut app);
+        assert_eq!(app.text_columns_for(enc), [("ville".to_string(), 3), ("pays".to_string(), 2)]);
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(app.text_columns_for(enc), [("ville".to_string(), 3)]);
+    }
+
+    // ---------- encodeur à moitié branché, plusieurs cibles ----------
+
+    #[test]
+    fn half_wired_encoder_does_not_count() {
+        // Charger → Encoder, mais « Choisir la cible » reste relié directement au fichier
+        let mut app = app("forge_main_half_wired.csv");
+        let load = load_id(&app);
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+
+        // les colonnes de texte ne comptent pas : « a » reste la dernière variable
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn text_is_encoded_requires_every_target_to_go_through_an_encoder() {
+        let mut app = app("forge_main_two_selects.csv");
+        let load = load_id(&app);
+        // la démo garde Charger → Choisir la cible ; on ajoute Charger → Encoder → 2e cible
+        let enc = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        let select2 = app.graph.add(BlockType::SelectTarget, Point::new(0.0, 0.0));
+        app.graph.node_mut(select2).unwrap().params.target = "y".into();
+        app.graph.connect(load, DATASET, enc, DATASET).unwrap();
+        app.graph.connect(enc, DATASET, select2, DATASET).unwrap();
+        assert!(!app.text_is_encoded(load));
+
+        // la première cible passe aussi par un encodeur : maintenant oui
+        let select1 = app.graph.first(|k| k == BlockType::SelectTarget).unwrap();
+        let enc1 = app.graph.add(BlockType::OneHotEncode, Point::new(0.0, 0.0));
+        app.graph.connect(load, DATASET, enc1, DATASET).unwrap();
+        app.graph.connect(enc1, DATASET, select1, DATASET).unwrap();
+        assert!(app.text_is_encoded(load));
+    }
+
+    // ---------- colonnes de texte qui ne produisent rien ----------
+
+    /// Écrit `content` dans un fichier temporaire, charge la démo dessus, branche l'encodeur.
+    fn encoded_app(name: &str, content: &str, target: &str) -> App {
+        let path = std::env::temp_dir().join(name).to_string_lossy().to_string();
+        std::fs::write(&path, content).unwrap();
+        let mut app = App::init();
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        app.graph = Graph::demo(path, target.into());
+        wire_encoder(&mut app);
+        app
+    }
+
+    fn rows(n: usize, line: impl Fn(usize) -> String) -> String {
+        (0..n).map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn constant_text_column_does_not_count_as_a_variable() {
+        let content = format!("a,pays,y\n{}", rows(12, |i| format!("{i},France,{}", 2 * i)));
+        let mut app = encoded_app("forge_main_const_text.csv", &content, "y");
+        assert!(app.text_is_encoded(load_id(&app)));
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        // la colonne constante elle-même peut toujours être retirée
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("pays".into(), false));
+        assert_eq!(excluded(&app), ["pays"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn too_many_categories_column_does_not_count_as_a_variable() {
+        let content = format!("a,id,y\n{}", rows(60, |i| format!("{i},id{i},{}", 2 * i)));
+        let mut app = encoded_app("forge_main_many_text.csv", &content, "y");
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("id".into(), false));
+        assert_eq!(excluded(&app), ["id"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn all_empty_text_column_does_not_count_as_a_variable() {
+        // un fichier ne peut pas donner une colonne texte vide (elle serait numérique) :
+        // on remplace le dataset chargé
+        let content = format!("a,y\n{}", rows(3, |i| format!("{i},{}", 2 * i)));
+        let mut app = encoded_app("forge_main_empty_text.csv", &content, "y");
+        let path = app.load_node().unwrap().params.path.clone();
+        app.datasets.get_mut(&path).unwrap().dataset = Dataset::with_text_columns(
+            vec!["a".into(), "y".into()],
+            vec![vec![0.0, 0.0], vec![1.0, 2.0], vec![2.0, 4.0]],
+            vec![ml::input_treat::dataset::TextColumn::new("vide".into(), vec![String::new(); 3])],
+        )
+        .unwrap();
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert!(excluded(&app).is_empty());
+        assert!(app.notice.is_some());
+
+        app.notice = None;
+        let _ = app.update(Message::ToggleFeature("vide".into(), false));
+        assert_eq!(excluded(&app), ["vide"]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn text_target_does_not_count_as_a_variable() {
+        // cible = « ville » (texte) : features numériques a et y, ville ne compte pas
+        let content = format!(
+            "a,ville,y\n{}",
+            rows(12, |i| format!("{i},{},{}", ["Paris", "Lyon", "Nice"][i % 3], 2 * i))
+        );
+        let mut app = encoded_app("forge_main_text_target.csv", &content, "ville");
+        assert!(app.text_is_encoded(load_id(&app)));
+
+        let _ = app.update(Message::ToggleFeature("a".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        // « y » est la dernière variable : la cible texte ne la remplace pas
+        let _ = app.update(Message::ToggleFeature("y".into(), false));
+        assert_eq!(excluded(&app), ["a"]);
+        assert!(app.notice.is_some());
+    }
+
+    // ---------- optimiser les paramètres : saisie ----------
+
+    /// La démo avec « Optimiser les paramètres » à la place du modèle, bloc sélectionné.
+    fn search_app(path: String, model: SearchModel) -> (App, usize) {
+        let mut app = App::init();
+        app.graph = Graph::demo(path, "y".into());
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        let n = app.graph.node_mut(id).unwrap();
+        n.kind = BlockType::GridSearch;
+        n.params = graph::Params::for_kind(BlockType::GridSearch).with_preset(model, Preset::Quick);
+        n.params.n_splits = 3;
+        send(&mut app, Message::Select(Some(id)));
+        (app, id)
+    }
+
+    fn send(app: &mut App, message: Message) {
+        let _ = app.update(message);
+    }
+
+    fn params(app: &App, id: usize) -> graph::Params {
+        app.graph.node(id).unwrap().params.clone()
+    }
+
+    #[test]
+    fn invalid_lists_are_rejected_and_leave_the_params_untouched() {
+        type Field = fn(String) -> Message;
+        let cases: Vec<(SearchModel, Field, Vec<&str>)> = vec![
+            (SearchModel::Ridge, Message::DraftGridLr, vec!["", " ; ", "0", "-0,1 ; 0,1", "abc", "0,01 ; NaN", "inf", "0,5"]),
+            (SearchModel::Ridge, Message::DraftGridEpochs, vec!["", "0 ; 10", "1,5 ; 2", "-5", "1 000 ; 2"]),
+            (SearchModel::Ridge, Message::DraftGridAlpha, vec!["", "-1", "0 ; x"]),
+            (SearchModel::Logistic, Message::DraftGridLr, vec!["", "0"]),
+            (SearchModel::Logistic, Message::DraftGridEpochs, vec!["", "0"]),
+            (SearchModel::Knn, Message::DraftGridK, vec!["", "0", "1 ; 2,5", "-3", "trois"]),
+        ];
+        for (model, field, texts) in cases {
+            for text in texts {
+                let (mut app, id) = search_app(String::new(), model);
+                let before = params(&app, id);
+                // un autre réglage valable de la même saisie ne doit pas passer non plus
+                send(&mut app, Message::DraftSplits(7));
+                send(&mut app, field(text.into()));
+                send(&mut app, Message::ApplyDraft);
+                assert_eq!(params(&app, id), before, "{model:?} « {text} »");
+                assert!(app.draft.error.is_some(), "{model:?} « {text} »");
+                assert!(!app.unsaved && !app.dirty, "{model:?} « {text} »");
+
+                // la valeur corrigée passe, et l'erreur disparaît
+                send(&mut app, field("2 ; 3".into()));
+                send(&mut app, Message::ApplyDraft);
+                assert_eq!(app.draft.error, None);
+                assert_eq!(params(&app, id).n_splits, 7);
+                assert!(app.unsaved);
+            }
+        }
+    }
+
+    #[test]
+    fn list_errors_are_explained_in_french() {
+        let d = Draft { grid_lr: "0 ; 1".into(), grid_alpha: "-1".into(), grid_k: "0".into(), ..Draft::default() };
+        let g = d.grid();
+        assert_eq!(g.lr, Err("« 0 » : la vitesse doit être supérieure à 0.".into()));
+        assert_eq!(g.epochs, Err("Indiquez au moins une valeur.".into()));
+        assert_eq!(g.alpha, Err("« -1 » : la pénalité doit être positive ou nulle.".into()));
+        assert_eq!(g.k, Err("« 0 » : il faut au moins 1 voisin.".into()));
+        assert!(SearchModel::ALL.iter().all(|m| g.combinations(*m).is_none()));
+    }
+
+    #[test]
+    fn applying_one_model_keeps_the_lists_of_the_others() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        send(&mut app, Message::DraftGridLr("0,02 ; 0,03".into()));
+        send(&mut app, Message::DraftGridEpochs("40 ; 50".into()));
+        send(&mut app, Message::DraftGridAlpha("0,7 ;".into()));
+        send(&mut app, Message::ApplyDraft);
+
+        // passage aux voisins : les listes de la ridge restent dans les réglages
+        send(&mut app, Message::DraftSearchModel(SearchModel::Knn));
+        send(&mut app, Message::DraftGridK("2 ; 4".into()));
+        // une liste inutile à ce modèle, même illisible, ne bloque pas
+        send(&mut app, Message::DraftGridLr("abc".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.draft.error, None);
+        let p = params(&app, id);
+        assert_eq!(p.search_model, SearchModel::Knn);
+        assert_eq!(p.grid_k, vec![2, 4]);
+        assert_eq!(p.grid_lr, vec![0.02, 0.03]);
+        assert_eq!(p.grid_epochs, vec![40, 50]);
+        assert_eq!(p.grid_alpha, vec![0.7]);
+        assert_eq!(p.combinations(), 2);
+
+        // la logistique ne touche ni la pénalité ni les voisins
+        send(&mut app, Message::DraftSearchModel(SearchModel::Logistic));
+        send(&mut app, Message::DraftGridLr("0.3".into()));
+        send(&mut app, Message::ApplyDraft);
+        let p = params(&app, id);
+        assert_eq!(p.grid_lr, vec![0.3]);
+        assert_eq!(p.grid_alpha, vec![0.7]);
+        assert_eq!(p.grid_k, vec![2, 4]);
+    }
+
+    #[test]
+    fn switching_the_model_resets_the_values_and_an_unfitting_score() {
+        let (mut app, _) = search_app(String::new(), SearchModel::Ridge);
+        send(&mut app, Message::DraftGridLr("0.9".into()));
+        send(&mut app, Message::DraftScoring(ScoreChoice::Mae));
+        // re-choisir le même modèle ne perd pas la saisie
+        send(&mut app, Message::DraftSearchModel(SearchModel::Ridge));
+        assert_eq!(app.draft.grid_lr, "0.9");
+        assert_eq!(app.draft.scoring, ScoreChoice::Mae);
+
+        // MAE n'a pas de sens pour un oui / non
+        send(&mut app, Message::DraftSearchModel(SearchModel::Logistic));
+        let (lr, epochs, ..) = Preset::Standard.values(SearchModel::Logistic);
+        assert_eq!(app.draft.grid().lr, Ok(lr));
+        assert_eq!(app.draft.grid().epochs, Ok(epochs));
+        assert_eq!(app.draft.scoring, ScoreChoice::Auto);
+
+        // F1 convient aux deux classifieurs, pas à la ridge
+        send(&mut app, Message::DraftScoring(ScoreChoice::F1));
+        send(&mut app, Message::DraftSearchModel(SearchModel::Knn));
+        assert_eq!(app.draft.scoring, ScoreChoice::F1);
+        send(&mut app, Message::DraftSearchModel(SearchModel::Ridge));
+        assert_eq!(app.draft.scoring, ScoreChoice::Auto);
+    }
+
+    #[test]
+    fn a_score_of_the_other_task_is_not_applied() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        let before = params(&app, id);
+        send(&mut app, Message::DraftScoring(ScoreChoice::Precision));
+        send(&mut app, Message::ApplyDraft);
+        assert!(app.draft.error.is_some());
+        assert_eq!(params(&app, id), before);
+    }
+
+    #[test]
+    fn splits_are_clamped_between_2_and_10() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        for (asked, kept) in [(0, 2), (1, 2), (2, 2), (6, 6), (10, 10), (11, 10), (999, 10)] {
+            send(&mut app, Message::DraftSplits(asked));
+            assert_eq!(app.draft.n_splits, kept);
+            // même sans passer par le curseur (projet modifié à la main)
+            app.draft.n_splits = asked;
+            send(&mut app, Message::ApplyDraft);
+            assert_eq!(params(&app, id).n_splits, kept);
+        }
+    }
+
+    #[test]
+    fn reopening_and_applying_an_unchanged_draft_changes_nothing() {
+        for (model, scoring) in [
+            (SearchModel::Ridge, ScoreChoice::Rmse),
+            (SearchModel::Logistic, ScoreChoice::F1),
+            (SearchModel::Knn, ScoreChoice::Recall),
+        ] {
+            let (mut app, id) = search_app(String::new(), model);
+            let p = &mut app.graph.node_mut(id).unwrap().params;
+            p.grid_lr = vec![1.5e-6, 0.12345678, 1234.5678, 1.0 / 3.0];
+            p.grid_epochs = vec![1, 12_345, 1_000_000];
+            p.grid_alpha = vec![0.0, 1.5e-7, 0.1];
+            p.grid_k = vec![1, 1_001];
+            p.n_splits = 4;
+            p.scoring = scoring;
+            let before = params(&app, id);
+            for _ in 0..2 {
+                send(&mut app, Message::Select(None));
+                send(&mut app, Message::Select(Some(id)));
+                send(&mut app, Message::ApplyDraft);
+                assert_eq!(app.draft.error, None);
+                assert_eq!(params(&app, id), before, "{model:?}");
+            }
+            assert!(!app.dirty && !app.unsaved, "{model:?} : rien n'a changé");
+        }
+    }
+
+    #[test]
+    fn a_single_decimal_value_survives_a_reopened_draft() {
+        // une seule pénalité, 1,5 : rouvrir puis appliquer sans rien changer
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        app.graph.node_mut(id).unwrap().params.grid_alpha = vec![1.5];
+        let before = params(&app, id);
+        send(&mut app, Message::Select(Some(id)));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.draft.error, None);
+        assert_eq!(params(&app, id), before);
+    }
+
+    #[test]
+    fn presets_fill_valid_lists_for_every_model() {
+        for model in SearchModel::ALL {
+            for preset in Preset::ALL {
+                let (mut app, id) = search_app(String::new(), model);
+                send(&mut app, Message::DraftPreset(preset));
+                send(&mut app, Message::ApplyDraft);
+                assert_eq!(app.draft.error, None, "{model:?} {preset:?}");
+                let expected = graph::Params::default().with_preset(model, preset);
+                assert_eq!(params(&app, id).search_space(), expected.search_space(), "{model:?} {preset:?}");
+            }
+        }
+    }
+
+    // ---------- optimiser les paramètres : exécution et export ----------
+
+    #[test]
+    fn stop_and_cancel_buttons_release_the_pause() {
+        let (mut app, _) = search_app(String::new(), SearchModel::Ridge);
+        let controls = Arc::new(Controls::default());
+        app.controls = Some(controls.clone());
+        send(&mut app, Message::TogglePause);
+        assert!(app.paused && controls.paused.load(Ordering::Relaxed));
+        send(&mut app, Message::StopTraining);
+        assert!(!app.paused && !controls.paused.load(Ordering::Relaxed));
+        assert!(controls.stop.load(Ordering::Relaxed) && !controls.cancel.load(Ordering::Relaxed));
+        send(&mut app, Message::CancelAll);
+        assert!(controls.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_double_click_on_stop_does_not_reach_the_next_training() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        let controls = Arc::new(Controls::default());
+        app.controls = Some(controls.clone());
+        let stopped = || controls.stop.swap(false, Ordering::Relaxed);
+
+        send(&mut app, Message::StopTraining);
+        assert!(app.stop_requested && stopped());
+        // l'arrêt est en attente : un second clic ne fait rien
+        send(&mut app, Message::StopTraining);
+        assert!(!stopped());
+        // le ré-entraînement commence ; la fin du double-clic est encore ignorée
+        send(&mut app, Message::Run(RunEvent::Progress { node: id, done: 12, total: 12 }));
+        assert!(!app.stop_requested);
+        send(&mut app, Message::StopTraining);
+        assert!(!stopped());
+        // plus tard, « Arrêter » vaut pour le ré-entraînement
+        app.stop_done_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+        send(&mut app, Message::StopTraining);
+        assert!(stopped());
+    }
+
+    #[test]
+    fn history_and_json_keep_the_settings_found_by_the_search() {
+        let mut s = String::from("a,y\n");
+        for i in 0..30 {
+            s.push_str(&format!("{i},{}\n", 3 * i + 1));
+        }
+        let path = std::env::temp_dir().join("forge_studio_search_history.csv");
+        std::fs::write(&path, s).unwrap();
+        let path = path.to_string_lossy().to_string();
+        let (mut app, id) = search_app(path.clone(), SearchModel::Ridge);
+        app.datasets.insert(path.clone(), DataInfo::load(&path).unwrap());
+        // ce que `start_run` prépare, puis le vrai résultat du moteur
+        app.pending_records = vec![RunRecord {
+            run: 1,
+            node: id,
+            model: "?",
+            searched: None,
+            stop: None,
+            lr: None,
+            normalized: true,
+            epochs: 0,
+            metrics: None,
+            validation: None,
+        }];
+        let (tx, mut rx) = mpsc::unbounded();
+        runner::run(app.graph.clone(), Arc::default(), tx);
+        while let Ok(ev) = rx.try_recv() {
+            send(&mut app, Message::Run(ev));
+        }
+
+        assert_eq!(app.error, None);
+        let rec = app.history.last().unwrap();
+        assert_eq!(rec.model, BlockType::RidgeRegression.title());
+        let best = app.result.as_deref().unwrap().search(id).unwrap().best_params();
+        assert_eq!(rec.searched.as_deref(), Some(best.as_str()));
+        assert!(rec.lr.is_some() && rec.epochs > 0);
+        assert!(app.report_markdown().unwrap().contains(&format!("(optimisé : {best})")));
+        let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
+        assert!(json["search"]["best_params"]["lr"].is_number(), "{json}");
+        assert_eq!(json["search"]["n_splits"], 3);
+        // le bloc change de modèle après coup : le résultat reste celui d'une ridge
+        app.graph.node_mut(id).unwrap().params.search_model = SearchModel::Knn;
+        assert!(views::model_label(&app, id).starts_with(BlockType::RidgeRegression.title()));
+    }
+
+    #[test]
+    fn progress_is_shown_in_the_journal() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Ridge);
+        send(&mut app, Message::Run(RunEvent::Started(id)));
+        send(&mut app, Message::Run(RunEvent::Progress { node: id, done: 4, total: 12 }));
+        assert_eq!(app.search_progress.get(&id), Some(&(4, 12)));
+        assert_eq!(app.journal.last().unwrap().status, "entraînement 5 / 12");
+        send(&mut app, Message::Run(RunEvent::Progress { node: id, done: 12, total: 12 }));
+        assert_eq!(app.journal.last().unwrap().status, "ré-entraînement du meilleur");
+        send(&mut app, Message::Run(RunEvent::Finished(id)));
+        assert_eq!(app.journal.last().unwrap().status, "terminé");
+    }
+
+    /// 40 lignes, y = 3a - 2b + 5.
+    fn line_csv(name: &str) -> String {
+        let mut s = String::from("a,b,y\n");
+        for i in 0..40 {
+            s.push_str(&format!("{i},{},{}\n", i % 7, 3 * i - 2 * (i % 7) + 5));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Exécute le graphe de l'app jusqu'au bout ; « Arrêter » quand `done` vaut `stop_at`.
+    fn run_app(app: &mut App, stop_at: Option<usize>) {
+        let controls = Arc::new(Controls::default());
+        let (tx, mut rx) = mpsc::unbounded();
+        let worker = std::thread::spawn({
+            let (graph, controls) = (app.graph.clone(), controls.clone());
+            move || runner::run(graph, controls, tx)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while app.result.is_none() {
+            assert!(std::time::Instant::now() < deadline, "exécution bloquée");
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if matches!(ev, RunEvent::Progress { done, .. } if Some(done) == stop_at) {
+                        controls.request_stop();
+                    }
+                    send(app, Message::Run(ev));
+                    assert_eq!(app.error, None);
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+        worker.join().unwrap();
+    }
+
+    /// Lignes du tableau « Réglages » du rapport.
+    fn search_rows(md: &str) -> Vec<&str> {
+        let section = md.split("## Recherche des meilleurs paramètres").nth(1).expect("section de recherche attendue");
+        let section = section.split("\n## ").next().unwrap();
+        section.lines().skip_while(|l| !l.starts_with("|---")).skip(1).filter(|l| l.starts_with('|')).collect()
+    }
+
+    #[test]
+    fn markdown_report_lists_the_search_candidates_best_first() {
+        let (mut app, id) = search_app(line_csv("forge_main_md_search.csv"), SearchModel::Ridge);
+        let p = &mut app.graph.node_mut(id).unwrap().params;
+        // la première vitesse diverge
+        p.grid_lr = vec![1000.0, 0.05, 0.001];
+        p.grid_epochs = vec![300];
+        p.grid_alpha = vec![0.0];
+        p.scoring = ScoreChoice::Mae;
+        run_app(&mut app, None);
+
+        let md = app.report_markdown().unwrap();
+        assert!(md.contains("- Modèle : Régression ridge\n"), "{md}");
+        assert!(md.contains("- Meilleurs réglages : vitesse 0,05 · passes 300 · pénalité 0\n"), "{md}");
+        assert!(md.contains("- Combinaisons évaluées : 3 sur 3\n"), "{md}");
+        assert!(!md.contains("arrêtée"), "{md}");
+        let rows = search_rows(&md);
+        assert_eq!(rows.len(), 3, "{md}");
+        assert!(rows[0].starts_with("| vitesse 0,05 · passes 300 · pénalité 0 (retenu) | "), "{}", rows[0]);
+        assert!(rows[0].contains(" ± ") && !rows[0].contains('%'), "{}", rows[0]);
+        assert!(rows[1].contains("vitesse 0,001"), "{}", rows[1]);
+        assert!(rows[2].contains("échec : l'apprentissage a divergé"), "{}", rows[2]);
+        assert_eq!(md.matches("(retenu)").count(), 1);
+        // chaque ligne a bien deux cellules
+        assert!(rows.iter().all(|r| r.matches('|').count() == 3), "{md}");
+        assert!(md.contains("## Poids appris\n") && md.contains("| a | "), "{md}");
+        // l'export JSON décrit le modèle retenu, pas le bloc de recherche
+        let json: serde_json::Value = serde_json::from_str(&app.model_json().unwrap()).unwrap();
+        assert_eq!(json["model"], "ridge_regression");
+    }
+
+    #[test]
+    fn markdown_report_says_when_the_search_was_stopped() {
+        let (mut app, id) = search_app(line_csv("forge_main_md_search_stop.csv"), SearchModel::Ridge);
+        let p = &mut app.graph.node_mut(id).unwrap().params;
+        // 60 réglages x 3 plis : l'arrêt après le 1er arrive largement avant la fin
+        p.grid_lr = (1..=60).map(|i| i as f32 / 1000.0).collect();
+        p.grid_epochs = vec![2_000];
+        p.grid_alpha = vec![0.0];
+        run_app(&mut app, Some(3));
+
+        let md = app.report_markdown().unwrap();
+        let done = app.result.as_ref().unwrap().search(id).unwrap().report.candidates.len();
+        assert!((1..60).contains(&done), "{done}");
+        assert!(md.contains(&format!("- Combinaisons évaluées : {done} sur 60 (recherche arrêtée avant la fin)\n")), "{md}");
+        assert_eq!(search_rows(&md).len(), done);
+    }
+
+    #[test]
+    fn markdown_report_without_a_search_has_no_search_section() {
+        let (mut app, id) = search_app(line_csv("forge_main_md_plain.csv"), SearchModel::Ridge);
+        let n = app.graph.node_mut(id).unwrap();
+        n.kind = BlockType::RidgeRegression;
+        n.params.epochs = 50;
+        run_app(&mut app, None);
+        assert!(!app.report_markdown().unwrap().contains("Recherche"));
+    }
+
+    // ---------- validation croisée ----------
+
+    /// Seul point d'arrivée : « Validation croisée », ni modèle ni « Évaluer ». Bloc sélectionné.
+    fn validation_app(path: String) -> (App, usize) {
+        let mut app = App::init();
+        app.graph = Graph::demo(path, "y".into());
+        for kind in [BlockType::MultipleRegression, BlockType::Evaluate, BlockType::TrainTestSplit] {
+            let id = app.graph.first(|k| k == kind).unwrap();
+            app.graph.remove(id);
+        }
+        let cv = app.graph.add(BlockType::CrossValidate, Point::ORIGIN);
+        let norm = app.graph.first(|k| k == BlockType::Normalisation).unwrap();
+        let select = app.target_node().unwrap().id;
+        app.graph.connect(norm, "x", cv, "x").unwrap();
+        app.graph.connect(select, "y", cv, "y").unwrap();
+        send(&mut app, Message::Select(Some(cv)));
+        (app, cv)
+    }
+
+    /// Lance comme le bouton « Entraîner » (historique compris), moteur sur ce thread.
+    fn launch_sync(app: &mut App) {
+        let _ = app.launch();
+        assert!(app.is_running(), "{:?}", app.notice);
+        let (tx, mut rx) = mpsc::unbounded();
+        runner::run(app.graph.clone(), Arc::default(), tx);
+        while let Ok(ev) = rx.try_recv() {
+            send(app, Message::Run(ev));
+        }
+        assert_eq!(app.error, None);
+    }
+
+    #[test]
+    fn a_graph_ending_on_a_cross_validation_runs_and_is_reported() {
+        let (mut app, cv) = validation_app(line_csv("forge_main_cv_alone.csv"));
+        assert!(app.issues().is_empty(), "{:?}", app.issues());
+        send(&mut app, Message::DraftScoring(ScoreChoice::Mae));
+        send(&mut app, Message::ApplyDraft);
+        launch_sync(&mut app);
+
+        assert!(app.model_out().is_none() && app.eval_out().is_none());
+        let score = app.validations()[0].1.score();
+        let rec = app.history.last().unwrap();
+        assert_eq!((rec.run, rec.node, rec.model), (1, cv, BlockType::RidgeRegression.title()));
+        assert_eq!(rec.validation.as_ref().unwrap().folds.len(), 5);
+        assert!(rec.metrics.is_none());
+
+        let md = app.report_markdown().unwrap();
+        assert!(md.contains("## Validation croisée · Régression ridge\n"), "{md}");
+        assert!(md.contains(&format!("- Écart moyen (MAE), moyenne ± écart-type : {score}\n")), "{md}");
+        assert!(md.contains("- Découpage : 5 plis k-fold\n") && md.contains("- Variables : a, b\n"), "{md}");
+        assert!(md.contains("| 5 | ") && md.contains(" | 32 | 8 |\n"), "{md}");
+        assert!(md.contains("(validation croisée, 5 plis sur 5)"), "{md}");
+        assert!(!md.contains("Poids appris"), "{md}");
+        // les vues se construisent sans modèle
+        app.page = Page::Resultats;
+        let _ = views::view(&app);
+        app.page = Page::Editeur;
+        let _ = views::view(&app);
+    }
+
+    #[test]
+    fn a_cross_validation_can_sit_next_to_an_evaluated_model() {
+        let mut app = App::init();
+        app.graph = Graph::demo(line_csv("forge_main_cv_both.csv"), "y".into());
+        let model = app.graph.first(BlockType::is_model).unwrap();
+        app.graph.node_mut(model).unwrap().params.epochs = 200;
+        let split = app.graph.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        let cv = app.graph.add(BlockType::CrossValidate, Point::ORIGIN);
+        app.graph.connect(split, "x_train", cv, "x").unwrap();
+        app.graph.connect(split, "y_train", cv, "y").unwrap();
+        launch_sync(&mut app);
+
+        assert_eq!(app.model_id(), Some(model));
+        assert!(app.eval_out().is_some());
+        assert_eq!(app.compared().len(), 1);
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.history.iter().filter(|r| r.validation.is_some()).count(), 1);
+        let md = app.report_markdown().unwrap();
+        assert!(md.contains("## Poids appris\n") && md.contains("## Validation croisée · "), "{md}");
+        app.page = Page::Resultats;
+        let _ = views::view(&app);
+    }
+
+    #[test]
+    fn cross_validation_settings_are_applied_or_refused_as_a_whole() {
+        let (mut app, cv) = validation_app(String::new());
+        send(&mut app, Message::DraftSearchModel(SearchModel::Logistic));
+        // valeurs de départ du bloc modèle correspondant
+        assert_eq!(app.draft.lr, "0,1");
+        send(&mut app, Message::DraftSplit(SplitChoice::Stratified));
+        send(&mut app, Message::DraftSplits(4));
+        send(&mut app, Message::DraftEpochs("250".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.draft.error, None);
+        let p = params(&app, cv);
+        assert_eq!((p.search_model, p.split, p.n_splits, p.epochs), (SearchModel::Logistic, SplitChoice::Stratified, 4, 250));
+
+        // une valeur illisible : rien ne change, pas même les plis
+        send(&mut app, Message::DraftSplits(8));
+        send(&mut app, Message::DraftLr("abc".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert!(app.draft.error.is_some());
+        assert_eq!(params(&app, cv), p);
+    }
+
+    #[test]
+    fn switching_to_a_regression_resets_a_stratified_split() {
+        let (mut search, _) = search_app(String::new(), SearchModel::Knn);
+        let (mut validation, _) = validation_app(String::new());
+        send(&mut validation, Message::DraftSearchModel(SearchModel::Knn));
+        for app in [&mut search, &mut validation] {
+            send(app, Message::DraftSplit(SplitChoice::Stratified));
+            send(app, Message::DraftSearchModel(SearchModel::Logistic));
+            assert_eq!(app.draft.split, SplitChoice::Stratified);
+            send(app, Message::DraftSearchModel(SearchModel::Ridge));
+            assert_eq!(app.draft.split, SplitChoice::Auto);
+            // forcé malgré tout : refusé
+            send(app, Message::DraftSplit(SplitChoice::Stratified));
+            send(app, Message::ApplyDraft);
+            assert!(app.draft.error.is_some());
+        }
+    }
+
+    #[test]
+    fn the_fold_in_progress_is_shown_in_the_journal() {
+        let (mut app, cv) = validation_app(String::new());
+        send(&mut app, Message::Run(RunEvent::Started(cv)));
+        send(&mut app, Message::Run(RunEvent::Progress { node: cv, done: 2, total: 5 }));
+        assert_eq!(app.fold_progress(cv).as_deref(), Some("pli 3 / 5"));
+        assert_eq!(app.journal.last().unwrap().status, "pli 3 / 5");
+        // les vues pendant l'exécution, sans aucun modèle dans le graphe
+        app.controls = Some(Arc::default());
+        app.run_panel = true;
+        let _ = views::view(&app);
+    }
+}

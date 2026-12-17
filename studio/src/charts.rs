@@ -45,6 +45,17 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
             });
             frame.stroke(&path, s);
         }
+        BlockType::OneHotEncode => {
+            // une ligne de quatre cases vides, une seule allumée : le « 1 » parmi les « 0 »
+            for (i, x) in [-6.75, -3.25, 0.25, 3.75].into_iter().enumerate() {
+                let cell = Path::rounded_rectangle(p(x, -1.5), Size::new(3.0 * k, 3.0 * k), border::Radius::from(0.8 * k));
+                if i == 2 {
+                    frame.fill(&cell, color);
+                } else {
+                    frame.stroke(&cell, s);
+                }
+            }
+        }
         BlockType::Impute => {
             // grille de 2 × 2 cases : trois pleines, la quatrième en train d'être remplie
             for (x, y) in [(-3.0, -3.0), (3.0, -3.0), (-3.0, 3.0)] {
@@ -92,6 +103,28 @@ pub fn draw_icon(frame: &mut Frame, kind: BlockType, c: Point, side: f32, active
             }
             for (x, y) in [(-6.5, 4.5), (6.3, 5.0), (5.5, -5.5)] {
                 frame.stroke(&Path::circle(p(x, y), 1.1 * k), near);
+            }
+        }
+        BlockType::GridSearch => {
+            // grille de 3 × 3 réglages essayés, le meilleur allumé
+            for (i, y) in [-6.0, -1.5, 3.0].into_iter().enumerate() {
+                for (j, x) in [-6.0, -1.5, 3.0].into_iter().enumerate() {
+                    let cell = Path::rounded_rectangle(p(x, y), Size::new(3.0 * k, 3.0 * k), border::Radius::from(0.8 * k));
+                    if (i, j) == (0, 2) {
+                        frame.fill(&cell, color);
+                    } else {
+                        frame.stroke(&cell, Stroke::default().with_color(color).with_width(1.1 * k));
+                    }
+                }
+            }
+        }
+        BlockType::CrossValidate => {
+            // une barre de lignes par pli, la part mise de côté se décale de l'une à l'autre
+            for (i, y) in [-6.0, -1.5, 3.0].into_iter().enumerate() {
+                let bar = Path::rounded_rectangle(p(-6.5, y), Size::new(13.0 * k, 3.0 * k), border::Radius::from(1.0 * k));
+                frame.stroke(&bar, Stroke::default().with_color(color).with_width(1.1 * k));
+                let side = p(-6.5 + i as f32 * 4.33, y);
+                frame.fill(&Path::rounded_rectangle(side, Size::new(4.33 * k, 3.0 * k), border::Radius::from(1.0 * k)), color);
             }
         }
         BlockType::Evaluate => {
