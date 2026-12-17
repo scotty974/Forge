@@ -21,6 +21,13 @@ pub trait Model {
     }
 
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError>;
+
+    /// Classification : probabilité de la classe 1 pour chaque ligne, sur laquelle
+    /// `predict` applique son seuil. `None` si le modèle n'en donne pas.
+    fn predict_proba(&self, _x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
+        Ok(None)
+    }
+
     fn name(&self) -> &'static str;
     fn loss_history(&self) -> &[f32] {
         &[]

@@ -20,6 +20,28 @@ impl KNearestNeighbors {
             y: Vec::new(),
         }
     }
+
+    // Nombre de voisins de classe 1 parmi les k plus proches, pour chaque ligne
+    fn votes(&self, x: &[Vec<f32>]) -> Result<Vec<usize>, ForgeError> {
+        if self.x.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        x.iter()
+            .map(|item| {
+                if item.len() != self.x[0].len() {
+                    return Err(ForgeError::LengthMismatch {
+                        context: "KNearestNeighbors::predict",
+                        left: item.len(),
+                        right: self.x[0].len(),
+                    });
+                }
+                let mut distances: Vec<(f32, f32)> =
+                    self.x.iter().zip(&self.y).map(|(xi, &yi)| (euclidian_distance(item, xi), yi)).collect();
+                distances.sort_by(|a, b| a.0.total_cmp(&b.0));
+                Ok(distances.iter().take(self.k).filter(|(_, class)| *class == 1.0).count())
+            })
+            .collect()
+    }
 }
 
 impl Model for KNearestNeighbors {
@@ -58,33 +80,14 @@ impl Model for KNearestNeighbors {
     }
 
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
-        let mut result: Vec<f32> = Vec::new();
-        if self.x.is_empty() {
-            return Err(ForgeError::NotFitted);
-        }
-        for item in x {
+        let votes = self.votes(x)?;
+        Ok(votes.into_iter().map(|ones| if ones * 2 > self.k { 1.0 } else { 0.0 }).collect())
+    }
 
-            if item.len() != self.x[0].len(){
-                return Err(ForgeError::LengthMismatch { context: "KNearestNeighbors::predict", left: item.len(), right: self.x[0].len() })
-            }
-            let mut distances: Vec<(f32, f32)> = self
-                .x
-                .iter()
-                .zip(&self.y)
-                .map(|(xi, &yi)| (euclidian_distance(item, xi), yi))
-                .collect();
-
-            distances.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let ones = distances
-                .iter()
-                .take(self.k)
-                .filter(|(_, class)| *class == 1.0)
-                .count();
-
-            let pred = if ones * 2 > self.k { 1.0 } else { 0.0 };
-            result.push(pred);
-        }
-        Ok(result)
+    /// Part de voisins de classe 1 : seulement k + 1 valeurs possibles.
+    fn predict_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
+        let votes = self.votes(x)?;
+        Ok(Some(votes.into_iter().map(|ones| ones as f32 / self.k as f32).collect()))
     }
 
     fn task(&self) -> crate::model::model::Task {
@@ -114,6 +117,16 @@ mod tests {
         let mut model = KNearestNeighbors::new(k);
         model.fit(&x, &y).unwrap();
         model
+    }
+
+    // ---------- probabilités ----------
+
+    #[test]
+    fn probability_is_the_share_of_neighbors_of_class_one() {
+        let mut model = KNearestNeighbors::new(4);
+        model.fit(&[vec![0.1], vec![0.2], vec![0.3], vec![0.4], vec![10.0]], &[0.0, 1.0, 1.0, 1.0, 0.0]).unwrap();
+        assert_eq!(model.predict_proba(&[vec![0.0]]).unwrap(), Some(vec![0.75]));
+        assert!(matches!(KNearestNeighbors::new(1).predict_proba(&[vec![0.0]]), Err(ForgeError::NotFitted)));
     }
 
     // ---------- prédiction ----------

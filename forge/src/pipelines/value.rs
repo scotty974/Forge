@@ -123,6 +123,7 @@ mod tests {
         Value::Report(EvaluationReport::Regression{
             r2: 0.9,
             mae: 1.5,
+            rmse: 2.0,
             predictions: vec![1.0, 2.0],
         })
     }
@@ -192,8 +193,8 @@ mod tests {
         let r = v.as_report().unwrap();
         let EvaluationReport::Regression {
             r2,
-            mae,
             predictions,
+            ..
         } = r
         else {
             panic!("rapport de régression attendu");

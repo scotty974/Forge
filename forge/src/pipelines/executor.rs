@@ -149,7 +149,7 @@ mod tests {
             .as_report()
             .unwrap();
 
-        let EvaluationReport::Regression { r2, mae, predictions } = report else {
+        let EvaluationReport::Regression { r2, .. } = report else {
             panic!("rapport de regression attendu")
         };
 
@@ -195,7 +195,7 @@ mod tests {
         let mut model = MultipleLinearRegression::new(0.05, 5_000);
         model.fit(&x_train, &y_train).unwrap();
         let by_hand = evaluate(&model, &x_test, &y_test).unwrap();
-        let EvaluationReport::Regression { r2, mae, predictions } = by_hand else {
+        let EvaluationReport::Regression { r2, .. } = by_hand else {
             panic!("rapport de régression attendu")
         };
         // avec le pipeline
