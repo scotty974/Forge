@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::UnboundedSender;
@@ -315,6 +315,20 @@ struct Compiled {
     /// Colonnes de texte de chaque bloc « Charger CSV » (après exclusion).
     texts: HashMap<usize, Vec<String>>,
     rows: HashMap<usize, usize>,
+    /// CSV filtrés écrits pour cette exécution, supprimés à la fin.
+    _temp_files: TempFiles,
+}
+
+/// Fichiers temporaires supprimés quand l'exécution se termine (ou si la compilation échoue).
+#[derive(Default)]
+struct TempFiles(Vec<String>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn compile(graph: &Graph) -> Result<Compiled, String> {
@@ -332,6 +346,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     let mut headers = HashMap::new();
     let mut texts = HashMap::new();
     let mut rows = HashMap::new();
+    let mut temp_files = TempFiles::default();
 
     for node in &graph.nodes {
         let mut params = node.params.clone();
@@ -359,6 +374,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                     .collect();
                 if !excluded.is_empty() {
                     params.path = write_filtered_csv(node.id, &dataset, &excluded)?;
+                    temp_files.0.push(params.path.clone());
                 }
                 let kept = |names: &[String]| -> Vec<String> {
                     names.iter().filter(|h| !excluded.contains(h)).cloned().collect()
@@ -418,6 +434,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         headers,
         texts,
         rows,
+        _temp_files: temp_files,
     })
 }
 
@@ -465,7 +482,10 @@ fn write_filtered_csv(id: usize, dataset: &Dataset, excluded: &[&String]) -> Res
         out.push_str(&line.join(","));
         out.push('\n');
     }
-    let path = std::env::temp_dir().join(format!("forge_studio_{}_{id}.csv", std::process::id()));
+    // compteur global : deux exécutions en parallèle (tests) n'écrivent jamais le même fichier
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("forge_studio_{}_{id}_{n}.csv", std::process::id()));
     std::fs::write(&path, out).map_err(|e| format!("Écriture du CSV filtré impossible : {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
