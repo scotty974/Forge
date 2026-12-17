@@ -2532,21 +2532,32 @@ fn side_of(v: f32) -> &'static str {
     if v < 0.0 { "non" } else { "oui" }
 }
 
-/// La colonne qui pousse le plus, puis la plus forte dans l'autre sens ; à défaut, la
-/// deuxième dans le même sens. La seconde doit peser au moins 10 % de la première.
-/// `items` : `ranked_contributions`. `None` sans aucune colonne.
-fn push_sentence(items: &[(String, f32)]) -> Option<String> {
-    let (name, first) = items.first()?;
-    if first.abs() < FAINT_PUSH {
+/// La colonne qui soutient le plus la réponse du modèle (`yes`), puis la plus forte
+/// contre elle ; à défaut, la deuxième qui la soutient. La seconde citée doit peser au
+/// moins 10 % de la plus forte. `items` : `ranked_contributions`. `None` sans aucune colonne.
+fn push_sentence(items: &[(String, f32)], yes: bool) -> Option<String> {
+    let largest = items.first()?.1.abs();
+    if largest < FAINT_PUSH {
         return Some("Cette ligne est proche de la moyenne : aucune colonne ne pousse vraiment vers « oui » ou vers « non ».".into());
     }
-    let mut s = format!("« {name} » pousse le plus vers « {} »", side_of(*first));
+    let (answer, other) = if yes { ("oui", "non") } else { ("non", "oui") };
     // le groupe « n autres colonnes », placé après, n'est pas une colonne à citer
-    let others: Vec<_> = items[1..].iter().take(EXPLAINED - 1).filter(|i| i.1.abs() >= 0.1 * first.abs()).collect();
-    if let Some((name, v)) = others.iter().find(|i| side_of(i.1) != side_of(*first)) {
-        s.push_str(&format!(" ; « {name} » pousse au contraire vers « {} »", side_of(*v)));
-    } else if let Some((name, _)) = others.first() {
-        s.push_str(&format!(", suivie de « {name} »"));
+    let (with, against): (Vec<_>, Vec<_>) =
+        items.iter().take(EXPLAINED).filter(|i| i.1.abs() >= 0.1 * largest).partition(|i| side_of(i.1) == answer);
+    let Some((name, v)) = with.first() else {
+        let name = &against.first()?.0;
+        return Some(format!(
+            "Une ligne moyenne donnerait déjà « {answer} » ; « {name} » pousse vers « {other} », mais pas assez pour changer la réponse."
+        ));
+    };
+    let mut s = format!("« {name} » pousse le plus vers « {answer} »");
+    match (against.first(), with.get(1)) {
+        (Some((name, o)), _) if o.abs() > v.abs() => {
+            s.push_str(&format!(", malgré « {name} », qui pousse plus fort vers « {other} »"));
+        }
+        (Some((name, _)), _) => s.push_str(&format!(" ; « {name} » pousse au contraire vers « {other} »")),
+        (None, Some((name, _))) => s.push_str(&format!(", suivie de « {name} »")),
+        (None, None) => {}
     }
     Some(s + ".")
 }
@@ -2559,7 +2570,7 @@ fn push_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
     let line = |name: &str, value: String| row![text(name.to_string()).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
 
     let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
-    if let Some(s) = push_sentence(&items) {
+    if let Some(s) = push_sentence(&items, e.total() > 0.0) {
         col = col.push(text(keep_quotes(&s)).size(14));
     }
     col = col.push(line("Pour une ligne moyenne", chance(e.base))).push(hline());
@@ -2982,7 +2993,9 @@ mod tests {
 
     #[test]
     fn push_sentence_shows_both_sides_when_they_matter() {
-        let say = |items: &[(&str, f32)]| push_sentence(&items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>());
+        let named = |items: &[(&str, f32)]| items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
+        // réponse du modèle : le signe de la première colonne
+        let say = |items: &[(&str, f32)]| push_sentence(&named(items), items.first().is_some_and(|i| i.1 > 0.0));
         assert_eq!(
             say(&[("Panier", 2.0), ("Visites", 1.5), ("Distance", -0.9)]).unwrap(),
             "« Panier » pousse le plus vers « oui » ; « Distance » pousse au contraire vers « non »."
@@ -2997,6 +3010,17 @@ mod tests {
         assert_eq!(say(&grouped).unwrap(), "« A » pousse le plus vers « oui », suivie de « B ».");
         assert!(say(&[("Panier", 0.02)]).unwrap().contains("proche de la moyenne"));
         assert_eq!(say(&[]), None);
+
+        // la plus forte pousse contre la réponse : la phrase commence par ce qui la soutient
+        let items = named(&[("Distance", -2.0), ("Panier", 1.7), ("Visites", 0.9)]);
+        assert_eq!(
+            push_sentence(&items, true).unwrap(),
+            "« Panier » pousse le plus vers « oui », malgré « Distance », qui pousse plus fort vers « non »."
+        );
+        assert_eq!(
+            push_sentence(&items[..1], true).unwrap(),
+            "Une ligne moyenne donnerait déjà « oui » ; « Distance » pousse vers « non », mais pas assez pour changer la réponse."
+        );
     }
 
     fn voters(answers: &[u8]) -> Vec<Voter> {
