@@ -3,7 +3,7 @@ use crate::{
     utils::calcul_linear::{get_mean, median},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImputerStrategy {
     Mean,
     Median,

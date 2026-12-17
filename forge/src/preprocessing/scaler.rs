@@ -6,6 +6,7 @@ use crate::{
 pub struct StandardScaler {
     mean: Vec<f32>,
     stds: Vec<f32>,
+    allow_constant: bool,
 }
 
 impl StandardScaler {
@@ -13,7 +14,15 @@ impl StandardScaler {
         StandardScaler {
             mean: Vec::new(),
             stds: Vec::new(),
+            allow_constant: false,
         }
+    }
+
+    /// Une colonne constante est seulement centrée (écart-type pris égal à 1,
+    /// comme scikit-learn) au lieu de renvoyer `ZeroVariance`.
+    pub fn allow_constant(mut self) -> Self {
+        self.allow_constant = true;
+        self
     }
 
     pub fn fit(&mut self, data: &[Vec<f32>]) -> Result<(), ForgeError> {
@@ -44,8 +53,11 @@ impl StandardScaler {
             let col: Vec<f32> = data.iter().map(|row| row[j]).collect();
 
             let mean_col = get_mean(&col)?;
-            let s = variance(&col, mean_col, n_sample as f32).sqrt();
+            let mut s = variance(&col, mean_col, n_sample as f32).sqrt();
 
+            if s == 0.0 && self.allow_constant {
+                s = 1.0;
+            }
             if s == 0.0 {
                 return Err(ForgeError::ZeroVariance { column: j });
             }
