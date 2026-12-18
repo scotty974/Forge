@@ -16,6 +16,9 @@
 //! }
 //! ```
 //!
+//! Un modèle à plus de deux classes, ou une cible texte (`class_names`), donne un fichier de
+//! version 2, qu'un programme plus ancien refuse. Les autres restent en version 1.
+//!
 //! Les champs inconnus sont ignorés à la lecture : un programme peut y ajouter les siens.
 
 use std::{
@@ -29,14 +32,18 @@ use crate::{
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression},
     error::error::ForgeError,
     linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression},
-    metrics::classification::confusion_matrix::check_binary_labels,
+    metrics::classification::{
+        confusion_matrix::check_binary_labels,
+        labels::{argmax, distinct_classes, is_binary, model_classes, rounded_labels},
+    },
     model::model::{Model, Task},
-    preprocessing::{imputer::Imputer, one_hot::OneHotEncoder, scaler::StandardScaler},
+    preprocessing::{imputer::Imputer, label::{check_names, class_name}, one_hot::OneHotEncoder, scaler::StandardScaler},
     tree::decision_tree::{DecisionTree, Node},
 };
 
 pub const FORMAT: &str = "forge/model";
-pub const VERSION: u32 = 1;
+/// Version la plus récente que ce programme sait lire (voir `ModelFile::needed_version`).
+pub const VERSION: u32 = 2;
 
 const CONTEXT: &str = "ModelFile";
 
@@ -53,9 +60,18 @@ pub enum SavedModel {
     /// Avec ou sans pénalité (Ridge) : une fois apprise, la formule est la même.
     MultipleLinearRegression { weights: Vec<f32>, bias: f32 },
     LogisticRegression { weights: Vec<f32>, bias: f32 },
+    /// Régression logistique à d'autres classes que 0 et 1 : un jeu de poids et un biais par classe.
+    SoftmaxRegression { classes: Vec<f32>, weights: Vec<Vec<f32>>, biases: Vec<f32> },
     KNearestNeighbors { k: usize, x: Vec<Vec<f32>>, y: Vec<f32> },
     /// `nodes` : la racine en premier, les enfants toujours après leur parent.
-    DecisionTree { task: Task, n_features: usize, nodes: Vec<Node> },
+    /// `classes` : vide pour une régression ou un oui / non.
+    DecisionTree {
+        task: Task,
+        n_features: usize,
+        nodes: Vec<Node>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        classes: Vec<f32>,
+    },
 }
 
 impl SavedModel {
@@ -64,8 +80,32 @@ impl SavedModel {
         match self {
             SavedModel::SimpleLinearRegression { .. } => 1,
             SavedModel::MultipleLinearRegression { weights, .. } | SavedModel::LogisticRegression { weights, .. } => weights.len(),
+            SavedModel::SoftmaxRegression { weights, .. } => weights.first().map_or(0, Vec::len),
             SavedModel::KNearestNeighbors { x, .. } => x.first().map_or(0, Vec::len),
             SavedModel::DecisionTree { n_features, .. } => *n_features,
+        }
+    }
+
+    /// D'autres classes que 0 et 1 ?
+    fn is_multiclass(&self) -> bool {
+        match self {
+            SavedModel::SoftmaxRegression { .. } => true,
+            SavedModel::KNearestNeighbors { y, .. } => check_binary_labels(CONTEXT, y).is_err(),
+            SavedModel::DecisionTree { classes, .. } => !classes.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Les classes du modèle une fois reconstruit ; `None` pour une régression.
+    fn classes(&self) -> Option<Vec<f32>> {
+        match self {
+            SavedModel::SimpleLinearRegression { .. } | SavedModel::MultipleLinearRegression { .. } => None,
+            SavedModel::DecisionTree { task: Task::Regression, .. } => None,
+            SavedModel::LogisticRegression { .. } => Some(vec![0.0, 1.0]),
+            SavedModel::SoftmaxRegression { classes, .. } => Some(classes.clone()),
+            SavedModel::KNearestNeighbors { y, .. } => Some(model_classes(&rounded_labels(y))),
+            SavedModel::DecisionTree { classes, .. } if classes.is_empty() => Some(vec![0.0, 1.0]),
+            SavedModel::DecisionTree { classes, .. } => Some(classes.clone()),
         }
     }
 
@@ -75,11 +115,27 @@ impl SavedModel {
             true => Ok(()),
             false => Err(invalid(format!("the model has a non-finite {what}"))),
         };
+        // la liste d'un modèle à d'autres classes que 0 et 1
+        let check_classes = |classes: &[f32]| {
+            if distinct_classes(CONTEXT, classes)? != classes || is_binary(classes) {
+                return Err(invalid("the classes must be distinct, sorted, and not only 0 and 1"));
+            }
+            Ok(())
+        };
         match self {
             SavedModel::SimpleLinearRegression { slope, intercept } => finite("coefficient", &[*slope, *intercept]),
             SavedModel::MultipleLinearRegression { weights, bias } | SavedModel::LogisticRegression { weights, bias } => {
                 finite("weight", weights)?;
                 finite("bias", &[*bias])
+            }
+            SavedModel::SoftmaxRegression { classes, weights, biases } => {
+                check_classes(classes)?;
+                let width = self.n_features();
+                if weights.len() != classes.len() || biases.len() != classes.len() || weights.iter().any(|w| w.len() != width) {
+                    return Err(invalid(format!("the weights don't match the {} classes", classes.len())));
+                }
+                weights.iter().try_for_each(|w| finite("weight", w))?;
+                finite("bias", biases)
             }
             SavedModel::KNearestNeighbors { k, x, y } => {
                 let width = self.n_features();
@@ -89,16 +145,35 @@ impl SavedModel {
                 if *k == 0 || *k > x.len() {
                     return Err(invalid(format!("k = {k} with {} stored rows", x.len())));
                 }
-                check_binary_labels(CONTEXT, y)?;
+                if self.is_multiclass() {
+                    distinct_classes(CONTEXT, y)?;
+                }
                 x.iter().try_for_each(|row| finite("stored value", row))
             }
-            SavedModel::DecisionTree { task, n_features, nodes } => {
+            SavedModel::DecisionTree { task, n_features, nodes, classes } => {
+                if !classes.is_empty() {
+                    check_classes(classes)?;
+                    if *task == Task::Regression {
+                        return Err(invalid("a regression tree has no classes"));
+                    }
+                }
                 if nodes.is_empty() {
                     return Err(invalid("the tree is empty"));
                 }
                 for (i, node) in nodes.iter().enumerate() {
                     finite("tree value", &[node.value])?;
-                    if *task == Task::Classification && !(0.0..=1.0).contains(&node.value) {
+                    if node.shares.len() != classes.len() {
+                        return Err(invalid(format!("tree node {i} needs one share for each of the {} classes", classes.len())));
+                    }
+                    if !classes.is_empty() {
+                        let sum: f32 = node.shares.iter().sum();
+                        if node.shares.iter().any(|s| !(0.0..=1.0).contains(s)) || (sum - 1.0).abs() > 1e-3 {
+                            return Err(invalid(format!("tree node {i} : the class shares don't add up to 1")));
+                        }
+                        if node.value != classes[argmax(&node.shares)] {
+                            return Err(invalid(format!("tree node {i} : {} is not its most frequent class", node.value)));
+                        }
+                    } else if *task == Task::Classification && !(0.0..=1.0).contains(&node.value) {
                         return Err(invalid(format!("tree node {i}: {} is not a share between 0 and 1", node.value)));
                     }
                     let Some(s) = &node.split else { continue };
@@ -118,8 +193,13 @@ impl SavedModel {
             SavedModel::SimpleLinearRegression { slope, intercept } => Box::new(LinearRegression::from_parts(slope, intercept)),
             SavedModel::MultipleLinearRegression { weights, bias } => Box::new(MultipleLinearRegression::from_parts(weights, bias)),
             SavedModel::LogisticRegression { weights, bias } => Box::new(LogisticRegression::from_parts(weights, bias)),
+            SavedModel::SoftmaxRegression { classes, weights, biases } => {
+                Box::new(LogisticRegression::from_class_parts(classes, weights, biases))
+            }
             SavedModel::KNearestNeighbors { k, x, y } => Box::new(KNearestNeighbors::from_parts(k, x, y)),
-            SavedModel::DecisionTree { task, n_features, nodes } => Box::new(DecisionTree::from_parts(task, n_features, nodes)),
+            SavedModel::DecisionTree { task, n_features, nodes, classes } => {
+                Box::new(DecisionTree::from_parts(task, n_features, nodes, classes))
+            }
         }
     }
 }
@@ -182,6 +262,9 @@ pub struct ModelFile {
     version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Cible texte : la classe `i` s'appelle `class_names[i]`. Vide pour une cible numérique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_names: Vec<String>,
     /// Colonnes attendues par le modèle, dans l'ordre.
     pub features: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -196,15 +279,42 @@ impl ModelFile {
     /// `features` : le nom de chaque colonne reçue par le modèle, dans l'ordre.
     pub fn new(model: &dyn Model, features: Vec<String>) -> Result<Self, ForgeError> {
         let model = model.to_saved()?;
-        let file =
-            ModelFile { format: FORMAT.into(), version: VERSION, target: None, features, text_columns: Vec::new(), prep: Vec::new(), model };
+        let mut file = ModelFile {
+            format: FORMAT.into(),
+            version: 1,
+            target: None,
+            class_names: Vec::new(),
+            features,
+            text_columns: Vec::new(),
+            prep: Vec::new(),
+            model,
+        };
+        file.version = file.needed_version();
         file.check()?;
         Ok(file)
+    }
+
+    /// La plus petite version qui sait décrire ce modèle : un programme plus ancien doit
+    /// continuer à lire ce qu'il comprend, et refuser le reste.
+    fn needed_version(&self) -> u32 {
+        if self.model.is_multiclass() || !self.class_names.is_empty() { 2 } else { 1 }
     }
 
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.target = Some(target.into());
         self
+    }
+
+    /// Cible texte : les noms des classes (`LabelEncoder::names`). Sans effet si vide.
+    pub fn with_class_names(mut self, names: &[String]) -> Self {
+        self.class_names = names.to_vec();
+        self.version = self.needed_version();
+        self
+    }
+
+    /// Le nom d'une classe prédite, pour une cible texte.
+    pub fn class_name(&self, class: f32) -> Option<&str> {
+        class_name(&self.class_names, class)
     }
 
     /// Ajoute une étape apprise (`&Imputer` ou `&StandardScaler`), après les précédentes.
@@ -225,6 +335,11 @@ impl ModelFile {
 
     fn check(&self) -> Result<(), ForgeError> {
         self.model.check()?;
+        // 0 : jamais écrit par Forge, mais toujours lu comme un fichier de version 1
+        if self.version.max(1) < self.needed_version() {
+            return Err(invalid(format!("version {} can't hold more than two classes, or class names", self.version)));
+        }
+        self.check_class_names()?;
         let n = self.model.n_features();
         if self.features.len() != n {
             return Err(invalid(format!("{} column names for a model with {n} columns", self.features.len())));
@@ -234,6 +349,19 @@ impl ModelFile {
             return Err(ForgeError::DuplicateColumn { context: CONTEXT, name: name.clone() });
         }
         self.prep.iter().try_for_each(|s| s.check(n))
+    }
+
+    fn check_class_names(&self) -> Result<(), ForgeError> {
+        let names = &self.class_names;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let classes = self.model.classes().ok_or_else(|| invalid("class names on a regression model"))?;
+        check_names(CONTEXT, names)?;
+        match classes.iter().find(|c| class_name(names, **c).is_none()) {
+            Some(c) => Err(invalid(format!("class {c} has no name"))),
+            None => Ok(()),
+        }
     }
 
     pub fn to_json(&self) -> Result<String, ForgeError> {
@@ -340,6 +468,14 @@ impl Model for LoadedModel {
         self.model.predict_proba(&self.transform(x)?)
     }
 
+    fn classes(&self) -> &[f32] {
+        self.model.classes()
+    }
+
+    fn predict_class_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<Vec<f32>>>, ForgeError> {
+        self.model.predict_class_proba(&self.transform(x)?)
+    }
+
     fn name(&self) -> &'static str {
         self.model.name()
     }
@@ -384,6 +520,26 @@ mod tests {
             ("decision_tree", Box::new(DecisionTree::new(Task::Regression)), 3),
             ("decision_tree", Box::new(DecisionTree::new(Task::Classification).with_max_depth(4)), 3),
         ];
+        round_trip(models, 1, data);
+    }
+
+    #[test]
+    fn several_classes_survive_a_round_trip_in_a_version_2_file() {
+        let models: Vec<(&str, Box<dyn Model>, usize)> = vec![
+            ("softmax_regression", Box::new(LogisticRegression::new(0.2, 200)), 3),
+            ("k_nearest_neighbors", Box::new(KNearestNeighbors::new(4)), 3),
+            ("decision_tree", Box::new(DecisionTree::new(Task::Classification).with_max_depth(4)), 3),
+        ];
+        round_trip(models, 2, |n_cols| {
+            let (x, value, _) = data(n_cols);
+            let class = value.iter().map(|v| if *v < 1.5 { 1.0 } else if *v < 3.5 { 3.0 } else { 7.0 }).collect();
+            (x, value, class)
+        });
+    }
+
+    type Data = (Vec<Vec<f32>>, Vec<f32>, Vec<f32>);
+
+    fn round_trip(models: Vec<(&str, Box<dyn Model>, usize)>, version: u32, data: fn(usize) -> Data) {
         for (i, (key, mut model, n_cols)) in models.into_iter().enumerate() {
             let (raw, value, class) = data(n_cols);
             let mut imputer = Imputer::new(ImputerStrategy::Median);
@@ -395,10 +551,12 @@ mod tests {
             model.fit(&x, if model.task() == Task::Classification { &class } else { &value }).unwrap();
 
             let file = ModelFile::new(&*model, names(n_cols)).unwrap().with_target("y").with_step(&imputer).with_step(&scaler);
-            let path = std::env::temp_dir().join(format!("forge_persist_{i}.json"));
+            let path = std::env::temp_dir().join(format!("forge_persist_v{version}_{i}.json"));
             file.save(&path).unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
-            assert!(text.contains(&format!("\"type\": \"{key}\"")) && text.contains("\"version\": 1"), "{text}");
+            assert!(text.contains(&format!("\"type\": \"{key}\"")) && text.contains(&format!("\"version\": {version}")), "{text}");
+            // un fichier de version 1 ne contient rien de nouveau
+            assert!(version == 2 || ["classes", "shares", "class_names"].iter().all(|k| !text.contains(k)), "{text}");
 
             let back = ModelFile::load(&path).unwrap();
             assert_eq!(back, file, "{key}");
@@ -407,6 +565,8 @@ mod tests {
             // lignes brutes d'un côté, préparées de l'autre : exactement les mêmes réponses
             assert_eq!(loaded.predict(&raw).unwrap(), model.predict(&x).unwrap(), "{key}");
             assert_eq!(loaded.predict_proba(&raw).unwrap(), model.predict_proba(&x).unwrap(), "{key}");
+            assert_eq!(loaded.predict_class_proba(&raw).unwrap(), model.predict_class_proba(&x).unwrap(), "{key}");
+            assert_eq!(loaded.classes(), model.classes(), "{key}");
             assert!(matches!(loaded.predict(&[vec![1.0; n_cols + 1]]), Err(ForgeError::LengthMismatch { .. })));
         }
     }
@@ -502,7 +662,7 @@ mod tests {
         for text in [r#"{"model":"ridge_regression","weights":[1.0]}"#, r#"{"format":"forge-studio/pipeline","version":1}"#, "[]", "3"] {
             assert!(ModelFile::from_json(text).unwrap_err().to_string().contains("not a model file"), "{text}");
         }
-        assert!(with("/version", 2.into()).unwrap_err().to_string().contains("version 2"));
+        assert!(with("/version", 3.into()).unwrap_err().to_string().contains("version 3"));
         // un champ ajouté par un autre programme ne gêne pas
         let mut extra = linear_file();
         extra["training"] = serde_json::json!({ "epochs": 3 });
@@ -541,6 +701,159 @@ mod tests {
         refuse("/model", tree(0.5, 1, 1, 3));
         refuse("/model", tree(1.5, 1, 1, 2));
         refuse("/model/weights", serde_json::json!([]));
+    }
+
+    #[test]
+    fn class_names_are_saved_and_checked() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let binary = || ModelFile::new(&LogisticRegression::from_parts(vec![1.0], 0.0), vec!["x".into()]).unwrap();
+        // même un oui / non : un programme plus ancien répondrait 0 ou 1 sans dire les noms
+        let file = binary().with_class_names(&names(&["non", "oui"]));
+        let text = file.to_json().unwrap();
+        assert!(text.contains("\"version\": 2"), "{text}");
+        let back = ModelFile::from_json(&text).unwrap();
+        assert_eq!(back, file);
+        assert_eq!((back.class_name(1.0), back.class_name(2.0)), (Some("oui"), None));
+        assert!(binary().with_class_names(&[]).to_json().unwrap().contains("\"version\": 1"));
+
+        for bad in [&["non"][..], &["non", "non"], &["non", " "]] {
+            assert!(matches!(binary().with_class_names(&names(bad)).to_json(), Err(ForgeError::InvalidConfig { .. })), "{bad:?}");
+        }
+        let regression = ModelFile::new(&LinearRegression::from_parts(1.0, 0.0), vec!["x".into()]).unwrap();
+        assert!(regression.with_class_names(&names(&["a", "b"])).to_json().is_err());
+    }
+
+    #[test]
+    fn inconsistent_multiclass_files_are_refused() {
+        let file = |version: u32, model: serde_json::Value| {
+            ModelFile::from_json(&serde_json::json!({ "format": FORMAT, "version": version, "features": ["a"], "model": model }).to_string())
+        };
+        let softmax = |classes: &[f32], weights: &[&[f32]], biases: &[f32]| {
+            serde_json::json!({ "type": "softmax_regression", "classes": classes, "weights": weights, "biases": biases })
+        };
+        let w: [&[f32]; 3] = [&[1.0], &[2.0], &[3.0]];
+        let good = softmax(&[0.0, 1.0, 2.0], &w, &[0.0; 3]);
+        assert!(file(2, good.clone()).is_ok());
+        assert!(file(1, good).unwrap_err().to_string().contains("version 1"));
+        for bad in [
+            softmax(&[0.0, 2.0, 1.0], &w, &[0.0; 3]),
+            softmax(&[0.0, 2.0, 2.0], &w, &[0.0; 3]),
+            softmax(&[0.0, 1.5, 2.0], &w, &[0.0; 3]),
+            softmax(&[0.0, 1.0], &w[..2], &[0.0; 2]),
+            softmax(&[], &[], &[]),
+            softmax(&[0.0, 1.0, 2.0], &w[..2], &[0.0; 3]),
+            softmax(&[0.0, 1.0, 2.0], &w, &[0.0; 2]),
+            softmax(&[0.0, 1.0, 2.0], &[&[1.0], &[1.0, 2.0], &[1.0]], &[0.0; 3]),
+            serde_json::json!({ "type": "k_nearest_neighbors", "k": 1, "x": [[1.0]], "y": [2.5] }),
+        ] {
+            assert!(file(2, bad.clone()).is_err(), "{bad}");
+        }
+        let tree = |task: &str, value: f32, shares: &[f32], classes: &[f32]| {
+            serde_json::json!({ "type": "decision_tree", "task": task, "n_features": 1, "classes": classes,
+                "nodes": [{ "value": value, "n_samples": 4, "shares": shares }] })
+        };
+        assert!(file(2, tree("classification", 3.0, &[0.25, 0.5, 0.25], &[1.0, 3.0, 4.0])).is_ok());
+        for bad in [
+            tree("classification", 1.0, &[0.25, 0.5, 0.25], &[1.0, 3.0, 4.0]),
+            tree("classification", 3.0, &[0.25, 0.75], &[1.0, 3.0, 4.0]),
+            tree("classification", 3.0, &[0.5, 0.75, 0.5], &[1.0, 3.0, 4.0]),
+            tree("classification", 3.0, &[-0.5, 1.5, 0.0], &[1.0, 3.0, 4.0]),
+            tree("classification", 0.5, &[0.5, 0.5], &[]),
+            tree("regression", 3.0, &[0.25, 0.5, 0.25], &[1.0, 3.0, 4.0]),
+        ] {
+            assert!(file(2, bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_version_1_file_loads_and_is_written_back_unchanged() {
+        // écrit tel quel par un programme d'avant les classes multiples
+        let head = "{\n  \"format\": \"forge/model\",\n  \"version\": 1,\n  \"features\": [\n    \"a\"\n  ],\n  \"prep\": [],\n  \"model\": ";
+        let knn = "{\n    \"type\": \"k_nearest_neighbors\",\n    \"k\": 1,\n    \"x\": [\n      [\n        0.0\n      ],\n      [\n        4.0\n      ]\n    ],\n    \"y\": [\n      0.0,\n      1.0\n    ]\n  }\n}";
+        let tree = "{\n    \"type\": \"decision_tree\",\n    \"task\": \"classification\",\n    \"n_features\": 1,\n    \"nodes\": [\n      {\n        \"value\": 0.75,\n        \"n_samples\": 4\n      }\n    ]\n  }\n}";
+        for (model, ones) in [(knn, [0.0, 1.0]), (tree, [0.75, 0.75])] {
+            let text = format!("{head}{model}");
+            let file = ModelFile::from_json(&text).unwrap();
+            assert_eq!(file.to_json().unwrap(), text);
+            let m = file.build().unwrap();
+            let x = [vec![1.0], vec![3.0]];
+            assert_eq!(m.predict_proba(&x).unwrap().unwrap(), ones);
+            assert_eq!(m.predict_class_proba(&x).unwrap().unwrap(), ones.map(|p| [1.0 - p, p]));
+            assert_eq!(m.classes(), [0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn a_version_0_file_is_read_like_version_1() {
+        let knn = r#"{"type":"k_nearest_neighbors","k":1,"x":[[0.0],[4.0]],"y":[-0.0004,1.0]}"#;
+        let file = |version: u32, model: &str| {
+            ModelFile::from_json(&format!(r#"{{"format":"forge/model","version":{version},"features":["a"],"model":{model}}}"#))
+        };
+        let m = file(0, knn).unwrap().build().unwrap();
+        let p = m.predict(&[vec![1.0], vec![3.0]]).unwrap();
+        assert_eq!(p, [0.0, 1.0]);
+        // la classe du fichier, -0.0004, devient 0 et non -0
+        assert!(p[0].is_sign_positive());
+        // trois classes demandent toujours la version 2
+        assert!(file(0, &knn.replace("1.0]}", "2.0]}")).is_err());
+    }
+
+    #[test]
+    fn saved_classes_are_those_of_the_rebuilt_model() {
+        let x: Vec<Vec<f32>> = (0..12).map(|i| vec![i as f32]).collect();
+        for labels in [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [10.0, -3.0, 7.0]] {
+            let y: Vec<f32> = (0..12).map(|i| labels[i / 4]).collect();
+            let models: [Box<dyn Model>; 5] = [
+                Box::new(LogisticRegression::new(0.1, 5)),
+                Box::new(KNearestNeighbors::new(3)),
+                Box::new(DecisionTree::new(Task::Classification)),
+                Box::new(DecisionTree::new(Task::Regression)),
+                Box::new(MultipleLinearRegression::new(0.001, 5)),
+            ];
+            for mut m in models {
+                m.fit(&x, &y).unwrap();
+                let saved = m.to_saved().unwrap();
+                let built = saved.build();
+                let expected = (built.task() == Task::Classification).then(|| built.classes().to_vec());
+                assert_eq!(saved.classes(), expected, "{} {labels:?}", m.name());
+            }
+        }
+        // étiquettes d'un fichier modifié à la main : arrondies comme à la lecture
+        let saved = SavedModel::KNearestNeighbors { k: 1, x: vec![vec![0.0]; 2], y: vec![-0.0004, 0.4] };
+        assert_eq!(saved.classes().unwrap(), saved.build().classes());
+    }
+
+    #[test]
+    fn class_names_must_cover_every_class_of_the_model() {
+        let file = |classes: [f32; 3], names: &[&str]| {
+            let m = LogisticRegression::from_class_parts(classes.to_vec(), vec![vec![1.0]; 3], vec![0.0; 3]);
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            ModelFile::new(&m, vec!["x".into()]).unwrap().with_class_names(&names).to_json()
+        };
+        // « c » jamais vu à l'entraînement : il garde son numéro
+        assert!(file([0.0, 1.0, 3.0], &["a", "b", "c", "d"]).is_ok());
+        for (classes, names) in [([0.0, 1.0, 2.0], &["a", "b"][..]), ([0.0, 1.0, 7.0], &["a", "b", "c"]), ([-1.0, 0.0, 1.0], &["a", "b", "c"])] {
+            assert!(matches!(file(classes, names), Err(ForgeError::InvalidConfig { .. })), "{classes:?} {names:?}");
+        }
+    }
+
+    #[test]
+    fn scattered_and_negative_labels_survive_a_round_trip() {
+        let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32 / 10.0]).collect();
+        let y: Vec<f32> = (0..30).map(|i| [10.0, -3.0, 7.0][i / 10]).collect();
+        let models: [Box<dyn Model>; 3] =
+            [Box::new(LogisticRegression::new(0.5, 3_000)), Box::new(KNearestNeighbors::new(3)), Box::new(DecisionTree::new(Task::Classification))];
+        for mut m in models {
+            m.fit(&x, &y).unwrap();
+            let back = ModelFile::from_json(&ModelFile::new(&*m, names(1)).unwrap().to_json().unwrap()).unwrap().build().unwrap();
+            assert_eq!(back.classes(), [-3.0, 7.0, 10.0], "{}", m.name());
+            let ends = [vec![0.2], vec![1.45], vec![2.8]];
+            assert_eq!(back.predict(&ends).unwrap(), [10.0, -3.0, 7.0], "{}", m.name());
+            // la colonne la plus probable est celle de la classe prédite
+            let p = back.predict_class_proba(&ends).unwrap().unwrap();
+            assert_eq!(p.iter().map(|p| argmax(p)).collect::<Vec<_>>(), [2, 0, 1], "{p:?}");
+            assert!(back.predict_proba(&ends).unwrap().is_none());
+        }
     }
 
     #[test]

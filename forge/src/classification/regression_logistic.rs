@@ -1,5 +1,6 @@
 use crate::{
     error::error::ForgeError,
+    metrics::classification::labels::{argmax, class_indices, class_labels, distinct_classes, is_binary},
     model::{
         callback::{Control, EpochInfo},
         model::{Model, Task},
@@ -8,6 +9,9 @@ use crate::{
     utils::sigmoid::sigmoid,
 };
 
+/// Régression logistique : sigmoïde pour une cible 0 / 1, softmax (un jeu de poids par
+/// classe) pour toute autre cible.
+#[derive(Debug, Clone)]
 pub struct LogisticRegression {
     weights: Vec<f32>,
     bias: f32,
@@ -15,6 +19,55 @@ pub struct LogisticRegression {
     epoch: usize,
     loss_history: Vec<f32>,
     tol: Option<f32>,
+    // rempli à la place de `weights` et `bias` quand les classes ne sont pas 0 / 1
+    softmax: Option<Softmax>,
+    // faux avant `fit`, et après un entraînement en échec
+    fitted: bool,
+}
+
+// Un jeu de poids et un biais par classe, dans l'ordre des classes
+#[derive(Debug, Clone)]
+struct Softmax {
+    classes: Vec<f32>,
+    weights: Vec<Vec<f32>>,
+    biases: Vec<f32>,
+}
+
+impl Softmax {
+    // Remplit `p` (probabilités) et `z` (scores, le plus grand ramené à 0). Renvoie
+    // ln(Σ exp(z)) : la log loss d'une ligne de classe c est ce nombre moins z[c]
+    fn probabilities(&self, row: &[f32], z: &mut [f32], p: &mut [f32]) -> f32 {
+        for ((z, w), b) in z.iter_mut().zip(&self.weights).zip(&self.biases) {
+            *z = row.iter().zip(w).map(|(v, w)| v * w).sum::<f32>() + b;
+        }
+        // scores relatifs au plus grand : exp ne peut pas déborder
+        if z.iter().all(|z| z.is_finite()) {
+            let max = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            z.iter_mut().for_each(|z| *z -= max);
+        } else {
+            self.relative_scores_f64(row, z);
+        }
+        let mut sum = 0.0;
+        for (p, z) in p.iter_mut().zip(z.iter()) {
+            *p = z.exp();
+            sum += *p;
+        }
+        p.iter_mut().for_each(|p| *p /= sum);
+        sum.ln()
+    }
+
+    // Un score déborde en f32 (inf - inf donnerait NaN) : refait en f64, où le produit de
+    // deux f32 tient toujours
+    fn relative_scores_f64(&self, row: &[f32], z: &mut [f32]) {
+        let score = |(w, b): (&Vec<f32>, &f32)| {
+            row.iter().zip(w).map(|(v, w)| f64::from(*v) * f64::from(*w)).sum::<f64>() + f64::from(*b)
+        };
+        let scores: Vec<f64> = self.weights.iter().zip(&self.biases).map(score).collect();
+        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for (z, s) in z.iter_mut().zip(scores) {
+            *z = (s - max) as f32;
+        }
+    }
 }
 
 impl LogisticRegression {
@@ -28,12 +81,19 @@ impl LogisticRegression {
             epoch,
             loss_history: Vec::new(),
             tol: None,
+            softmax: None,
+            fitted: false,
         }
     }
 
     /// Un modèle déjà entraîné, pour prédire.
     pub(crate) fn from_parts(weights: Vec<f32>, bias: f32) -> Self {
-        LogisticRegression { weights, bias, ..Self::new(0.0, 0) }
+        LogisticRegression { weights, bias, fitted: true, ..Self::new(0.0, 0) }
+    }
+
+    /// Comme `from_parts`, pour d'autres classes que 0 et 1.
+    pub(crate) fn from_class_parts(classes: Vec<f32>, weights: Vec<Vec<f32>>, biases: Vec<f32>) -> Self {
+        LogisticRegression { softmax: Some(Softmax { classes, weights, biases }), fitted: true, ..Self::new(0.0, 0) }
     }
 
     pub fn with_tolerance(mut self, tol: f32) -> Self {
@@ -41,6 +101,7 @@ impl LogisticRegression {
         self
     }
 
+    /// Poids du oui / non. Vide pour d'autres classes que 0 et 1 : voir `class_weights`.
     pub fn weights(&self) -> &[f32] {
         &self.weights
     }
@@ -49,88 +110,46 @@ impl LogisticRegression {
         self.bias
     }
 
+    /// Un jeu de poids par classe, dans l'ordre de `classes`. Vide pour un oui / non.
+    pub fn class_weights(&self) -> &[Vec<f32>] {
+        self.softmax.as_ref().map_or(&[], |s| &s.weights)
+    }
+
+    /// Un biais par classe, dans l'ordre de `classes`. Vide pour un oui / non.
+    pub fn class_biases(&self) -> &[f32] {
+        self.softmax.as_ref().map_or(&[], |s| &s.biases)
+    }
+
     pub fn loss_history(&self) -> &[f32] {
         &self.loss_history
     }
 
-    // Probabilité de la classe 1 pour chaque ligne
-    fn probabilities(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
-        x.iter()
-            .map(|item| {
-                if item.len() != self.weights.len() {
-                    return Err(ForgeError::LengthMismatch {
-                        context: "LogisticRegression::predict",
-                        left: item.len(),
-                        right: self.weights.len(),
-                    });
-                }
-                let z = item.iter().zip(&self.weights).map(|(i, w)| i * w).sum::<f32>() + self.bias;
-                Ok(sigmoid(z))
-            })
-            .collect()
-    }
-}
-
-impl Model for LogisticRegression {
-    fn name(&self) -> &'static str {
-        "Logistic Regression"
-    }
-
-    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
-        if self.weights.is_empty() {
-            return Err(ForgeError::NotFitted);
-        }
-        Ok(SavedModel::LogisticRegression { weights: self.weights.clone(), bias: self.bias })
-    }
-
-    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
-        self.fit_with_callback(x, y, &mut |_| Control::Continue)
-    }
-
-    fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
-        let proba = self.probabilities(x)?;
-        Ok(proba.into_iter().map(|p| if p > 0.5 { 1.0 } else { 0.0 }).collect())
-    }
-
-    fn predict_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
-        self.probabilities(x).map(Some)
-    }
-
-    fn fit_with_callback(
-        &mut self,
-        x: &[Vec<f32>],
-        y: &[f32],
-        callback: &mut dyn FnMut(EpochInfo) -> Control,
-    ) -> Result<(), ForgeError> {
-        if x.is_empty() {
-            return Err(ForgeError::EmptyData {
-                context: "LogisticRegression::fit",
-            });
-        }
-
-        if x.len() != y.len() {
-            return Err(ForgeError::LengthMismatch {
-                context: "LogisticRegression::fit",
-                left: x.len(),
-                right: y.len(),
-            });
-        }
-        self.loss_history.clear();
-        let n_samples = x.len();
-        let n_features = x[0].len();
-
-        // Toutes les lignes ont la même largeur : vérifié une fois, pas à chaque epoch
-        if let Some(row) = x.iter().find(|row| row.len() != n_features) {
-            return Err(ForgeError::LengthMismatch {
-                context: "LogisticRegression::fit",
-                left: row.len(),
-                right: n_features,
-            });
-        }
-
-        self.weights = vec![0.0; n_features];
+    // Oublie ce qui sert à prédire ; la loss reste lisible, elle montre comment ça a divergé
+    fn forget(&mut self) {
+        self.weights = Vec::new();
         self.bias = 0.0;
-        let n = n_samples as f32;
+        self.softmax = None;
+        self.fitted = false;
+    }
+
+    // Fin d'une epoch : retient la loss et dit s'il faut s'arrêter là
+    fn end_epoch(&mut self, epoch: usize, loss: f32, callback: &mut dyn FnMut(EpochInfo) -> Control) -> Result<bool, ForgeError> {
+        if !loss.is_finite() {
+            return Err(ForgeError::Diverged { epoch });
+        }
+        let previous = self.loss_history.last().copied();
+        self.loss_history.push(loss);
+        if matches!(callback(EpochInfo { epoch, loss }), Control::Stop) {
+            return Ok(true);
+        }
+        Ok(self.tol.zip(previous).is_some_and(|(tol, previous)| previous - loss < tol))
+    }
+
+    // Log loss, descente de gradient sur tout le lot, poids nuls au départ
+    fn fit_binary(&mut self, x: &[Vec<f32>], y: &[f32], callback: &mut dyn FnMut(EpochInfo) -> Control) -> Result<(), ForgeError> {
+        let n_features = x[0].len();
+        self.weights = vec![0.0; n_features];
+        let n = x.len() as f32;
         let mut grad = vec![0.0f32; n_features];
 
         for epoch in 1..=self.epoch {
@@ -163,25 +182,192 @@ impl Model for LogisticRegression {
             }
             self.bias -= self.lr * (sum_error / n);
 
-            let loss = sum_loss / n;
-            if !loss.is_finite() {
-                return Err(ForgeError::Diverged { epoch });
-            }
-            self.loss_history.push(loss);
-            if matches!(callback(EpochInfo { epoch, loss: loss }), Control::Stop) {
+            if self.end_epoch(epoch, sum_loss / n, callback)? {
                 break;
-            }
-            if let Some(tol) = self.tol {
-                let n = self.loss_history.len();
-                if n >= 2 {
-                    let amelioration = self.loss_history[n - 2] - self.loss_history[n - 1];
-                    if amelioration < tol {
-                        break;
-                    }
-                }
             }
         }
         Ok(())
+    }
+
+    // Entropie croisée, descente de gradient sur tout le lot, poids nuls au départ
+    fn fit_softmax(
+        &mut self,
+        x: &[Vec<f32>],
+        y: &[f32],
+        classes: Vec<f32>,
+        callback: &mut dyn FnMut(EpochInfo) -> Control,
+    ) -> Result<(), ForgeError> {
+        let (k, n_features, n) = (classes.len(), x[0].len(), x.len() as f32);
+        let target = class_indices(y, &classes);
+        self.softmax = Some(Softmax { classes, weights: vec![vec![0.0; n_features]; k], biases: vec![0.0; k] });
+        let mut grad = vec![vec![0.0f32; n_features]; k];
+        let mut grad_bias = vec![0.0f32; k];
+        let (mut z, mut p) = (vec![0.0f32; k], vec![0.0f32; k]);
+
+        for epoch in 1..=self.epoch {
+            let Some(model) = &mut self.softmax else { break };
+            grad.iter_mut().for_each(|g| g.fill(0.0));
+            grad_bias.fill(0.0);
+            let mut sum_loss = 0.0f32;
+            for (row, &class) in x.iter().zip(&target) {
+                sum_loss += model.probabilities(row, &mut z, &mut p) - z[class];
+                for (c, (g, gb)) in grad.iter_mut().zip(&mut grad_bias).enumerate() {
+                    let e = p[c] - if c == class { 1.0 } else { 0.0 };
+                    for (g, v) in g.iter_mut().zip(row) {
+                        *g += v * e;
+                    }
+                    *gb += e;
+                }
+            }
+            for (w, g) in model.weights.iter_mut().flatten().zip(grad.iter().flatten()) {
+                *w -= self.lr * (g / n);
+            }
+            for (b, g) in model.biases.iter_mut().zip(&grad_bias) {
+                *b -= self.lr * (g / n);
+            }
+            // la loss date d'avant cette mise à jour : elle ne verrait pas des poids perdus ici
+            if !model.weights.iter().flatten().chain(&model.biases).all(|w| w.is_finite()) {
+                return Err(ForgeError::Diverged { epoch });
+            }
+            if self.end_epoch(epoch, sum_loss / n, callback)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    // Probabilité de la classe 1 pour chaque ligne
+    fn probabilities(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+        if !self.fitted {
+            return Err(ForgeError::NotFitted);
+        }
+        x.iter()
+            .map(|item| {
+                if item.len() != self.weights.len() {
+                    return Err(ForgeError::LengthMismatch {
+                        context: "LogisticRegression::predict",
+                        left: item.len(),
+                        right: self.weights.len(),
+                    });
+                }
+                let z = item.iter().zip(&self.weights).map(|(i, w)| i * w).sum::<f32>() + self.bias;
+                Ok(sigmoid(z))
+            })
+            .collect()
+    }
+
+    // Probabilité de chaque classe, pour chaque ligne
+    fn class_probabilities(&self, model: &Softmax, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ForgeError> {
+        let width = model.weights.first().map_or(0, Vec::len);
+        let mut z = vec![0.0; model.classes.len()];
+        x.iter()
+            .map(|row| {
+                if row.len() != width {
+                    return Err(ForgeError::LengthMismatch { context: "LogisticRegression::predict", left: row.len(), right: width });
+                }
+                let mut p = vec![0.0; model.classes.len()];
+                model.probabilities(row, &mut z, &mut p);
+                Ok(p)
+            })
+            .collect()
+    }
+}
+
+impl Model for LogisticRegression {
+    fn name(&self) -> &'static str {
+        "Logistic Regression"
+    }
+
+    fn to_saved(&self) -> Result<SavedModel, ForgeError> {
+        if let Some(s) = &self.softmax {
+            return Ok(SavedModel::SoftmaxRegression {
+                classes: s.classes.clone(),
+                weights: s.weights.clone(),
+                biases: s.biases.clone(),
+            });
+        }
+        if self.weights.is_empty() {
+            return Err(ForgeError::NotFitted);
+        }
+        Ok(SavedModel::LogisticRegression { weights: self.weights.clone(), bias: self.bias })
+    }
+
+    fn fit(&mut self, x: &[Vec<f32>], y: &[f32]) -> Result<(), ForgeError> {
+        self.fit_with_callback(x, y, &mut |_| Control::Continue)
+    }
+
+    fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
+        if let Some(s) = &self.softmax {
+            // égalité : la plus petite classe
+            return Ok(self.class_probabilities(s, x)?.iter().map(|p| s.classes[argmax(p)]).collect());
+        }
+        let proba = self.probabilities(x)?;
+        Ok(proba.into_iter().map(|p| if p > 0.5 { 1.0 } else { 0.0 }).collect())
+    }
+
+    fn predict_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
+        if self.softmax.is_some() {
+            return Ok(None);
+        }
+        self.probabilities(x).map(Some)
+    }
+
+    fn classes(&self) -> &[f32] {
+        match &self.softmax {
+            Some(s) => &s.classes,
+            None if !self.fitted => &[],
+            None => &[0.0, 1.0],
+        }
+    }
+
+    fn predict_class_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<Vec<f32>>>, ForgeError> {
+        match &self.softmax {
+            Some(s) => self.class_probabilities(s, x).map(Some),
+            None => Ok(Some(self.probabilities(x)?.into_iter().map(|p| vec![1.0 - p, p]).collect())),
+        }
+    }
+
+    fn fit_with_callback(
+        &mut self,
+        x: &[Vec<f32>],
+        y: &[f32],
+        callback: &mut dyn FnMut(EpochInfo) -> Control,
+    ) -> Result<(), ForgeError> {
+        if x.is_empty() {
+            return Err(ForgeError::EmptyData {
+                context: "LogisticRegression::fit",
+            });
+        }
+
+        if x.len() != y.len() {
+            return Err(ForgeError::LengthMismatch {
+                context: "LogisticRegression::fit",
+                left: x.len(),
+                right: y.len(),
+            });
+        }
+        self.loss_history.clear();
+        let n_features = x[0].len();
+
+        // Toutes les lignes ont la même largeur : vérifié une fois, pas à chaque epoch
+        if let Some(row) = x.iter().find(|row| row.len() != n_features) {
+            return Err(ForgeError::LengthMismatch {
+                context: "LogisticRegression::fit",
+                left: row.len(),
+                right: n_features,
+            });
+        }
+
+        let classes = distinct_classes("LogisticRegression::fit", y)?;
+        let y = &class_labels("LogisticRegression::fit", y)?;
+        self.forget();
+        let result = if is_binary(&classes) { self.fit_binary(x, y, callback) } else { self.fit_softmax(x, y, classes, callback) };
+        match result {
+            Ok(()) => self.fitted = true,
+            // des poids qui ont divergé donneraient des réponses fausses, sans erreur
+            Err(_) => self.forget(),
+        }
+        result
     }
 
     fn loss_history(&self) -> &[f32] {
@@ -192,7 +378,6 @@ impl Model for LogisticRegression {
         Task::Classification
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -310,7 +495,171 @@ mod tests {
         assert!(model.loss_history().len() < 5_000);
     }
 
+    // ---------- plus de deux classes ----------
+
+    /// Trois groupes sur 2 colonnes, étiquetés 1, 2 et 4.
+    fn three_groups() -> (Vec<Vec<f32>>, Vec<f32>) {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for i in 0..36 {
+            let (a, b) = ((i * 7 % 11) as f32 / 10.0, (i * 5 % 13) as f32 / 10.0);
+            let (cx, cy, class) = [(0.0, 0.0, 1.0), (1.5, 0.3, 2.0), (0.4, 1.8, 4.0)][i % 3];
+            x.push(vec![cx + a, cy + b]);
+            y.push(class);
+        }
+        (x, y)
+    }
+
+    // Poids d'une descente de gradient écrite avec numpy (mêmes réglages, en f64)
+    #[test]
+    fn softmax_weights_match_numpy() {
+        let (x, y) = three_groups();
+        let mut m = LogisticRegression::new(0.5, 200);
+        m.fit(&x, &y).unwrap();
+        let expected = [[-1.69142, -1.40369], [3.05472, -1.38415], [-1.3633, 2.78784]];
+        let close = |a: f32, b: f32| (a - b).abs() < 2e-3;
+        assert!(m.class_weights().iter().zip(expected).all(|(w, e)| close(w[0], e[0]) && close(w[1], e[1])), "{:?}", m.class_weights());
+        assert!(m.class_biases().iter().zip([3.91193, -1.78082, -2.13111]).all(|(b, e)| close(*b, e)), "{:?}", m.class_biases());
+        assert!(close(*m.loss_history().last().unwrap(), 0.08607));
+    }
+
+    #[test]
+    fn softmax_starts_from_equal_probabilities_and_learns() {
+        let (x, y) = three_groups();
+        let mut m = LogisticRegression::new(0.5, 3_000);
+        m.fit(&x, &y).unwrap();
+        assert!((m.loss_history()[0] - 3.0_f32.ln()).abs() < 1e-5);
+        assert!(m.loss_history().windows(2).all(|w| w[1] <= w[0] + 1e-5));
+        assert_eq!(m.classes(), [1.0, 2.0, 4.0]);
+        assert!(m.weights().is_empty() && m.class_weights().len() == 3 && m.class_biases().len() == 3);
+        let pred = m.predict(&x).unwrap();
+        let hits = pred.iter().zip(&y).filter(|(p, t)| p == t).count();
+        assert!(hits >= 33, "{hits}/36");
+        let proba = m.predict_class_proba(&x).unwrap().unwrap();
+        assert!(proba.iter().all(|p| p.len() == 3 && (p.iter().sum::<f32>() - 1.0).abs() < 1e-5));
+        assert!(m.predict_proba(&x).unwrap().is_none());
+        assert!(matches!(m.predict(&[vec![1.0]]), Err(ForgeError::LengthMismatch { .. })));
+        // réentraîné sur un oui / non, il n'en reste rien
+        let (x, y) = separable();
+        m.fit(&x, &y).unwrap();
+        assert_eq!((m.weights().len(), m.class_weights().len()), (1, 0));
+        assert_eq!(m.classes(), [0.0, 1.0]);
+        assert!(m.predict_proba(&x).unwrap().is_some());
+    }
+
+    #[test]
+    fn softmax_ties_go_to_the_smallest_label_and_huge_scores_stay_finite() {
+        let m = LogisticRegression::from_class_parts(vec![2.0, 5.0, 9.0], vec![vec![0.0], vec![1e3], vec![1e3]], vec![0.0; 3]);
+        assert_eq!(m.predict(&[vec![0.0], vec![1.0], vec![-1.0]]).unwrap(), [2.0, 5.0, 2.0]);
+        assert_eq!(m.predict_class_proba(&[vec![1.0]]).unwrap().unwrap(), [[0.0, 0.5, 0.5]]);
+    }
+
+    #[test]
+    fn softmax_columns_follow_the_classes_whatever_the_labels_are() {
+        // mêmes groupes, renommés : 1 -> 10, 2 -> -3, 4 -> 7. Les classes changent d'ordre,
+        // chaque groupe doit garder ses probabilités
+        let (x, y) = three_groups();
+        let renamed: Vec<f32> = y.iter().map(|c| if *c == 1.0 { 10.0 } else if *c == 2.0 { -3.0 } else { 7.0 }).collect();
+        let fit = |y: &[f32]| {
+            let mut m = LogisticRegression::new(0.5, 200);
+            m.fit(&x, y).unwrap();
+            m
+        };
+        let (a, b) = (fit(&y), fit(&renamed));
+        assert_eq!(b.classes(), [-3.0, 7.0, 10.0]);
+        let (pa, pb) = (a.predict_class_proba(&x).unwrap().unwrap(), b.predict_class_proba(&x).unwrap().unwrap());
+        for (p, q) in pa.iter().zip(&pb) {
+            assert!([(0, 2), (1, 0), (2, 1)].iter().all(|&(i, j)| (p[i] - q[j]).abs() < 1e-4), "{p:?} {q:?}");
+        }
+        let hits = b.predict(&x).unwrap().iter().zip(&renamed).filter(|(p, t)| p == t).count();
+        assert!(hits >= 33, "{hits}/36");
+    }
+
+    #[test]
+    fn softmax_scores_beyond_f32_still_give_the_right_class() {
+        let m = LogisticRegression::from_class_parts(vec![3.0, 7.0, 10.0], vec![vec![-10.0], vec![0.0], vec![10.0]], vec![0.0; 3]);
+        let x = [vec![1e38], vec![-1e38]];
+        assert_eq!(m.predict(&x).unwrap(), [10.0, 3.0]);
+        let proba = m.predict_class_proba(&x).unwrap().unwrap();
+        assert!(proba.iter().flatten().all(|p| p.is_finite()), "{proba:?}");
+    }
+
+    #[test]
+    fn training_again_after_a_divergence_gives_a_fresh_model() {
+        let (good, three) = three_groups();
+        let two: Vec<f32> = three.iter().map(|c| f32::from(u8::from(*c == 1.0))).collect();
+        let huge: Vec<Vec<f32>> = good.iter().map(|r| r.iter().map(|v| v * 1e30).collect()).collect();
+        for y in [two, three] {
+            let mut m = LogisticRegression::new(0.5, 200);
+            m.lr = 1e10;
+            assert!(matches!(m.fit(&huge, &y), Err(ForgeError::Diverged { .. })));
+            m.lr = 0.5;
+            m.fit(&good, &y).unwrap();
+            let mut fresh = LogisticRegression::new(0.5, 200);
+            fresh.fit(&good, &y).unwrap();
+            assert_eq!(m.predict_class_proba(&good).unwrap(), fresh.predict_class_proba(&good).unwrap());
+            assert_eq!((m.classes(), m.loss_history()), (fresh.classes(), fresh.loss_history()));
+        }
+    }
+
+    #[test]
+    fn softmax_reports_weights_lost_at_the_last_epoch() {
+        // la loss de la seule epoch est ln(3), mesurée avant que les poids débordent
+        let x = [vec![1e30], vec![-1e30], vec![2e30]];
+        let mut m = LogisticRegression::new(1e10, 1);
+        assert!(matches!(m.fit(&x, &[0.0, 1.0, 2.0]), Err(ForgeError::Diverged { epoch: 1 })));
+    }
+
+    #[test]
+    fn a_model_that_never_learned_or_diverged_does_not_answer() {
+        let silent = |m: &LogisticRegression, what: &str| {
+            // aucune ligne, une ligne vide, une ligne normale
+            for x in [vec![], vec![vec![]], vec![vec![1.0]]] {
+                assert!(matches!(m.predict(&x), Err(ForgeError::NotFitted)), "{what} {x:?}");
+                assert!(matches!(m.predict_proba(&x), Err(ForgeError::NotFitted)), "{what} {x:?}");
+                assert!(matches!(m.predict_class_proba(&x), Err(ForgeError::NotFitted)), "{what} {x:?}");
+            }
+            assert!(m.classes().is_empty() && m.weights().is_empty() && m.class_weights().is_empty(), "{what}");
+            assert!(matches!(m.to_saved(), Err(ForgeError::NotFitted)), "{what}");
+        };
+        silent(&LogisticRegression::new(0.1, 5), "jamais entraîné");
+        // la ligne à 0 fait apparaître NaN (0 x infini) dès que le poids déborde
+        let x = [vec![0.0], vec![1e30], vec![-1e30], vec![2e30]];
+        for (y, what) in [([0.0, 1.0, 0.0, 1.0], "oui / non"), ([0.0, 1.0, 0.0, 2.0], "softmax")] {
+            let mut m = LogisticRegression::new(1e10, 5);
+            // un premier modèle correct : il ne doit pas survivre au second entraînement
+            m.fit(&vec![vec![0.0]; 4], &y).unwrap();
+            assert!(m.predict(&[vec![1.0]]).is_ok());
+            assert!(matches!(m.fit(&x, &y), Err(ForgeError::Diverged { .. })), "{what}");
+            silent(&m, what);
+        }
+    }
+
+    #[test]
+    fn softmax_stops_like_the_binary_model() {
+        let (x, y) = three_groups();
+        let mut m = LogisticRegression::new(0.1, 500);
+        m.fit_with_callback(&x, &y, &mut |i| if i.epoch == 7 { Control::Stop } else { Control::Continue }).unwrap();
+        assert_eq!(m.loss_history().len(), 7);
+        let mut m = LogisticRegression::new(0.1, 5_000).with_tolerance(1e-3);
+        m.fit(&x, &y).unwrap();
+        assert!((2..5_000).contains(&m.loss_history().len()));
+        let huge: Vec<Vec<f32>> = x.iter().map(|r| r.iter().map(|v| v * 1e30).collect()).collect();
+        assert!(matches!(LogisticRegression::new(1e10, 50).fit(&huge, &y), Err(ForgeError::Diverged { .. })));
+    }
+
     // ---------- erreurs ----------
+
+    #[test]
+    fn a_target_that_is_not_a_class_is_refused() {
+        let x: Vec<Vec<f32>> = (0..101).map(|i| vec![i as f32]).collect();
+        let y: Vec<f32> = (0..101).map(|i| i as f32).collect();
+        assert!(matches!(LogisticRegression::new(0.1, 5).fit(&x, &y), Err(ForgeError::TooManyClasses { .. })));
+        for bad in [0.5, f32::NAN] {
+            let r = LogisticRegression::new(0.1, 5).fit(&x[..2], &[0.0, bad]);
+            assert!(matches!(r, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+        }
+    }
 
     #[test]
     fn empty_data_returns_error() {

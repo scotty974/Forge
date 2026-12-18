@@ -20,6 +20,7 @@ use ml::{
     metrics::{
         classification::{
             confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
+            labels::{CLASS_LABEL_EXPECTED, CLASS_LABEL_TOO_LARGE},
             distance::euclidian_distance,
             roc::RocCurve,
         },
@@ -896,6 +897,8 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     let mut headers = HashMap::new();
     let mut texts = HashMap::new();
     let mut rows = HashMap::new();
+    // valeurs des cibles numériques, par bloc « Charger CSV » et par colonne
+    let mut target_values: HashMap<(usize, String), Vec<f32>> = HashMap::new();
     let mut temp_files = TempFiles::default();
 
     for node in &graph.nodes {
@@ -917,6 +920,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                     .filter(|n| graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
                     .map(|n| n.params.target.clone())
                     .collect();
+                target_values.extend(targets.iter().filter_map(|t| Some(((node.id, t.clone()), dataset.column(t).ok()?))));
                 let excluded: Vec<&String> = params
                     .excluded
                     .iter()
@@ -1001,6 +1005,23 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                     node.params.target
                 ));
             }
+        }
+    }
+
+    // le moteur accepte plus de deux classes, mais pas encore l'affichage des résultats
+    for node in graph.nodes.iter().filter(|n| n.model_kind().is_classifier()) {
+        // seuls les fils « y » comptent : les variables peuvent venir d'une autre cible
+        let mut link = graph.input_link(node.id, Y);
+        while let Some(l) = link.filter(|l| graph.kind(l.from) != Some(BlockType::SelectTarget)) {
+            link = graph.input_link(l.from, Y);
+        }
+        let Some(select) = link.and_then(|l| graph.node(l.from)) else { continue };
+        let Some(load) = graph.upstream(select.id, |k| k == BlockType::LoadCsv) else { continue };
+        if let Some(y) = target_values.get(&(load, select.params.target.clone())) {
+            check_binary_labels("Studio::model", y).map_err(|e| match node.kind {
+                BlockType::GridSearch | BlockType::CrossValidate => folds_err(e, node.kind, node.model_kind()),
+                _ => err(e),
+            })?;
         }
     }
 
@@ -1313,6 +1334,11 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
+                // un second fichier peut avoir plus de classes que celui du modèle : pas
+                // encore affichable
+                if matches!(report, EvaluationReport::Classification { .. }) {
+                    check_binary_labels("Studio::evaluate", ctx.input(node.id, Y)?.as_target().map_err(err)?).map_err(err)?;
+                }
                 let (metrics, roc) = match report {
                     &EvaluationReport::Regression { r2, mae, rmse, .. } => (Metrics::Regression { r2, mae, rmse }, None),
                     &EvaluationReport::Classification { accuracy, precision, recall, f1, ref roc, .. } => {
@@ -1373,6 +1399,18 @@ fn err(e: ml::error::error::ForgeError) -> String {
             "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
                 .to_string()
         }
+        ForgeError::InvalidParameter { name: "class label", expected, value, .. } if expected == CLASS_LABEL_EXPECTED => format!(
+            "La cible contient {value} : une classe doit être un nombre entier. Utilisez une colonne de 0 et de 1, ou choisissez un modèle qui prédit une valeur numérique."
+        ),
+        ForgeError::InvalidParameter { name: "class label", expected, value, .. } if expected == CLASS_LABEL_TOO_LARGE => format!(
+            "La cible contient {value} : c'est trop grand pour un numéro de classe. Vérifiez que vous avez choisi la bonne colonne."
+        ),
+        ForgeError::TooManyClasses { count, max, .. } => format!(
+            "La cible a {count} valeurs différentes (max {max} classes) : elle ressemble à un nombre à prédire. Choisissez un modèle qui prédit une valeur numérique."
+        ),
+        ForgeError::MissingLabel { column, row, .. } => format!(
+            "La colonne cible « {column} » est vide à la ligne {row} (sans compter l'en-tête). Complétez cette case ou supprimez la ligne dans le fichier."
+        ),
         ForgeError::InvalidParameter { name: "feature value", .. } => {
             "Une colonne contient une case vide ou un nombre illisible. Ajoutez « Compléter les manques » après « Choisir la cible », ou excluez la colonne dans la page Données.".to_string()
         }
@@ -2502,6 +2540,148 @@ mod tests {
         // l'erreur produite par la bibliothèque est bien reconnue
         let lib = ml::metrics::classification::confusion_matrix::confusion_matrix(&[0.0, 1.0], &[2.0, 1.0]).unwrap_err();
         assert_eq!(err(lib), MULTICLASS_FR);
+    }
+
+    #[test]
+    fn more_than_two_classes_are_still_refused_before_training() {
+        let path = std::env::temp_dir().join("forge_studio_three_classes.csv");
+        let rows: String = (0..60).map(|i| format!("{},{},{}\n", i, i % 7, i / 20)).collect();
+        std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+        let path = path.to_string_lossy().to_string();
+        for kind in [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+            let mut g = Graph::demo(path.clone(), "y".into());
+            let reg = g.first(BlockType::is_model).unwrap();
+            let node = g.node_mut(reg).unwrap();
+            (node.kind, node.params) = (kind, Params::for_kind(kind));
+            assert_eq!(run_sync(g).unwrap_err(), MULTICLASS_FR, "{}", kind.title());
+        }
+        let (g, _, _) = search_demo(path.clone(), crate::graph::SearchModel::Knn);
+        assert!(run_sync(g).unwrap_err().ends_with(MULTICLASS_FR));
+        let (g, _) = validation_demo(path, crate::graph::SearchModel::Knn);
+        assert!(run_sync(g).unwrap_err().ends_with(MULTICLASS_FR));
+    }
+
+    #[test]
+    fn a_second_file_with_three_classes_is_refused_at_evaluation() {
+        let dir = std::env::temp_dir();
+        let two: String = (0..60).map(|i| format!("{},{},{}\n", i, i % 7, i / 30)).collect();
+        let (a, b) = (dir.join("forge_studio_two.csv"), dir.join("forge_studio_then_three.csv"));
+        std::fs::write(&a, format!("a,b,y\n{two}")).unwrap();
+        let three: String = (0..60).map(|i| format!("{},{},{}\n", i, i % 7, i / 20)).collect();
+        std::fs::write(&b, format!("a,b,y\n{three}")).unwrap();
+        let mut g = Graph::demo(a.to_string_lossy().to_string(), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let node = g.node_mut(reg).unwrap();
+        (node.kind, node.params) = (BlockType::ClassificationTree, Params::for_kind(BlockType::ClassificationTree));
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        let load = g.add(BlockType::LoadCsv, iced::Point::ORIGIN);
+        g.node_mut(load).unwrap().params.path = b.to_string_lossy().to_string();
+        let target = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+        g.node_mut(target).unwrap().params.target = "y".into();
+        g.connect(load, DATASET, target, DATASET).unwrap();
+        g.connect(target, X, eval, X).unwrap();
+        g.connect(target, Y, eval, Y).unwrap();
+        match run_sync(g) {
+            Err(e) => assert!(e.ends_with(MULTICLASS_FR), "{e}"),
+            Ok(r) => panic!("{:?} {:?}", r.eval(eval).unwrap().metrics.score(), r.eval(eval).unwrap().confusion()),
+        }
+    }
+
+    #[test]
+    fn an_unusable_target_in_a_second_file_is_explained_in_french() {
+        let write = |name: &str, target: fn(usize) -> String| {
+            let rows: String = (0..120).map(|i| format!("{i},{},{}\n", i % 7, target(i))).collect();
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let train = write("forge_studio_first_file.csv", |i| (i / 60).to_string());
+        let cases: [(&str, fn(usize) -> String, &str); 3] = [
+            ("forge_studio_second_quarters.csv", |i| (i as f32 / 4.0).to_string(), "La cible contient 0.25 : une classe doit être un nombre entier"),
+            ("forge_studio_second_dates.csv", |i| (20_240_101 + i % 2).to_string(), "trop grand pour un numéro de classe"),
+            ("forge_studio_second_prices.csv", |i| i.to_string(), "La cible a 120 valeurs différentes (max 100 classes)"),
+        ];
+        for (name, target, says) in cases {
+            let mut g = Graph::demo(train.clone(), "y".into());
+            let reg = g.first(BlockType::is_model).unwrap();
+            let node = g.node_mut(reg).unwrap();
+            (node.kind, node.params) = (BlockType::ClassificationTree, Params::for_kind(BlockType::ClassificationTree));
+            let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+            let load = g.add(BlockType::LoadCsv, iced::Point::ORIGIN);
+            g.node_mut(load).unwrap().params.path = write(name, target);
+            let select = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+            g.node_mut(select).unwrap().params.target = "y".into();
+            g.connect(load, DATASET, select, DATASET).unwrap();
+            g.connect(select, X, eval, X).unwrap();
+            g.connect(select, Y, eval, Y).unwrap();
+            let e = run_sync(g).unwrap_err();
+            assert!(e.contains(says), "{name} : {e}");
+        }
+    }
+
+    #[test]
+    fn err_explains_unusable_class_targets_in_french() {
+        use ml::{
+            error::error::ForgeError, input_treat::dataset::TextColumn, metrics::classification::labels::distinct_classes,
+            preprocessing::label::LabelEncoder,
+        };
+        // erreurs produites par la bibliothèque, pour suivre ses textes
+        let text = |r: Result<Vec<f32>, ForgeError>| err(r.unwrap_err());
+        assert!(text(distinct_classes("t", &[0.0, 2.5])).contains("La cible contient 2.5 : une classe doit être un nombre entier"));
+        assert!(text(distinct_classes("t", &[0.0, 16_777_216.0])).contains("trop grand pour un numéro de classe"));
+        let many: Vec<f32> = (0..101).map(|i| i as f32).collect();
+        assert!(text(distinct_classes("t", &many)).starts_with("La cible a 101 valeurs différentes (max 100 classes)"));
+        let column = TextColumn::new("espece".into(), vec!["lys".into(), "".into()]);
+        assert!(text(LabelEncoder::new().fit_transform(&column)).starts_with("La colonne cible « espece » est vide à la ligne 2"));
+    }
+
+    #[test]
+    fn a_fractional_target_is_explained_in_french() {
+        // 0,2 et 0,9 s'arrondissent à 0 et 1, mais ce ne sont pas des classes
+        let rows: String = (0..60).map(|i| format!("{i},{},{}\n", i % 7, if i < 30 { 0.2 } else { 0.9 })).collect();
+        let path = std::env::temp_dir().join("forge_studio_fractional.csv");
+        std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+        let path = path.to_string_lossy().to_string();
+        let mut graphs: Vec<Graph> = [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree]
+            .into_iter()
+            .map(|kind| {
+                let mut g = Graph::demo(path.clone(), "y".into());
+                let reg = g.first(BlockType::is_model).unwrap();
+                let node = g.node_mut(reg).unwrap();
+                (node.kind, node.params) = (kind, Params::for_kind(kind));
+                g
+            })
+            .collect();
+        graphs.push(search_demo(path.clone(), crate::graph::SearchModel::Knn).0);
+        graphs.push(validation_demo(path, crate::graph::SearchModel::Knn).0);
+        for g in graphs {
+            let e = run_sync(g).unwrap_err();
+            assert!(e.contains("une classe doit être un nombre entier"), "{e}");
+        }
+    }
+
+    #[test]
+    fn only_the_target_of_the_y_wire_is_checked() {
+        // y (0 / 1) vient du premier fichier, x d'un second dont la cible a trois classes
+        let dir = std::env::temp_dir();
+        let write = |name: &str, per_class: usize| {
+            let rows: String = (0..60).map(|i| format!("{},{},{}\n", i, i % 7, i / per_class)).collect();
+            let path = dir.join(name);
+            std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let mut g = Graph::demo(write("forge_studio_y_two.csv", 30), "y".into());
+        let reg = g.first(BlockType::is_model).unwrap();
+        let node = g.node_mut(reg).unwrap();
+        (node.kind, node.params) = (BlockType::ClassificationTree, Params::for_kind(BlockType::ClassificationTree));
+        let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+        let load = g.add(BlockType::LoadCsv, iced::Point::ORIGIN);
+        g.node_mut(load).unwrap().params.path = write("forge_studio_x_three.csv", 20);
+        let target = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+        g.node_mut(target).unwrap().params.target = "y".into();
+        g.connect(load, DATASET, target, DATASET).unwrap();
+        g.connect(target, X, split, X).unwrap();
+        assert!(run_sync(g).is_ok());
     }
 
     #[test]

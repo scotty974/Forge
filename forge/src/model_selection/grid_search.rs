@@ -249,7 +249,7 @@ pub struct GridSearchResult {
 /// constructible), puis pour chaque pli de chaque candidat, puis une
 /// dernière fois pour le ré-entraînement du meilleur.
 ///
-/// Les réglages communs (métrique, étiquettes binaires en classification,
+/// Les réglages communs (métrique, étiquettes entières en classification,
 /// découpage en plis) sont vérifiés avant tout candidat : leur erreur est
 /// renvoyée immédiatement. Les plis sont calculés une seule fois et partagés
 /// par tous les candidats. Si tous les candidats échouent, l'erreur
@@ -263,6 +263,7 @@ where
     cv: Cv,
     scoring: Option<Scoring>,
     refit: bool,
+    class_names: Vec<String>,
 }
 
 impl<F> GridSearch<F>
@@ -272,7 +273,7 @@ where
     /// Par défaut : `Cv::default()` (5 plis mélangés, stratifiés si
     /// classification), métrique par défaut de la tâche, refit activé.
     pub fn new(grid: ParamGrid, factory: F) -> Self {
-        GridSearch { grid, factory, cv: Cv::default(), scoring: None, refit: true }
+        GridSearch { grid, factory, cv: Cv::default(), scoring: None, refit: true, class_names: Vec::new() }
     }
 
     pub fn with_cv(mut self, cv: Cv) -> Self {
@@ -287,6 +288,13 @@ where
 
     pub fn with_refit(mut self, refit: bool) -> Self {
         self.refit = refit;
+        self
+    }
+
+    /// Cible texte : les noms de ses classes, qui comptent même sans aucune ligne
+    /// (voir `cross_validate_with_names`). Sans effet si vide.
+    pub fn with_class_names(mut self, names: &[String]) -> Self {
+        self.class_names = names.to_vec();
         self
     }
 
@@ -352,11 +360,11 @@ where
 
         // réglages communs à tous les candidats : vérifiés une seule fois,
         // avant la boucle ; l'erreur d'origine est renvoyée telle quelle
-        // (métrique d'une autre tâche, étiquettes non binaires, n_splits
+        // (métrique d'une autre tâche, étiquettes non entières, n_splits
         // invalide, classe trop petite pour la stratification...)
         let scoring = self.scoring.unwrap_or_else(|| Scoring::default_for(task));
-        check_setup(CONTEXT, task, scoring, y)?;
-        let folds = self.cv.split(y, task)?;
+        let target = check_setup(CONTEXT, task, scoring, y, &self.class_names)?;
+        let folds = self.cv.split(&target.y, task)?;
 
         let n_candidates = candidates.len();
         let total = n_candidates * folds.len();
@@ -384,7 +392,7 @@ where
                 Ok(model)
             };
             // un événement avant chaque pli ; Stop arrête la recherche
-            let cv = cross_validate_folds(build, x, y, &folds, scoring, &mut || {
+            let cv = cross_validate_folds(build, x, &target, &folds, scoring, &mut || {
                 let answer = on_event(SearchEvent::Training { done, total });
                 done += 1;
                 if matches!(answer, Control::Stop) {
@@ -1096,7 +1104,7 @@ mod tests {
 
     // ---------- réglages communs : échec immédiat ----------
 
-    use crate::metrics::classification::confusion_matrix::BINARY_LABEL_EXPECTED;
+    use crate::metrics::classification::labels::CLASS_LABEL_EXPECTED;
 
     // factory Shifted qui compte ses appels
     fn counted<'a>(calls: &'a Cell<usize>) -> impl Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + 'a {
@@ -1115,9 +1123,29 @@ mod tests {
     }
 
     #[test]
-    fn three_class_target_fails_fast() {
+    fn three_classes_are_searched_and_refitted() {
         let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
         let y: Vec<f32> = (0..30).map(|i| (i / 10) as f32).collect();
+        for scoring in [Scoring::Accuracy, Scoring::Precision, Scoring::Recall, Scoring::F1] {
+            let calls = Cell::new(0);
+            // k = toutes les lignes d'entraînement d'un pli : toujours la même réponse
+            let r = GridSearch::new(ParamGrid::new().add_usize("k", &[20, 1]), counted_knn(&calls))
+                .with_cv(Cv::Auto(KFold::new(3).with_shuffle(2)))
+                .with_scoring(scoring)
+                .fit(&x, &y)
+                .unwrap();
+            assert_eq!((r.report.best_index, r.report.split), (1, SplitKind::Stratified));
+            assert!(r.report.best_score > 0.8, "{} : {}", scoring.name(), r.report.best_score);
+            let model = r.best_model.unwrap();
+            assert_eq!(model.classes(), [0.0, 1.0, 2.0]);
+            assert_eq!(model.predict(&x).unwrap(), y);
+        }
+    }
+
+    #[test]
+    fn a_target_that_is_not_a_class_fails_fast() {
+        let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
+        let y: Vec<f32> = (0..30).map(|i| (i / 10) as f32 * 1.25).collect();
         for scoring in [None, Some(Scoring::Accuracy), Some(Scoring::Precision), Some(Scoring::Recall), Some(Scoring::F1)] {
             let calls = Cell::new(0);
             let mut search = GridSearch::new(ParamGrid::new().add_usize("k", &[1, 3, 5]), counted_knn(&calls))
@@ -1130,7 +1158,7 @@ mod tests {
                 matches!(
                     r,
                     Err(ForgeError::InvalidParameter { context: "GridSearch::fit", name: "class label", value, expected })
-                        if value == 2.0 && expected == BINARY_LABEL_EXPECTED
+                        if value == 1.25 && expected == CLASS_LABEL_EXPECTED
                 ),
                 "{:?}",
                 r.err()

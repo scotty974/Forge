@@ -1,4 +1,4 @@
-use crate::error::error::ForgeError;
+use crate::{error::error::ForgeError, preprocessing::label::{LabelEncoder, mixed_labels}};
 
 // Valeur d'une cellule texte vide dans le CSV (donnée manquante)
 pub const MISSING_TEXT: &str = "";
@@ -145,6 +145,12 @@ impl Dataset {
         features: &[&str],
         target: &str,
     ) -> Result<(Vec<Vec<f32>>, Vec<f32>), ForgeError> {
+        let x = self.feature_rows(features, target)?;
+        Ok((x, self.column(target)?))
+    }
+
+    // Les colonnes `features` de chaque ligne ; `target` ne doit pas en faire partie
+    fn feature_rows(&self, features: &[&str], target: &str) -> Result<Vec<Vec<f32>>, ForgeError> {
         if features.is_empty() {
             return Err(ForgeError::EmptyData {
                 context: "Dataset::select_features : features is empty",
@@ -170,10 +176,8 @@ impl Dataset {
         for name in features {
             indices.push(self.column_index(name)?);
         }
-        let target_index = self.column_index(target)?;
 
         let mut x = Vec::new();
-        let mut y = Vec::new();
 
         for row in &self.rows {
             let mut x_row = Vec::with_capacity(indices.len());
@@ -181,10 +185,86 @@ impl Dataset {
                 x_row.push(row[i]);
             }
             x.push(x_row);
-            y.push(row[target_index]);
         }
 
+        Ok(x)
+    }
+
+    // Comme `select_features`, pour une classification : la cible peut aussi être une
+    // colonne texte. Elle devient alors des numéros de classe, et le dernier élément donne
+    // leurs noms (la classe i s'appelle `noms[i]`) ; il est vide pour une cible numérique.
+    // `select_features`, lui, refuse une cible texte : ses numéros n'ont pas d'ordre, une
+    // régression qui les apprendrait ne voudrait rien dire.
+    // Les numéros sont appris sur CE fichier : pour évaluer un modèle sur un autre fichier,
+    // voir `select_labels_with`.
+    pub fn select_labels(
+        &self,
+        features: &[&str],
+        target: &str,
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>, Vec<String>), ForgeError> {
+        let Ok(column) = self.text_column(target) else {
+            let (x, y) = self.select_features(features, target)?;
+            return Ok((x, y, Vec::new()));
+        };
+        let x = self.feature_rows(features, target)?;
+        let mut encoder = LabelEncoder::new();
+        let y = encoder.fit_transform(column)?;
+        Ok((x, y, encoder.names().to_vec()))
+    }
+
+    // Comme `split_target`, pour une classification (voir `select_labels`)
+    pub fn split_labels(&self, target: &str) -> Result<(Vec<Vec<f32>>, Vec<f32>, Vec<String>), ForgeError> {
+        self.select_labels(&self.features_without(target)?, target)
+    }
+
+    // Comme `select_labels`, pour un second fichier (lignes de test) : `class_names` sont les
+    // noms rendus par `select_labels` à l'entraînement, ou `ModelFile::class_names`. Une
+    // étiquette garde ainsi son numéro même si ce fichier n'a pas toutes les classes.
+    // `class_names` vide : le modèle a appris une cible numérique, celle-ci doit l'être aussi.
+    // Étiquette inconnue, ou mélange de noms et de nombres : `ClassLabel`, qui la nomme.
+    pub fn select_labels_with(
+        &self,
+        features: &[&str],
+        target: &str,
+        class_names: &[String],
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>), ForgeError> {
+        const CONTEXT: &str = "Dataset::select_labels_with";
+        let x = self.feature_rows(features, target)?;
+        let y = match self.text_column(target) {
+            Ok(column) if class_names.is_empty() => {
+                // l'étiquette à nommer est celle qui n'est pas un nombre, pas la première ligne
+                let text = |v: &&String| !v.trim().is_empty() && v.trim().parse::<f32>().is_err();
+                let label = column.values().iter().find(text).or(column.values().first());
+                return Err(mixed_labels(CONTEXT, class_names, label.map_or("", String::as_str)));
+            }
+            Ok(column) => LabelEncoder::from_names(class_names)?.transform_column(column)?,
+            Err(_) => {
+                let y = self.column(target)?;
+                if !class_names.is_empty() && !y.is_empty() {
+                    return Err(match y.iter().find(|v| !v.is_nan()) {
+                        Some(label) => mixed_labels(CONTEXT, class_names, label),
+                        // colonne entièrement vide : lue comme des nombres manquants
+                        None => ForgeError::MissingLabel { context: CONTEXT, column: target.to_string(), row: 1 },
+                    });
+                }
+                y
+            }
+        };
         Ok((x, y))
+    }
+
+    // Comme `split_labels`, pour un second fichier (voir `select_labels_with`). Ses colonnes
+    // doivent être dans le même ordre qu'à l'entraînement.
+    pub fn split_labels_with(&self, target: &str, class_names: &[String]) -> Result<(Vec<Vec<f32>>, Vec<f32>), ForgeError> {
+        self.select_labels_with(&self.features_without(target)?, target, class_names)
+    }
+
+    // Toutes les colonnes numériques sauf `target`, qui doit exister (texte ou nombre)
+    fn features_without(&self, target: &str) -> Result<Vec<&str>, ForgeError> {
+        if self.text_column(target).is_err() {
+            self.column_index(target)?;
+        }
+        Ok(self.headers.iter().map(String::as_str).filter(|h| *h != target).collect())
     }
 
     pub fn split_target(&self, target: &str) -> Result<(Vec<Vec<f32>>, Vec<f32>), ForgeError> {
@@ -236,6 +316,84 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    // ---------- cible texte, second fichier ----------
+
+    #[test]
+    fn without_names_the_error_gives_the_label_that_is_not_a_number() {
+        use crate::input_treat::loader::parse_csv;
+        let ds = parse_csv("x,note\n1,3\n2,5\n3,abc\n").unwrap();
+        let e = ds.split_labels_with("note", &[]).unwrap_err().to_string();
+        assert!(e.contains("« abc »"), "{e}");
+    }
+
+    #[test]
+    fn a_blank_label_column_is_missing_even_when_it_was_read_as_numbers() {
+        use crate::input_treat::loader::parse_csv;
+        let ds = parse_csv("x,espece\n1,\n2,\n").unwrap();
+        let names = ["lys".to_string(), "rose".to_string()];
+        let r = ds.split_labels_with("espece", &names);
+        assert!(matches!(r, Err(ForgeError::MissingLabel { ref column, row: 1, .. }) if column == "espece"), "{r:?}");
+        // un vrai nombre reste un mélange de noms et de nombres
+        let ds = parse_csv("x,espece\n1,7\n2,\n").unwrap();
+        let e = ds.split_labels_with("espece", &names).unwrap_err().to_string();
+        assert!(e.contains("label 7"), "{e}");
+    }
+
+    #[test]
+    fn a_second_file_is_numbered_like_the_first() {
+        use crate::{
+            classification::knn::KNearestNeighbors, input_treat::loader::parse_csv,
+            model::{evaluate::{EvaluationReport, evaluate_with_names}, model::Model, persist::ModelFile},
+        };
+        let train = parse_csv("x,espece\n0,lys\n10,rose\n20,tulipe\n").unwrap();
+        // sans « lys » : appris sur ce seul fichier, rose vaudrait 0
+        let test = parse_csv("x,espece\n10.5,rose\n20.5,tulipe\n").unwrap();
+        let (x, y, names) = train.split_labels("espece").unwrap();
+        let mut m = KNearestNeighbors::new(1);
+        m.fit(&x, &y).unwrap();
+        // les noms viennent de `split_labels`, ou du fichier du modèle relu
+        let file = ModelFile::new(&m, vec!["x".into()]).unwrap().with_class_names(&names).to_json().unwrap();
+        for names in [names, ModelFile::from_json(&file).unwrap().class_names] {
+            let (x, y) = test.split_labels_with("espece", &names).unwrap();
+            let EvaluationReport::Classification { accuracy, .. } = evaluate_with_names(&m, &x, &y, &names).unwrap() else { panic!() };
+            assert_eq!((accuracy, y), (1.0, vec![1.0, 2.0]));
+            assert_eq!(test.select_labels_with(&["x"], "espece", &names).unwrap().1, [1.0, 2.0]);
+            // une seule étiquette dans le fichier de test : permis
+            let one = parse_csv("x,espece\n10.5,rose\n").unwrap();
+            assert_eq!(one.split_labels_with("espece", &names).unwrap().1, [1.0]);
+        }
+    }
+
+    #[test]
+    fn a_second_csv_is_read_with_the_known_names() {
+        use crate::input_treat::loader::parse_csv;
+        let names = headers(&["lys", "rose", "tulipe"]);
+        let y = |csv: &str| parse_csv(csv).unwrap().split_labels_with("e", &names).map(|(_, y)| y);
+        // espaces, ordre, classes absentes, autre colonne texte avec des cases vides
+        assert_eq!(y("x,v,e\n1,Paris,\" tulipe \"\n2,,  rose\n").unwrap(), [2.0, 1.0]);
+        assert_eq!(y("x,e\n1,tulipe\n").unwrap(), [2.0]);
+        // la casse compte
+        let e = y("x,e\n1,lys\n2,Rose\n").unwrap_err();
+        assert!(matches!(e, ForgeError::ClassLabel { .. }) && e.to_string().contains("« Rose »"), "{e}");
+        assert!(matches!(y("x,e\n1,lys\n2,\n"), Err(ForgeError::MissingLabel { row: 2, .. })));
+    }
+
+    #[test]
+    fn a_second_file_with_other_labels_is_an_error_that_names_one() {
+        use crate::input_treat::loader::parse_csv;
+        let names = ["lys", "rose"].map(String::from);
+        let named = parse_csv("x,y\n1,rose\n2,iris\n").unwrap();
+        let numeric = parse_csv("x,y\n1,4\n2,7\n").unwrap();
+        for (ds, names, label) in [(&named, &names[..], "« iris »"), (&named, &[][..], "« rose »"), (&numeric, &names[..], "label 4")] {
+            let r = ds.split_labels_with("y", names);
+            assert!(matches!(r, Err(ref e @ ForgeError::ClassLabel { .. }) if e.to_string().contains(label)), "{r:?}");
+        }
+        // cible numérique des deux côtés : les nombres restent tels quels
+        assert_eq!(numeric.split_labels_with("y", &[]).unwrap().1, [4.0, 7.0]);
+        assert!(matches!(named.split_labels_with("absente", &names), Err(ForgeError::UnknowColumn { .. })));
+        assert!(matches!(named.select_labels_with(&["y"], "y", &names), Err(ForgeError::DuplicateColumn { .. })));
     }
 
     // ---------- new ----------
@@ -651,6 +809,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // ---------- cible texte ----------
+
+    #[test]
+    fn a_text_target_becomes_class_numbers_with_their_names() {
+        let ds = Dataset::with_text_columns(
+            headers(&["a", "b"]),
+            vec![vec![1.0, 5.0], vec![2.0, 6.0], vec![3.0, 7.0]],
+            vec![text("espece", &["rose", "lys", "rose"]), text("ville", &["Paris", "", "Lyon"])],
+        )
+        .unwrap();
+        let (x, y, names) = ds.split_labels("espece").unwrap();
+        assert_eq!(x, [[1.0, 5.0], [2.0, 6.0], [3.0, 7.0]]);
+        assert_eq!((y, names), (vec![1.0, 0.0, 1.0], vec!["lys".to_string(), "rose".to_string()]));
+        assert_eq!(ds.select_labels(&["b"], "espece").unwrap().0, [[5.0], [6.0], [7.0]]);
+        // cible numérique : comme split_target
+        let (x, y) = ds.split_target("a").unwrap();
+        assert_eq!(ds.split_labels("a").unwrap(), (x, y, vec![]));
+
+        assert!(matches!(ds.split_labels("ville"), Err(ForgeError::MissingLabel { row: 2, .. })));
+        assert!(matches!(ds.split_labels("absente"), Err(ForgeError::UnknowColumn { .. })));
+        // une régression ne doit pas apprendre des numéros de classe
+        assert!(matches!(ds.split_target("espece"), Err(ForgeError::UnknowColumn { .. })));
     }
 
     // ---------- text_column ----------

@@ -107,6 +107,14 @@ impl Model for Prepared {
         self.model.predict_proba(&self.transform(x)?)
     }
 
+    fn classes(&self) -> &[f32] {
+        self.model.classes()
+    }
+
+    fn predict_class_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<Vec<f32>>>, ForgeError> {
+        self.model.predict_class_proba(&self.transform(x)?)
+    }
+
     fn name(&self) -> &'static str {
         self.model.name()
     }
@@ -195,6 +203,19 @@ mod tests {
         assert_eq!(m.predict(&[vec![1.0]]).unwrap(), [0.0]);
         assert_eq!(m.task(), Task::Classification);
         assert!(m.predict_proba(&[vec![9.0]]).unwrap().is_some());
+    }
+
+    #[test]
+    fn classes_and_their_probabilities_go_through_the_preparation() {
+        let mut m = Prepared::new(&[PrepStep::Scale], Box::new(KNearestNeighbors::new(1)));
+        assert!(m.classes().is_empty());
+        m.fit(&[vec![0.0], vec![10.0], vec![20.0]], &[7.0, 3.0, 10.0]).unwrap();
+        assert_eq!(m.classes(), [3.0, 7.0, 10.0]);
+        // sans la mise à l'échelle, 1, 9 et 19 seraient tous les plus proches de 20
+        let x = [vec![1.0], vec![9.0], vec![19.0]];
+        assert_eq!(m.predict(&x).unwrap(), [7.0, 3.0, 10.0]);
+        assert_eq!(m.predict_class_proba(&x).unwrap().unwrap(), [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(m.predict_proba(&x).unwrap().is_none());
     }
 
     #[test]

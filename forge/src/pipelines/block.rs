@@ -1,11 +1,11 @@
 use crate::{
-    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, error::error::ForgeError, input_treat::loader::load_csv, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, model::{
+    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
         callback::{Control, EpochInfo},
-        evaluate::evaluate,
+        evaluate::evaluate_with_names,
         model::{Model, Task},
-    }, model_selection::{cross_validation::cross_validate_detailed, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, one_hot::OneHotEncoder, prepared::{PrepStep, Prepared}, scaler::StandardScaler}, tree::decision_tree::DecisionTree, utils::split::train_test_split,
+    }, model_selection::{cross_validation::cross_validate_with_names, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, label::{class_numbers, mixed_labels}, one_hot::OneHotEncoder, prepared::{PrepStep, Prepared}, scaler::StandardScaler}, tree::decision_tree::DecisionTree, utils::split::train_test_split,
 };
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 pub const DATASET: &str = "dataset";
 pub const X: &str = "x";
@@ -34,8 +34,9 @@ pub enum BlockKind {
     },
     Impute {strategy: ImputerStrategy},
     // Dataset -> Dataset : les colonnes texte deviennent des colonnes 0/1.
-    // À placer entre LoadCsv et SplitTarget.
-    OneHotEncode,
+    // À placer entre LoadCsv et SplitTarget. `target` : la colonne à prédire si elle est
+    // texte ; elle n'est pas encodée, sinon la réponse ferait partie des variables.
+    OneHotEncode { target: Option<String> },
     StandardScale,
     SimpleLinearRegression,
     KNearestNeighbors {
@@ -46,7 +47,7 @@ pub enum BlockKind {
         epochs: usize,
         tol: Option<f32>,
     },
-    // Régression ou oui / non selon `task`. max_depth None : illimitée
+    // Régression ou classification selon `task`. max_depth None : illimitée
     DecisionTree {
         task: Task,
         max_depth: Option<usize>,
@@ -116,7 +117,7 @@ impl BlockKind {
         match self {
             BlockKind::LoadCsv { .. } => "LoadCsv",
             BlockKind::Impute { .. } => "Imputer",
-            BlockKind::OneHotEncode => "OneHotEncoder",
+            BlockKind::OneHotEncode { .. } => "OneHotEncoder",
             BlockKind::SplitTarget { .. } => "SplitTarget",
             BlockKind::TrainTestSplit { .. } => "TrainTestSplit",
             BlockKind::StandardScale => "Scaler",
@@ -148,7 +149,7 @@ impl BlockKind {
                 },
             ],
             BlockKind::LoadCsv { .. } => vec![],
-            BlockKind::SplitTarget { .. } | BlockKind::OneHotEncode => vec![Port {
+            BlockKind::SplitTarget { .. } | BlockKind::OneHotEncode { .. } => vec![Port {
                 name: DATASET,
                 value_type: ValueType::Dataset,
             }],
@@ -205,7 +206,7 @@ impl BlockKind {
 
     pub fn outputs(&self) -> Vec<Port> {
         match self {
-            BlockKind::LoadCsv { .. } | BlockKind::OneHotEncode => vec![Port {
+            BlockKind::LoadCsv { .. } | BlockKind::OneHotEncode { .. } => vec![Port {
                 name: DATASET,
                 value_type: ValueType::Dataset,
             }],
@@ -300,23 +301,25 @@ impl BlockKind {
 
             BlockKind::SplitTarget { target } => {
                 let dataset = input(inputs, DATASET)?.as_dataset()?;
-                let (x, y) = dataset.split_target(target)?;
+                // une cible texte devient des numéros de classe, avec leurs noms
+                let (x, y, names) = dataset.split_labels(target)?;
                 Ok(HashMap::from([
                     (X, Value::Features(x)),
-                    (Y, Value::Target(y)),
+                    (Y, Value::target(y, names)),
                 ]))
             }
 
             BlockKind::TrainTestSplit { test_size, seed } => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let target = input(inputs, Y)?;
+                let (y, names) = (target.as_target()?, target.class_names().to_vec());
 
                 let (x_train, x_test, y_train, y_test) = train_test_split(x, y, *test_size, *seed)?;
                 Ok(HashMap::from([
                     (X_TRAIN, Value::Features(x_train)),
                     (X_TEST, Value::Features(x_test)),
-                    (Y_TRAIN, Value::Target(y_train)),
-                    (Y_TEST, Value::Target(y_test)),
+                    (Y_TRAIN, Value::target(y_train, names.clone())),
+                    (Y_TEST, Value::target(y_test, names)),
                 ]))
             }
 
@@ -341,18 +344,20 @@ impl BlockKind {
 
             }
 
-            BlockKind::OneHotEncode => {
+            BlockKind::OneHotEncode { target } => {
                 let dataset = input(inputs, DATASET)?.as_dataset()?;
+                let columns: Vec<TextColumn> =
+                    dataset.text_columns().iter().filter(|c| target.as_deref() != Some(c.name())).cloned().collect();
 
                 // pas de colonne texte : rien à encoder, le dataset passe tel quel
-                if dataset.text_columns().is_empty() {
+                if columns.is_empty() {
                     return Ok(HashMap::from([(DATASET, Value::Dataset(dataset.clone()))]));
                 }
 
                 // apprend les catégories sur toutes les lignes, avant la séparation
                 // train / test (même place que l'Imputer et le Scaler)
                 let mut encoder = OneHotEncoder::new();
-                encoder.fit(dataset.text_columns())?;
+                encoder.fit(&columns)?;
                 let encoded = encoder.transform_dataset(dataset)?;
 
                 Ok(HashMap::from([(DATASET, Value::Dataset(encoded))]))
@@ -360,7 +365,7 @@ impl BlockKind {
 
             BlockKind::SimpleLinearRegression => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let y = target_for(inputs, Task::Regression)?;
 
                 let mut model = LinearRegression::new();
                 model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
@@ -370,7 +375,7 @@ impl BlockKind {
 
             BlockKind::MultipleLinearRegression { lr, epochs, tol , alpha} => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let y = target_for(inputs, Task::Regression)?;
 
                 let mut model = MultipleLinearRegression::new(*lr, *epochs).with_alpha(*alpha);
                 if let Some(t) = tol {
@@ -391,7 +396,7 @@ impl BlockKind {
                 }
                 model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
 
-                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+                Ok(HashMap::from([(MODEL, Value::model(Box::new(model), class_names(inputs)?))]))
             }
 
             BlockKind::KNearestNeighbors { k } =>{
@@ -401,12 +406,12 @@ impl BlockKind {
                 let mut model = KNearestNeighbors::new(*k);
                 model.fit(x, y)?;
 
-                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+                Ok(HashMap::from([(MODEL, Value::model(Box::new(model), class_names(inputs)?))]))
             }
 
             BlockKind::DecisionTree { task, max_depth, min_samples_split } => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let y = target_for(inputs, *task)?;
 
                 let mut model = DecisionTree::new(*task).with_min_samples_split(*min_samples_split);
                 if let Some(d) = max_depth {
@@ -414,18 +419,21 @@ impl BlockKind {
                 }
                 model.fit(x, y)?;
 
-                Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
+                Ok(HashMap::from([(MODEL, Value::model(Box::new(model), class_names(inputs)?))]))
             }
 
             BlockKind::GridSearch { space, split, n_splits, scoring, seed, fold_prep } => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let y = target_for(inputs, space.task())?;
+
+                let names = class_names(inputs)?;
 
                 split.check_task(space.task())?;
                 let x_folds = if fold_prep.is_empty() { x } else { input(inputs, X_RAW)?.as_features()? };
                 // le modèle final est ré-entraîné ici, sur `x` et non sur les lignes des plis
                 let mut search = GridSearch::new(space.param_grid(), |p| prepared(fold_prep, space.build(p)?))
                     .with_cv(split.cv(*n_splits, *seed))
+                    .with_class_names(&names)
                     .with_refit(false);
                 if let Some(s) = scoring {
                     search = search.with_scoring(*s);
@@ -440,23 +448,24 @@ impl BlockKind {
                 model.fit_with_callback(x, y, &mut |info| on_event(BlockEvent::Epoch(info)))?;
 
                 Ok(HashMap::from([
-                    (MODEL, Value::Model(model)),
+                    (MODEL, Value::model(model, names)),
                     (SEARCH, Value::Search(result.report)),
                 ]))
             }
 
             BlockKind::CrossValidate { space, split, n_splits, scoring, seed, fold_prep } => {
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                let y = target_for(inputs, space.task())?;
 
                 split.check_task(space.task())?;
                 let params = space.single()?;
-                let report = cross_validate_detailed(
+                let report = cross_validate_with_names(
                     || prepared(fold_prep, space.build(&params)?),
                     x,
                     y,
                     &split.cv(*n_splits, *seed),
                     *scoring,
+                    input(inputs, Y)?.class_names(),
                     &mut |done, total| on_event(BlockEvent::Progress { done, total }),
                 )?;
 
@@ -466,9 +475,13 @@ impl BlockKind {
             BlockKind::Evaluate => {
                 let model = input(inputs, MODEL)?.as_model()?;
                 let x = input(inputs, X)?.as_features()?;
-                let y = input(inputs, Y)?.as_target()?;
+                target_for(inputs, model.task())?;
 
-                let report = evaluate(model, x, y)?;
+                // les numéros du modèle, pas ceux de la cible : venue d'un autre fichier,
+                // elle peut numéroter les mêmes noms autrement
+                let names = input(inputs, MODEL)?.class_names();
+                let y = labels_for_model(names, input(inputs, Y)?)?;
+                let report = evaluate_with_names(model, x, &y, names)?;
 
                 Ok(HashMap::from([(REPORT, Value::Report(report))]))
             }
@@ -488,6 +501,50 @@ fn input<'a>(
             context: "BlockKind::run",
             port: name.to_string(),
         })
+}
+
+// La cible d'un modèle. Une cible texte n'a que des numéros de classe, sans ordre ni
+// distance : une régression les apprendrait sans erreur, pour rien.
+fn target_for<'a>(inputs: &HashMap<&'static str, &'a Value>, task: Task) -> Result<&'a [f32], ForgeError> {
+    let value = input(inputs, Y)?;
+    if task == Task::Regression && !value.class_names().is_empty() {
+        return Err(ForgeError::InvalidConfig {
+            context: "BlockKind::target",
+            reason: "the target is text : it needs a classification model, not a regression".to_string(),
+        });
+    }
+    value.as_target()
+}
+
+// Les noms des classes de la cible branchée, à garder avec le modèle entraîné dessus
+fn class_names(inputs: &HashMap<&'static str, &Value>) -> Result<Vec<String>, ForgeError> {
+    Ok(input(inputs, Y)?.class_names().to_vec())
+}
+
+// Les étiquettes de `target`, avec les numéros de classe du modèle : c'est le nom qui fait le
+// lien. Toute la cible est vérifiée, même un nom absent des lignes évaluées : sinon la même
+// pipeline passerait ou non selon la graine de la séparation.
+fn labels_for_model<'a>(model_names: &[String], target: &'a Value) -> Result<Cow<'a, [f32]>, ForgeError> {
+    const CONTEXT: &str = "BlockKind::evaluate";
+    let (y, names) = (target.as_target()?, target.class_names());
+    if names == model_names {
+        return Ok(Cow::Borrowed(y));
+    }
+    if names.is_empty() {
+        return Err(y.first().map_or(ForgeError::EmptyData { context: CONTEXT }, |label| mixed_labels(CONTEXT, model_names, label)));
+    }
+    if model_names.is_empty() {
+        return Err(mixed_labels(CONTEXT, model_names, &names[0]));
+    }
+    // numéro dans la cible -> numéro dans le modèle
+    let numbers = class_numbers(CONTEXT, model_names, names)?;
+    y.iter()
+        .map(|&v| {
+            let class = class_label(CONTEXT, v)?;
+            let number = if class < 0.0 { None } else { numbers.get(class as usize) };
+            number.copied().ok_or_else(|| ForgeError::ClassLabel { context: CONTEXT, problem: LabelProblem::Unnamed { class, names: names.len() } })
+        })
+        .collect()
 }
 
 // Le modèle d'un pli, avec son prétraitement s'il y en a un
@@ -590,7 +647,7 @@ mod tests {
                 tol: None,
             },
             BlockKind::Impute { strategy: ImputerStrategy::Mean },
-            BlockKind::OneHotEncode,
+            BlockKind::OneHotEncode { target: None },
             BlockKind::KNearestNeighbors { k: 3 },
             BlockKind::DecisionTree { task: Task::Regression, max_depth: Some(3), min_samples_split: 2 },
             BlockKind::GridSearch { fold_prep: vec![],
@@ -1198,7 +1255,7 @@ mod tests {
 
     #[test]
     fn one_hot_encode_block_name_and_ports() {
-        let kind = BlockKind::OneHotEncode;
+        let kind = BlockKind::OneHotEncode { target: None };
 
         assert_eq!(kind.name(), "OneHotEncoder");
         assert_eq!(kind.inputs().len(), 1);
@@ -1218,7 +1275,7 @@ mod tests {
         );
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let encoded = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+        let encoded = run(&BlockKind::OneHotEncode { target: None }, &inputs).unwrap();
         let ds = encoded.get(DATASET).unwrap().as_dataset().unwrap();
         assert_eq!(ds.headers(), &["surface", "prix", "ville_Lyon", "ville_Paris"]);
         assert!(ds.text_columns().is_empty());
@@ -1250,7 +1307,7 @@ mod tests {
         let dataset = sample(ValueType::Dataset);
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let outputs = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+        let outputs = run(&BlockKind::OneHotEncode { target: None }, &inputs).unwrap();
 
         let ds = outputs.get(DATASET).unwrap().as_dataset().unwrap();
         let original = dataset.as_dataset().unwrap();
@@ -1274,7 +1331,7 @@ mod tests {
         );
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let result = run(&BlockKind::OneHotEncode, &inputs);
+        let result = run(&BlockKind::OneHotEncode { target: None }, &inputs);
 
         assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
     }
@@ -1284,7 +1341,7 @@ mod tests {
         let x = sample(ValueType::Features);
         let inputs = HashMap::from([(DATASET, &x)]);
 
-        let result = run(&BlockKind::OneHotEncode, &inputs);
+        let result = run(&BlockKind::OneHotEncode { target: None }, &inputs);
 
         assert!(matches!(result, Err(ForgeError::TypeMissMatch { .. })));
     }
@@ -1295,7 +1352,7 @@ mod tests {
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
         let mut count = 0;
-        BlockKind::OneHotEncode
+        BlockKind::OneHotEncode { target: None }
             .run(&inputs, &mut |_| {
                 count += 1;
                 Control::Continue
@@ -1316,7 +1373,7 @@ mod tests {
         );
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let encoded = run(&BlockKind::OneHotEncode, &inputs).unwrap();
+        let encoded = run(&BlockKind::OneHotEncode { target: None }, &inputs).unwrap();
         let ds = encoded.get(DATASET).unwrap().as_dataset().unwrap();
         assert_eq!(ds.headers(), &["surface", "prix", "ville_Lyon", "ville_Paris"]);
         assert!(ds.text_columns().is_empty());
@@ -1339,7 +1396,7 @@ mod tests {
         let dataset = Value::Dataset(parse_csv("pays\nFrance\nFrance").unwrap());
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let result = run(&BlockKind::OneHotEncode, &inputs);
+        let result = run(&BlockKind::OneHotEncode { target: None }, &inputs);
 
         assert!(matches!(result, Err(ForgeError::EmptyData { .. })));
     }
@@ -1354,7 +1411,7 @@ mod tests {
         let dataset = Value::Dataset(parse_csv(&csv).unwrap());
         let inputs = HashMap::from([(DATASET, &dataset)]);
 
-        let result = run(&BlockKind::OneHotEncode, &inputs);
+        let result = run(&BlockKind::OneHotEncode { target: None }, &inputs);
 
         assert!(matches!(
             result,
@@ -1678,7 +1735,7 @@ mod tests {
         assert_eq!(outputs.get(SEARCH).unwrap().as_search().unwrap().scoring, Scoring::Accuracy);
     }
 
-    // ---------- classification binaire uniquement ----------
+    // ---------- plus de deux classes ----------
 
     // 3 classes sur x = 0..9 : 0 (x < 3), 1 (x < 6), 2 sinon
     fn three_class_ys() -> Vec<f32> {
@@ -1686,17 +1743,245 @@ mod tests {
     }
 
     #[test]
-    fn knn_evaluate_with_three_classes_returns_class_label_error() {
+    fn knn_evaluate_with_three_classes_gives_a_three_class_report() {
         let x = sample(ValueType::Features);
         let y = Value::Target(three_class_ys());
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let model_out = run(&BlockKind::KNearestNeighbors { k: 1 }, &inputs).unwrap();
 
         let eval_inputs = HashMap::from([(MODEL, model_out.get(MODEL).unwrap()), (X, &x), (Y, &y)]);
-        assert!(matches!(
-            run(&BlockKind::Evaluate, &eval_inputs),
-            Err(ForgeError::InvalidParameter { name: "class label", .. })
-        ));
+        let eval_out = run(&BlockKind::Evaluate, &eval_inputs).unwrap();
+        let EvaluationReport::Classification { accuracy, f1, roc, matrix, .. } = eval_out[REPORT].as_report().unwrap() else {
+            panic!("rapport de classification attendu");
+        };
+        assert_eq!((*accuracy, *f1), (1.0, 1.0));
+        assert_eq!(matrix.counts, [[3, 0, 0], [0, 3, 0], [0, 0, 4]]);
+        assert!(roc.is_none());
+    }
+
+    // ---------- cible texte ----------
+
+    // « ville » aide à prédire, « espece » est la cible ; 3 espèces selon x
+    fn species() -> Value {
+        let mut csv = String::from("x,ville,espece\n");
+        for i in 0..30 {
+            csv += &format!("{i},{},{}\n", ["Lyon", "Paris"][i % 2], ["tulipe", "lys", "rose"][i / 10]);
+        }
+        Value::Dataset(parse_csv(&csv).unwrap())
+    }
+
+    // encodage, cible, séparation : (x_train, x_test, y_train, y_test)
+    fn prepared_species() -> HashMap<&'static str, Value> {
+        let encode = BlockKind::OneHotEncode { target: Some("espece".to_string()) };
+        let encoded = run(&encode, &HashMap::from([(DATASET, &species())])).unwrap();
+        let ds = encoded[DATASET].as_dataset().unwrap();
+        // la cible n'est pas devenue des variables
+        assert_eq!(ds.headers(), &["x", "ville_Lyon", "ville_Paris"]);
+        let split = run(&BlockKind::SplitTarget { target: "espece".to_string() }, &HashMap::from([(DATASET, &encoded[DATASET])])).unwrap();
+        assert_eq!(split[Y].class_names(), ["lys", "rose", "tulipe"]);
+        let tts = BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(1) };
+        run(&tts, &HashMap::from([(X, &split[X]), (Y, &split[Y])])).unwrap()
+    }
+
+    #[test]
+    fn a_text_target_goes_through_the_pipeline_with_its_names() {
+        let data = prepared_species();
+        let train = HashMap::from([(X, &data[X_TRAIN]), (Y, &data[Y_TRAIN])]);
+        let tree = BlockKind::DecisionTree { task: Task::Classification, max_depth: None, min_samples_split: 2 };
+        for kind in [tree, BlockKind::KNearestNeighbors { k: 1 }, BlockKind::LogisticRegression { lr: 0.01, epochs: 50, tol: None }] {
+            let model = run(&kind, &train).unwrap();
+            let eval = HashMap::from([(MODEL, &model[MODEL]), (X, &data[X_TEST]), (Y, &data[Y_TEST])]);
+            let out = run(&BlockKind::Evaluate, &eval).unwrap();
+            let report = out[REPORT].as_report().unwrap();
+            assert_eq!(report.class_name(2.0), Some("tulipe"));
+            let EvaluationReport::Classification { matrix, .. } = report else { panic!("rapport de classification attendu") };
+            assert_eq!(matrix.classes, [0.0, 1.0, 2.0]);
+        }
+        let cv = run(&cross_validate_knn(SplitKind::Auto, vec![1]), &train).unwrap();
+        assert!(cv[VALIDATION].as_validation().unwrap().folds.iter().all(|f| f.positive_share.is_none()));
+    }
+
+    #[test]
+    fn a_missing_label_stops_the_split_with_its_row() {
+        let ds = Value::Dataset(parse_csv("x,espece\n1,lys\n2,\n3,rose\n").unwrap());
+        let r = run(&BlockKind::SplitTarget { target: "espece".to_string() }, &HashMap::from([(DATASET, &ds)]));
+        assert!(matches!(r, Err(ForgeError::MissingLabel { ref column, row: 2, .. }) if column == "espece"));
+    }
+
+    #[test]
+    fn a_text_target_encoded_by_mistake_is_an_error_not_a_leak() {
+        // encodeur sans la cible : elle devient des colonnes, et ne peut plus être choisie
+        let encoded = run(&BlockKind::OneHotEncode { target: None }, &HashMap::from([(DATASET, &species())])).unwrap();
+        let r = run(&BlockKind::SplitTarget { target: "espece".to_string() }, &HashMap::from([(DATASET, &encoded[DATASET])]));
+        assert!(matches!(r, Err(ForgeError::UnknowColumn { .. })));
+        // la cible est la seule colonne texte : rien à encoder
+        let ds = Value::Dataset(parse_csv("x,espece\n1,lys\n2,rose\n").unwrap());
+        let kept = run(&BlockKind::OneHotEncode { target: Some("espece".to_string()) }, &HashMap::from([(DATASET, &ds)])).unwrap();
+        let kept = kept[DATASET].as_dataset().unwrap();
+        assert_eq!((kept.headers(), kept.text_columns().len()), (&["x".to_string()][..], 1));
+    }
+
+    #[test]
+    fn a_test_file_without_every_class_is_not_scored_with_other_numbers() {
+        // deux fichiers : dans le second, sans « lys », rose vaut 0 et tulipe 1
+        let target = BlockKind::SplitTarget { target: "espece".to_string() };
+        let split = |csv: &str| run(&target, &HashMap::from([(DATASET, &Value::Dataset(parse_csv(csv).unwrap()))])).unwrap();
+        let train = split("x,espece\n0,lys\n1,lys\n10,rose\n11,rose\n20,tulipe\n21,tulipe\n");
+        let test = split("x,espece\n10.5,rose\n20.5,tulipe\n10.2,rose\n");
+        let model = run(&BlockKind::KNearestNeighbors { k: 1 }, &HashMap::from([(X, &train[X]), (Y, &train[Y])])).unwrap();
+        let out = run(&BlockKind::Evaluate, &HashMap::from([(MODEL, &model[MODEL]), (X, &test[X]), (Y, &test[Y])])).unwrap();
+        let EvaluationReport::Classification { accuracy, matrix, class_names, .. } = out[REPORT].as_report().unwrap() else { panic!() };
+        assert_eq!(*accuracy, 1.0);
+        // les classes du rapport sont celles du modèle, « lys » compris
+        assert_eq!(*class_names, ["lys", "rose", "tulipe"]);
+        assert_eq!(matrix.counts, [[0, 0, 0], [0, 2, 0], [0, 0, 1]]);
+    }
+
+    #[test]
+    fn every_classifier_block_keeps_the_names_of_its_target() {
+        let x = Value::Features((0..12).map(|i| vec![i as f32]).collect());
+        let names = ["lys", "rose", "tulipe"].map(String::from).to_vec();
+        let y = Value::target((0..12).map(|i| (i / 4) as f32).collect(), names.clone());
+        for kind in [
+            BlockKind::LogisticRegression { lr: 0.1, epochs: 5, tol: None },
+            BlockKind::KNearestNeighbors { k: 1 },
+            BlockKind::DecisionTree { task: Task::Classification, max_depth: None, min_samples_split: 2 },
+            BlockKind::GridSearch {
+                fold_prep: vec![],
+                space: SearchSpace::KNearestNeighbors { k: vec![1] },
+                split: SplitKind::Auto,
+                n_splits: 2,
+                scoring: None,
+                seed: 0,
+            },
+        ] {
+            let out = run(&kind, &HashMap::from([(X, &x), (Y, &y)])).unwrap();
+            assert_eq!(out[MODEL].class_names(), names, "{}", kind.name());
+        }
+    }
+
+    #[test]
+    fn two_files_get_the_same_report_from_the_pipeline_and_the_library() {
+        use crate::model::persist::ModelFile;
+        // le second fichier : autre ordre, sans « chat », des espaces et une colonne texte
+        let train = parse_csv("x,ville,espece\n0,a,chat\n1,b,chat\n10,a,lys\n11,b,lys\n20,a,rose\n21,b,rose\n").unwrap();
+        let test = parse_csv("x,ville,espece\n20.5,,rose\n10.2,z,  lys \n12,a,rose\n").unwrap();
+
+        let (x, y, names) = train.split_labels("espece").unwrap();
+        let mut knn = KNearestNeighbors::new(1);
+        knn.fit(&x, &y).unwrap();
+        let saved = ModelFile::new(&knn, vec!["x".into()]).unwrap().with_class_names(&names).to_json().unwrap();
+        let file = ModelFile::from_json(&saved).unwrap();
+        let (x, y) = test.split_labels_with("espece", &file.class_names).unwrap();
+        let library = evaluate_with_names(&file.build().unwrap(), &x, &y, &file.class_names).unwrap();
+
+        let target = BlockKind::SplitTarget { target: "espece".to_string() };
+        let split = |ds: Dataset| run(&target, &HashMap::from([(DATASET, &Value::Dataset(ds))])).unwrap();
+        let (train, test) = (split(train), split(test));
+        let model = run(&BlockKind::KNearestNeighbors { k: 1 }, &HashMap::from([(X, &train[X]), (Y, &train[Y])])).unwrap();
+        let out = run(&BlockKind::Evaluate, &HashMap::from([(MODEL, &model[MODEL]), (X, &test[X]), (Y, &test[Y])])).unwrap();
+
+        for report in [&library, out[REPORT].as_report().unwrap()] {
+            let EvaluationReport::Classification { accuracy, matrix, class_names, predictions, .. } = report else { panic!() };
+            assert!((accuracy - 2.0 / 3.0).abs() < 1e-6);
+            assert_eq!(predictions, &[2.0, 1.0, 1.0]);
+            assert_eq!(*class_names, ["chat", "lys", "rose"]);
+            assert_eq!(matrix.counts, [[0, 0, 0], [0, 1, 0], [0, 1, 1]]);
+        }
+    }
+
+    #[test]
+    fn test_labels_the_model_cannot_know_are_named_in_the_error() {
+        let x = Value::Features(vec![vec![0.0], vec![1.0], vec![2.0]]);
+        let named = |names: &[&str]| Value::target(vec![0.0, 1.0, 1.0], names.iter().map(|n| n.to_string()).collect());
+        let numeric = Value::Target(vec![0.0, 1.0, 1.0]);
+        let reason = |train: &Value, test: &Value| {
+            let model = run(&BlockKind::KNearestNeighbors { k: 1 }, &HashMap::from([(X, &x), (Y, train)])).unwrap();
+            match run(&BlockKind::Evaluate, &HashMap::from([(MODEL, &model[MODEL]), (X, &x), (Y, test)])) {
+                Err(e @ ForgeError::ClassLabel { context: "BlockKind::evaluate", .. }) => e.to_string(),
+                Err(e) => panic!("{e}"),
+                Ok(_) => panic!("erreur attendue"),
+            }
+        };
+        assert!(reason(&named(&["lys", "rose"]), &named(&["lys", "iris"])).contains("« iris »"));
+        assert!(reason(&named(&["lys", "rose"]), &numeric).contains("label 0"));
+        assert!(reason(&numeric, &named(&["lys", "rose"])).contains("« lys »"));
+    }
+
+    #[test]
+    fn folds_use_the_names_of_the_whole_target() {
+        // trois classes nommées, mais « tulipe » n'est pas dans les lignes d'entraînement
+        let x = Value::Features((0..10).map(|i| vec![i as f32]).collect());
+        let y = Value::target((0..10).map(|i| (i % 2) as f32).collect(), ["lys", "rose", "tulipe"].map(String::from).to_vec());
+        let out = run(&cross_validate_knn(SplitKind::Auto, vec![1]), &HashMap::from([(X, &x), (Y, &y)])).unwrap();
+        assert!(out[VALIDATION].as_validation().unwrap().folds.iter().all(|f| f.positive_share.is_none()));
+    }
+
+    #[test]
+    fn the_search_uses_the_names_of_the_whole_target() {
+        // k = 5 et une seule ligne de classe 1 : jamais prédite. Oui / non : rappel 0 partout ;
+        // moyenne sur les classes : au moins 0,5
+        let x = Value::Features((0..10).map(|i| vec![i as f32]).collect());
+        let y = Value::target((0..10).map(|i| f32::from(u8::from(i % 5 == 0))).collect(), ["lys", "rose", "tulipe"].map(String::from).to_vec());
+        let kind = BlockKind::GridSearch {
+            fold_prep: vec![],
+            space: SearchSpace::KNearestNeighbors { k: vec![5] },
+            split: SplitKind::Stratified,
+            n_splits: 2,
+            scoring: Some(Scoring::Recall),
+            seed: 0,
+        };
+        let out = run(&kind, &HashMap::from([(X, &x), (Y, &y)])).unwrap();
+        assert_eq!(out[SEARCH].as_search().unwrap().best_score, 0.5);
+    }
+
+    #[test]
+    fn two_named_classes_are_searched_and_validated_by_their_average() {
+        // la même cible : nombres 0 / 1, puis deux noms. k = 5 ne prédit jamais la classe 1
+        let x = Value::Features((0..10).map(|i| vec![i as f32]).collect());
+        let labels: Vec<f32> = (0..10).map(|i| f32::from(u8::from(i % 5 == 0))).collect();
+        let search = BlockKind::GridSearch {
+            fold_prep: vec![],
+            space: SearchSpace::KNearestNeighbors { k: vec![5] },
+            split: SplitKind::Stratified,
+            n_splits: 2,
+            scoring: Some(Scoring::Recall),
+            seed: 0,
+        };
+        let numeric = Value::target(labels.clone(), vec![]);
+        let named = Value::target(labels, ["Lyon", "Paris"].map(String::from).to_vec());
+        let best = |y: &Value| run(&search, &HashMap::from([(X, &x), (Y, y)])).unwrap()[SEARCH].as_search().unwrap().best_score;
+        // 0 / 1 : rappel de la classe 1 ; deux noms : moyenne des rappels (1 et 0)
+        assert_eq!((best(&numeric), best(&named)), (0.0, 0.5));
+        let cv = BlockKind::CrossValidate { fold_prep: vec![], space: SearchSpace::KNearestNeighbors { k: vec![5] }, split: SplitKind::Stratified, n_splits: 2, scoring: Some(Scoring::Recall), seed: 0 };
+        let validation = |y: &Value| run(&cv, &HashMap::from([(X, &x), (Y, y)])).unwrap();
+        let mean = |y: &Value| validation(y)[VALIDATION].as_validation().unwrap().mean;
+        assert_eq!((mean(&numeric), mean(&named)), (0.0, 0.5));
+        let shares = |y: &Value| validation(y)[VALIDATION].as_validation().unwrap().folds.iter().map(|f| f.positive_share).collect::<Vec<_>>();
+        // la part de « 1 » dans chaque pli n'a de sens que pour un oui / non
+        assert!(shares(&numeric).iter().all(Option::is_some) && shares(&named).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_regression_refuses_a_text_target() {
+        let data = prepared_species();
+        let train = HashMap::from([(X, &data[X_TRAIN]), (Y, &data[Y_TRAIN])]);
+        for kind in [
+            BlockKind::SimpleLinearRegression,
+            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 5, tol: None, alpha: 0.0 },
+            BlockKind::DecisionTree { task: Task::Regression, max_depth: None, min_samples_split: 2 },
+            cross_validate_ridge(SplitKind::Auto),
+            BlockKind::GridSearch {
+                fold_prep: vec![],
+                space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], tol: None },
+                split: SplitKind::Auto,
+                n_splits: 3,
+                scoring: None,
+                seed: 0,
+            },
+        ] {
+            assert!(matches!(run(&kind, &train), Err(ForgeError::InvalidConfig { context: "BlockKind::target", .. })), "{}", kind.name());
+        }
     }
 
     #[test]
@@ -1716,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_search_block_with_three_classes_returns_class_label_error() {
+    fn grid_search_block_accepts_three_classes() {
         let x = sample(ValueType::Features);
         let y = Value::Target(three_class_ys());
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
@@ -1725,10 +2010,9 @@ mod tests {
             SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![10], tol: None },
         ] {
             let kind = BlockKind::GridSearch { fold_prep: vec![], space, split: SplitKind::Auto, n_splits: 2, scoring: None, seed: 0 };
-            assert!(matches!(
-                run(&kind, &inputs),
-                Err(ForgeError::InvalidParameter { name: "class label", value, .. }) if value == 2.0
-            ));
+            let out = run(&kind, &inputs).unwrap();
+            assert_eq!(out[SEARCH].as_search().unwrap().split, SplitKind::Stratified);
+            assert_eq!(out[MODEL].as_model().unwrap().classes(), [0.0, 1.0, 2.0]);
         }
     }
 

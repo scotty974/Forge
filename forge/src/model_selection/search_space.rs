@@ -34,7 +34,7 @@ pub enum SearchSpace {
     KNearestNeighbors {
         k: Vec<usize>,
     },
-    /// Régression ou oui / non selon `task`. `max_depth: None` : profondeur sans
+    /// Régression ou classification selon `task`. `max_depth: None` : profondeur sans
     /// limite, qui n'est alors pas un réglage à chercher.
     DecisionTree {
         task: Task,

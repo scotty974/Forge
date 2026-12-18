@@ -2,8 +2,8 @@ use crate::{
     error::error::ForgeError,
     metrics::{
         classification::{
-            accuracy::accuracy, confusion_matrix::confusion_matrix, f1::f1_score,
-            precision::precision, recall::recall,
+            accuracy::accuracy, class_matrix::class_matrix, confusion_matrix::confusion_matrix, f1::f1_score,
+            labels::is_binary, precision::precision, recall::recall,
         },
         error::{mae::mae, mse::mean_squared_error, r2::r2, rmse::rmse},
     },
@@ -14,8 +14,9 @@ use crate::{
 /// Les valeurs sont rapportées brutes (une MAE reste positive) ;
 /// `is_better` tient compte du sens (plus haut ou plus bas = mieux).
 ///
-/// Les métriques de classification sont binaires (classe positive = 1),
-/// comme le reste de la crate (`confusion_matrix`).
+/// Précision, rappel et F1 : ceux de la classe 1 pour un oui / non numérique, la moyenne
+/// simple sur les classes (macro) sinon, y compris pour deux classes nommées (voir
+/// `score_with_names`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scoring {
     R2,
@@ -87,7 +88,32 @@ impl Scoring {
         Ok(())
     }
 
-    /// Calcule la métrique.
+    /// Comme `score`, avec les classes du modèle ou de la cible ENTIÈRE. Les lignes notées
+    /// ne suffisent pas à choisir entre les deux façons de noter : un pli d'une cible à
+    /// trois classes peut ne contenir que des 0 et des 1.
+    pub fn score_with_classes(&self, y_true: &[f32], y_pred: &[f32], classes: &[f32]) -> Result<f32, ForgeError> {
+        self.score_with_names(y_true, y_pred, classes, false)
+    }
+
+    /// Comme `score_with_classes`, en disant si les classes ont des noms (une cible texte).
+    /// Deux classes nommées sont notées par leur moyenne (macro), comme davantage de classes :
+    /// aucun nom n'est le « oui », quel que soit l'ordre alphabétique. Une cible numérique
+    /// 0 / 1 garde le score de la classe 1.
+    pub fn score_with_names(&self, y_true: &[f32], y_pred: &[f32], classes: &[f32], named: bool) -> Result<f32, ForgeError> {
+        if self.task() == Task::Regression || (is_binary(classes) && !named) {
+            return self.score(y_true, y_pred);
+        }
+        let matrix = class_matrix(y_pred, y_true, classes)?;
+        Ok(match self {
+            Scoring::Precision => matrix.macro_score().precision,
+            Scoring::Recall => matrix.macro_score().recall,
+            Scoring::F1 => matrix.macro_score().f1,
+            _ => matrix.accuracy(),
+        })
+    }
+
+    /// Calcule la métrique. Classification : oui / non seulement (0 et 1), une autre
+    /// étiquette est une erreur ; sinon, voir `score_with_classes`.
     pub fn score(&self, y_true: &[f32], y_pred: &[f32]) -> Result<f32, ForgeError> {
         match self {
             Scoring::R2 => r2(y_true, y_pred),
@@ -272,6 +298,43 @@ mod tests {
                 "{} (y_pred)",
                 s.name()
             );
+        }
+    }
+
+    #[test]
+    fn the_classes_decide_between_yes_no_and_macro_scores() {
+        // les mêmes lignes, sans aucun 2
+        let (y, p) = ([0.0, 0.0, 1.0], [0.0, 1.0, 1.0]);
+        let score = |s: Scoring, classes: &[f32]| s.score_with_classes(&y, &p, classes).unwrap();
+        for s in [Scoring::Accuracy, Scoring::Precision, Scoring::Recall, Scoring::F1] {
+            assert_eq!(score(s, &[0.0, 1.0]), s.score(&y, &p).unwrap());
+        }
+        let three = [0.0, 1.0, 2.0];
+        assert!((score(Scoring::Accuracy, &three) - 2.0 / 3.0).abs() < EPS);
+        assert!((score(Scoring::Precision, &three) - 0.75).abs() < EPS);
+        assert!((score(Scoring::Recall, &three) - 0.75).abs() < EPS);
+        assert!((score(Scoring::F1, &three) - 2.0 / 3.0).abs() < EPS);
+        assert_eq!(Scoring::Mae.score_with_classes(&[1.0, 2.0], &[1.0, 4.0], &[]).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn two_named_classes_are_scored_by_their_average_and_a_numeric_0_1_by_class_1() {
+        let (y, p) = ([0.0, 0.0, 1.0], [0.0, 1.0, 1.0]);
+        let score = |s: Scoring, named| s.score_with_names(&y, &p, &[0.0, 1.0], named).unwrap();
+        for s in [Scoring::Accuracy, Scoring::Precision, Scoring::Recall, Scoring::F1] {
+            // 0 / 1 sans noms : la classe 1, comme avant
+            assert_eq!(score(s, false), s.score(&y, &p).unwrap(), "{}", s.name());
+            assert_eq!(score(s, false), s.score_with_classes(&y, &p, &[0.0, 1.0]).unwrap());
+        }
+        // deux noms : aucune classe n'est le « oui », chacune compte autant
+        assert!((score(Scoring::Precision, true) - 0.75).abs() < EPS);
+        assert!((score(Scoring::Recall, true) - 0.75).abs() < EPS);
+        assert!((score(Scoring::F1, true) - 2.0 / 3.0).abs() < EPS);
+        assert!((score(Scoring::Accuracy, true) - 2.0 / 3.0).abs() < EPS);
+        // échanger les deux noms ne change rien
+        let swap = |v: &[f32]| v.iter().map(|c| 1.0 - c).collect::<Vec<f32>>();
+        for s in [Scoring::Precision, Scoring::Recall, Scoring::F1] {
+            assert_eq!(s.score_with_names(&swap(&y), &swap(&p), &[0.0, 1.0], true).unwrap(), score(s, true), "{}", s.name());
         }
     }
 

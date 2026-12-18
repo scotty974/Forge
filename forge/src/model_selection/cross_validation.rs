@@ -1,6 +1,6 @@
 use crate::{
     error::error::ForgeError,
-    metrics::classification::confusion_matrix::check_binary_labels,
+    metrics::classification::labels::{class_labels, distinct_classes, is_binary, sorted_unique},
     model::{
         callback::Control,
         model::{Model, Task},
@@ -40,7 +40,8 @@ pub struct FoldReport {
     /// Lignes d'entraînement / de test du pli.
     pub n_train: usize,
     pub n_test: usize,
-    /// Classification : part de la classe 1 dans les lignes de test (0 à 1).
+    /// Oui / non : part de la classe 1 dans les lignes de test (0 à 1). `None` pour une
+    /// régression ou d'autres classes que 0 et 1.
     pub positive_share: Option<f32>,
 }
 
@@ -75,8 +76,8 @@ fn take_rows<T: Clone>(data: &[T], idx: &[usize]) -> Vec<T> {
 ///   classification et le k-fold classique pour la régression.
 /// - `scoring` : `None` = `Scoring::default_for(task)` (R² / accuracy).
 ///   Une métrique d'une autre tâche que le modèle renvoie `InvalidConfig`.
-/// - classification : `y` doit être binaire (0 / 1) ; c'est vérifié avant
-///   tout pli (`InvalidParameter` « class label » sinon).
+/// - classification : `y` doit contenir des nombres entiers ; c'est vérifié avant
+///   tout pli (`InvalidParameter` « class label » ou `TooManyClasses` sinon).
 pub fn cross_validate<F>(
     factory: F,
     x: &[Vec<f32>],
@@ -87,8 +88,8 @@ pub fn cross_validate<F>(
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
-    let (_, scoring, folds) = prepare(&factory, x, y, cv, scoring)?;
-    cross_validate_folds(factory, x, y, &folds, scoring, &mut || Control::Continue)
+    let (target, scoring, folds) = prepare(&factory, x, y, cv, scoring, &[])?;
+    cross_validate_folds(factory, x, &target, &folds, scoring, &mut || Control::Continue)
 }
 
 /// Comme `cross_validate`, avec le détail de chaque pli et la possibilité de
@@ -108,9 +109,27 @@ pub fn cross_validate_detailed<F>(
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
-    let (task, scoring, folds) = prepare(&factory, x, y, cv, scoring)?;
+    cross_validate_with_names(factory, x, y, cv, scoring, &[], before_fold)
+}
+
+/// Comme `cross_validate_detailed`, pour une cible texte : `class_names[i]` est le nom de la
+/// classe `i`. Une classe nommée compte même si `y` (les seules lignes d'entraînement,
+/// souvent) n'en contient aucune : avec trois noms, on ne note jamais comme un oui / non.
+pub fn cross_validate_with_names<F>(
+    factory: F,
+    x: &[Vec<f32>],
+    y: &[f32],
+    cv: &Cv,
+    scoring: Option<Scoring>,
+    class_names: &[String],
+    before_fold: &mut dyn FnMut(usize, usize) -> Control,
+) -> Result<CrossValidationReport, ForgeError>
+where
+    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+{
+    let (target, scoring, folds) = prepare(&factory, x, y, cv, scoring, class_names)?;
     let mut done = 0;
-    let (scores, stopped_early) = score_folds(factory, x, y, &folds, scoring, &mut || {
+    let (scores, stopped_early) = score_folds(factory, x, &target, &folds, scoring, &mut || {
         let answer = before_fold(done, folds.len());
         done += 1;
         answer
@@ -127,11 +146,12 @@ where
             score,
             n_train: train.len(),
             n_test: test.len(),
-            positive_share: (task == Task::Classification)
-                .then(|| test.iter().filter(|&&i| y[i] == 1.0).count() as f32 / test.len() as f32),
+            // la part de « 1 » : seulement pour un oui / non, pas pour deux noms
+            positive_share: (target.task == Task::Classification && is_binary(&target.classes) && !target.named)
+                .then(|| test.iter().filter(|&&i| target.y[i] == 1.0).count() as f32 / test.len() as f32),
         })
         .collect();
-    Ok(CrossValidationReport { scoring, split: cv.resolve(task), n_splits: cv.n_splits(), folds, mean, std, stopped_early })
+    Ok(CrossValidationReport { scoring, split: cv.resolve(target.task), n_splits: cv.n_splits(), folds, mean, std, stopped_early })
 }
 
 // Vérifie les entrées et les réglages, puis calcule les plis : rien n'est entraîné
@@ -141,7 +161,8 @@ fn prepare<F>(
     y: &[f32],
     cv: &Cv,
     scoring: Option<Scoring>,
-) -> Result<(Task, Scoring, Vec<Fold>), ForgeError>
+    class_names: &[String],
+) -> Result<(Target, Scoring, Vec<Fold>), ForgeError>
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
@@ -155,25 +176,40 @@ where
     // un modèle « sonde » pour connaître la tâche (il n'est pas entraîné)
     let task = factory()?.task();
     let scoring = scoring.unwrap_or_else(|| Scoring::default_for(task));
-    check_setup(CONTEXT, task, scoring, y)?;
+    let target = check_setup(CONTEXT, task, scoring, y, class_names)?;
+    let folds = cv.split(&target.y, task)?;
 
-    Ok((task, scoring, cv.split(y, task)?))
+    Ok((target, scoring, folds))
+}
+
+/// La cible entière, vérifiée : étiquettes arrondies et classes (vides en régression),
+/// y compris celles qui ont un nom mais aucune ligne. `named` : une cible texte.
+pub(crate) struct Target {
+    pub(crate) task: Task,
+    pub(crate) y: Vec<f32>,
+    pub(crate) classes: Vec<f32>,
+    pub(crate) named: bool,
 }
 
 /// Vérifications communes à tous les plis (et à tous les candidats d'une
-/// recherche sur grille) : métrique de la bonne tâche, étiquettes binaires
+/// recherche sur grille) : métrique de la bonne tâche, étiquettes entières
 /// pour la classification.
 pub(crate) fn check_setup(
     context: &'static str,
     task: Task,
     scoring: Scoring,
     y: &[f32],
-) -> Result<(), ForgeError> {
+    class_names: &[String],
+) -> Result<Target, ForgeError> {
     scoring.check_task(task)?;
-    if task == Task::Classification {
-        check_binary_labels(context, y)?;
-    }
-    Ok(())
+    Ok(match task {
+        Task::Regression => Target { task, y: y.to_vec(), classes: Vec::new(), named: false },
+        Task::Classification => {
+            let mut classes = distinct_classes(context, y)?;
+            classes.extend((0..class_names.len()).map(|i| i as f32));
+            Target { task, y: class_labels(context, y)?, classes: sorted_unique(classes), named: !class_names.is_empty() }
+        }
+    })
 }
 
 /// Validation croisée sur des plis déjà calculés (voir `score_folds`).
@@ -181,7 +217,7 @@ pub(crate) fn check_setup(
 pub(crate) fn cross_validate_folds<F>(
     factory: F,
     x: &[Vec<f32>],
-    y: &[f32],
+    target: &Target,
     folds: &[Fold],
     scoring: Scoring,
     before_fold: &mut dyn FnMut() -> Control,
@@ -189,7 +225,7 @@ pub(crate) fn cross_validate_folds<F>(
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
-    let (scores, stopped) = score_folds(factory, x, y, folds, scoring, before_fold)?;
+    let (scores, stopped) = score_folds(factory, x, target, folds, scoring, before_fold)?;
     if stopped {
         return Err(ForgeError::Cancelled { context: CONTEXT });
     }
@@ -204,7 +240,7 @@ where
 fn score_folds<F>(
     factory: F,
     x: &[Vec<f32>],
-    y: &[f32],
+    target: &Target,
     folds: &[Fold],
     scoring: Scoring,
     before_fold: &mut dyn FnMut() -> Control,
@@ -218,14 +254,15 @@ where
             return Ok((scores, true));
         }
         let x_train = take_rows(x, train_idx);
-        let y_train = take_rows(y, train_idx);
+        let y_train = take_rows(&target.y, train_idx);
         let x_test = take_rows(x, test_idx);
-        let y_test = take_rows(y, test_idx);
+        let y_test = take_rows(&target.y, test_idx);
 
         let mut model = factory()?;
         model.fit(&x_train, &y_train)?;
         let y_pred = model.predict(&x_test)?;
-        scores.push(scoring.score(&y_test, &y_pred)?);
+        // les classes de la cible entière : ce pli peut ne pas toutes les contenir
+        scores.push(scoring.score_with_names(&y_test, &y_pred, &target.classes, target.named)?);
     }
 
     Ok((scores, false))
@@ -547,9 +584,9 @@ mod tests {
         }
     }
 
-    // ---------- classification binaire uniquement ----------
+    // ---------- étiquettes de classe ----------
 
-    use crate::metrics::classification::confusion_matrix::BINARY_LABEL_EXPECTED;
+    use crate::metrics::classification::labels::CLASS_LABEL_EXPECTED;
 
     // compte les appels à la factory
     fn counting(calls: &Cell<usize>, value: f32, task: Task) -> Result<Box<dyn Model>, ForgeError> {
@@ -558,9 +595,9 @@ mod tests {
     }
 
     #[test]
-    fn three_class_target_is_rejected_before_any_fold() {
+    fn a_target_that_is_not_a_class_is_rejected_before_any_fold() {
         let x: Vec<Vec<f32>> = (0..9).map(|i| vec![i as f32]).collect();
-        let y: Vec<f32> = (0..9).map(|i| (i % 3) as f32).collect();
+        let y: Vec<f32> = (0..9).map(|i| (i % 3) as f32 * 1.25).collect();
         for cv in [Cv::Stratified(StratifiedKFold::new(3)), two_folds(), Cv::default()] {
             for scoring in [None, Some(Scoring::Accuracy), Some(Scoring::F1)] {
                 let calls = Cell::new(0);
@@ -569,7 +606,7 @@ mod tests {
                     matches!(
                         r,
                         Err(ForgeError::InvalidParameter { context: "cross_validate", name: "class label", value, expected })
-                            if value == 2.0 && expected == BINARY_LABEL_EXPECTED
+                            if value == 1.25 && expected == CLASS_LABEL_EXPECTED
                     ),
                     "{r:?}"
                 );
@@ -580,7 +617,51 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_classification_label_gets_the_binary_error() {
+    fn three_classes_are_stratified_and_scored_with_macro_averages() {
+        let x: Vec<Vec<f32>> = (0..9).map(|i| vec![i as f32]).collect();
+        let y: Vec<f32> = (0..9).map(|i| (i % 3) as f32).collect();
+        let cv = Cv::Auto(KFold::new(3));
+        let r = cross_validate_detailed(
+            || constant(0.0, Task::Classification),
+            &x,
+            &y,
+            &cv,
+            Some(Scoring::Recall),
+            &mut |_, _| Control::Continue,
+        )
+        .unwrap();
+        assert_eq!(r.split, SplitKind::Stratified);
+        // toujours 0 : rappel 1 pour la classe 0, 0 pour les deux autres
+        assert!(r.folds.iter().all(|f| (f.score - 1.0 / 3.0).abs() < 1e-6 && f.positive_share.is_none()), "{r:?}");
+    }
+
+    #[test]
+    fn a_fold_without_the_third_class_is_not_scored_as_yes_no() {
+        // les deux premiers plis ne contiennent que des 0 et des 1
+        let x: Vec<Vec<f32>> = (0..6).map(|i| vec![i as f32]).collect();
+        let y = [0.0, 1.0, 0.0, 1.0, 2.0, 2.0];
+        let cv = Cv::KFold(KFold::new(3));
+        let r = cross_validate(|| constant(0.0, Task::Classification), &x, &y, &cv, Some(Scoring::Recall)).unwrap();
+        // noté comme un oui / non, le rappel (celui de la classe 1) serait 0
+        assert_eq!(r.fold_scores, [0.5, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn a_class_absent_from_the_training_rows_of_a_fold_still_counts() {
+        use crate::classification::knn::KNearestNeighbors;
+        // dernier pli : tous les 2 y sont, le modèle n'a appris que des 0 et des 1
+        let x: Vec<Vec<f32>> = [0.0, 10.0, 1.0, 11.0, 0.5, 20.0].iter().map(|v| vec![*v]).collect();
+        let y = [0.0, 1.0, 0.0, 1.0, 0.0, 2.0];
+        let cv = Cv::KFold(KFold::new(3));
+        let score = |s| cross_validate(|| Ok(Box::new(KNearestNeighbors::new(1))), &x, &y, &cv, Some(s)).unwrap().fold_scores;
+        // classe 1 prédite à tort : précision 0, comme la classe 2 jamais prédite
+        assert_eq!(score(Scoring::Precision), [1.0, 1.0, 1.0 / 3.0]);
+        assert_eq!(score(Scoring::F1), [1.0, 1.0, 1.0 / 3.0]);
+        assert_eq!(score(Scoring::Accuracy), [1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn non_finite_classification_label_gets_the_class_label_error() {
         // vérifié avant StratifiedKFold (qui aurait dit « a finite value »)
         let (x, _) = four_rows();
         for bad in [f32::NAN, f32::INFINITY] {
@@ -592,7 +673,7 @@ mod tests {
                 None,
             );
             assert!(
-                matches!(r, Err(ForgeError::InvalidParameter { name: "class label", expected, .. }) if expected == BINARY_LABEL_EXPECTED),
+                matches!(r, Err(ForgeError::InvalidParameter { name: "class label", expected, .. }) if expected == CLASS_LABEL_EXPECTED),
                 "{bad} : {r:?}"
             );
         }

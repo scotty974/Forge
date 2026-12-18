@@ -22,9 +22,10 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use ml::error::error::ForgeError;
+use ml::metrics::classification::labels::is_binary;
 use ml::model::model::{Model, Task};
 use ml::model::persist::{LoadedModel, ModelFile, SavedStep};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 /// Un modèle chargé, prêt à répondre.
@@ -37,13 +38,31 @@ pub struct Served {
 struct Prediction<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a str>,
-    /// La valeur prédite, ou la classe (0 ou 1).
-    prediction: f32,
-    /// Classification : probabilité de la classe 1.
+    prediction: Predicted<'a>,
+    /// Oui / non : probabilité de la classe 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     probability: Option<f32>,
+    /// Plus de deux classes, ou classes nommées : probabilité de chacune.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_object")]
+    probabilities: Option<Vec<(String, f32)>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Predicted<'a> {
+    /// La valeur prédite, ou la classe d'un oui / non (0 ou 1).
+    Number(f32),
+    /// La classe, d'une liste de nombres entiers.
+    Class(i64),
+    /// La classe, d'une cible texte.
+    Name(&'a str),
+}
+
+/// Un objet JSON qui garde l'ordre des classes.
+fn as_object<S: Serializer>(pairs: &Option<Vec<(String, f32)>>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(pairs.iter().flatten().map(|(name, p)| (name, p)))
 }
 
 /// Une réponse HTTP : le code et le corps JSON.
@@ -113,11 +132,23 @@ impl Served {
         })?;
         let rows = [row];
         let failed = |e: ForgeError| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        let prediction = self.model.predict(&rows).map_err(failed)?.first().copied();
-        let probability = self.model.predict_proba(&rows).map_err(failed)?.and_then(|p| p.first().copied());
+        let predicted = self.model.predict(&rows).map_err(failed)?.first().copied();
+        let (mut probability, mut probabilities) = (None, None);
+        if self.lists_classes() {
+            let shares = self.model.predict_class_proba(&rows).map_err(failed)?.and_then(|p| p.into_iter().next());
+            probabilities = shares.map(|p| self.class_texts().into_iter().zip(p).collect::<Vec<_>>());
+        } else {
+            probability = self.model.predict_proba(&rows).map_err(failed)?.and_then(|p| p.first().copied());
+        }
         // JSON n'a ni infini ni NaN : ils partiraient en `null`, sans erreur
-        let Some(prediction) = prediction.filter(|p| p.is_finite() && probability.is_none_or(f32::is_finite)) else {
+        let finite = probability.is_none_or(f32::is_finite) && probabilities.iter().flatten().all(|(_, p)| p.is_finite());
+        let Some(predicted) = predicted.filter(|p| p.is_finite() && finite) else {
             return Err(unusable("the prediction is not a finite number : check the values sent".into()));
+        };
+        let prediction = match self.file.class_name(predicted) {
+            Some(name) => Predicted::Name(name),
+            None if self.lists_classes() => Predicted::Class(predicted as i64),
+            None => Predicted::Number(predicted),
         };
 
         // une catégorie inconnue compte comme une case vide : la prédiction reste possible,
@@ -132,7 +163,18 @@ impl Served {
                 unknown.then(|| format!("column « {} » : « {value} » was never seen in training, treated as empty", c.name))
             })
             .collect();
-        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, warnings })
+        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, probabilities, warnings })
+    }
+
+    /// Classes à nommer dans les réponses. Non pour un oui / non numérique : 0 et 1, et une
+    /// seule probabilité, suffisent.
+    fn lists_classes(&self) -> bool {
+        !self.file.class_names.is_empty() || !is_binary(self.model.classes())
+    }
+
+    /// Les classes du modèle, par leur nom ou leur numéro.
+    fn class_texts(&self) -> Vec<String> {
+        self.model.classes().iter().map(|&c| self.file.class_name(c).map_or_else(|| c.to_string(), str::to_string)).collect()
     }
 
     /// Les colonnes à envoyer, et leurs catégories pour une colonne de texte.
@@ -157,7 +199,18 @@ impl Served {
             Task::Regression => "regression",
             Task::Classification => "classification",
         };
-        json!({ "model": self.name(), "task": task, "target": self.file.target, "columns": columns })
+        let mut about = json!({ "model": self.name(), "task": task, "target": self.file.target, "columns": columns });
+        if self.lists_classes() {
+            let named = !self.file.class_names.is_empty();
+            about["classes"] = self
+                .model
+                .classes()
+                .iter()
+                .zip(self.class_texts())
+                .map(|(&c, text)| if named { json!(text) } else { json!(c as i64) })
+                .collect();
+        }
+        about
     }
 }
 
@@ -277,6 +330,64 @@ mod tests {
         assert!((low["probability"].as_f64().unwrap() - 0.1192).abs() < 1e-3, "{low}");
         assert_eq!(ask(&s, r#"{"x": 2}"#).1["prediction"], 1.0);
         assert_eq!(s.describe()["task"], "classification");
+        // rien de plus que pour un fichier d'avant les classes nommées
+        assert!(low.get("probabilities").is_none() && s.describe().get("classes").is_none());
+        assert!(s.answer(br#"{"x": 2}"#).1.starts_with(r#"{"prediction":1.0,"probability":0.88"#));
+    }
+
+    /// Trois classes : x grand et positif → la dernière, négatif → la première.
+    fn three_classes(classes: Value, names: Value) -> Served {
+        served(json!({
+            "format": "forge/model", "version": 2, "features": ["x"], "class_names": names,
+            "model": { "type": "softmax_regression", "classes": classes, "weights": [[-1.0], [0.0], [1.0]], "biases": [0.0, 0.0, 0.0] }
+        }))
+    }
+
+    #[test]
+    fn several_classes_give_one_probability_each() {
+        let s = three_classes(json!([2, 10, 30]), json!([]));
+        let (status, body) = s.answer(br#"{"x": 2}"#);
+        assert_eq!(status, 200);
+        // dans l'ordre des classes, pas celui des textes
+        assert!(body.starts_with(r#"{"prediction":30,"probabilities":{"2":0.0"#), "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let p = |class: &str| answer["probabilities"][class].as_f64().unwrap();
+        assert!((p("2") + p("10") + p("30") - 1.0).abs() < 1e-5 && (p("30") - 0.8668).abs() < 1e-3, "{answer}");
+        assert!(answer.get("probability").is_none());
+        assert_eq!(s.describe()["classes"], json!([2, 10, 30]));
+        assert_eq!(ask(&s, r#"{"x": 1e39}"#).0, 422);
+    }
+
+    #[test]
+    fn every_kind_of_model_answers_with_its_own_classes() {
+        let file = |model: Value| served(json!({ "format": "forge/model", "version": 2, "features": ["x"], "model": model }));
+        let knn = file(json!({ "type": "k_nearest_neighbors", "k": 2, "x": [[0.0], [1.0], [9.0]], "y": [7.0, -4.0, 10.0] }));
+        // une voix chacune : la plus petite étiquette
+        assert_eq!(
+            knn.answer(br#"{"x": 0}"#).1,
+            r#"{"prediction":-4,"probabilities":{"-4":0.5,"7":0.5,"10":0.0}}"#
+        );
+        assert_eq!(knn.describe()["classes"], json!([-4, 7, 10]));
+        let tree = file(json!({ "type": "decision_tree", "task": "classification", "n_features": 1, "classes": [3.0, 7.0, 10.0],
+            "nodes": [{ "value": 7.0, "n_samples": 4, "shares": [0.25, 0.5, 0.25] }] }));
+        assert_eq!(tree.answer(br#"{"x": 0}"#).1, r#"{"prediction":7,"probabilities":{"3":0.25,"7":0.5,"10":0.25}}"#);
+    }
+
+    #[test]
+    fn a_text_target_is_answered_by_name() {
+        let s = three_classes(json!([0, 1, 2]), json!(["lys", "rose", "tulipe"]));
+        let (_, answer) = ask(&s, r#"{"x": -3}"#);
+        assert_eq!(answer["prediction"], "lys");
+        assert!(answer["probabilities"]["lys"].as_f64().unwrap() > 0.9);
+        assert_eq!(s.describe()["classes"], json!(["lys", "rose", "tulipe"]));
+        // deux classes nommées : « la classe 1 » ne dirait rien au client
+        let s = served(json!({
+            "format": "forge/model", "version": 2, "features": ["x"], "class_names": ["non", "oui"],
+            "model": { "type": "logistic_regression", "weights": [1.0], "bias": 0.0 }
+        }));
+        let (_, answer) = ask(&s, r#"{"x": 2}"#);
+        assert_eq!(answer["prediction"], "oui");
+        assert!((answer["probabilities"]["non"].as_f64().unwrap() - 0.1192).abs() < 1e-3 && answer.get("probability").is_none());
     }
 
     #[test]

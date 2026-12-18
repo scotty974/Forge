@@ -1,16 +1,90 @@
 use crate::{
     error::error::ForgeError,
-    metrics::classification::distance::euclidian_distance,
+    metrics::classification::{
+        distance::euclidian_distance,
+        labels::{class_indices, class_labels, distinct_classes, is_binary, model_classes, rounded_labels},
+    },
     model::{
         model::{Model, Task},
         persist::SavedModel,
     },
 };
 
+/// Le vote des voisins, voix après voix. C'est la seule règle de décision du modèle :
+/// la classe qui a le plus de voix, et à égalité la plus petite (la première de `classes`).
+/// Les classes sont désignées par leur position dans les classes triées du modèle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ballot {
+    counts: Vec<usize>,
+    leader: usize,
+    cast: usize,
+}
+
+impl Ballot {
+    pub fn new(n_classes: usize) -> Self {
+        Ballot { counts: vec![0; n_classes], leader: 0, cast: 0 }
+    }
+
+    /// Une voix de plus pour la classe `class`. Renvoie la classe en tête après cette voix :
+    /// avec les voisins du plus proche au plus lointain, c'est la réponse pour k = 1, 2, …
+    pub fn add(&mut self, class: usize) -> usize {
+        self.counts[class] += 1;
+        self.cast += 1;
+        // seule la classe qui vient de gagner une voix peut prendre la tête
+        let (c, best) = (self.counts[class], self.counts[self.leader]);
+        if c > best || (c == best && class < self.leader) {
+            self.leader = class;
+        }
+        self.leader
+    }
+
+    /// La classe en tête (la réponse du modèle) ; la première si aucune voix.
+    pub fn leader(&self) -> usize {
+        self.leader
+    }
+
+    /// Les voix de chaque classe.
+    pub fn counts(&self) -> &[usize] {
+        &self.counts
+    }
+
+    /// Le nombre de voix.
+    pub fn cast(&self) -> usize {
+        self.cast
+    }
+
+    /// La part des voix de chaque classe (celles de `predict_class_proba`).
+    pub fn shares(&self) -> Vec<f32> {
+        self.counts.iter().map(|&n| n as f32 / self.cast.max(1) as f32).collect()
+    }
+}
+
+/// Les `k` lignes de `x` les plus proches de `row` : (numéro, distance euclidienne), la plus
+/// proche d'abord. À distance égale, la première ligne passe devant, comme un tri stable.
+/// Toutes les lignes s'il y en a moins de `k`.
+pub fn nearest(x: &[Vec<f32>], row: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let mut d: Vec<(usize, f32)> = x.iter().map(|xi| euclidian_distance(row, xi)).enumerate().collect();
+    // distance puis numéro : un ordre total, donc une sélection partielle (rapide) donne
+    // exactement les k premières lignes du tri stable
+    let order = |a: &(usize, f32), b: &(usize, f32)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+    let k = k.min(d.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    if k < d.len() {
+        d.select_nth_unstable_by(k - 1, order);
+        d.truncate(k);
+    }
+    d.sort_unstable_by(order);
+    d
+}
+
+#[derive(Debug, Clone)]
 pub struct KNearestNeighbors {
     k: usize,
     x: Vec<Vec<f32>>,
     y: Vec<f32>,
+    classes: Vec<f32>,
 }
 
 impl KNearestNeighbors {
@@ -19,34 +93,63 @@ impl KNearestNeighbors {
             k,
             x: Vec::new(),
             y: Vec::new(),
+            classes: Vec::new(),
         }
     }
 
     /// Un modèle déjà entraîné, pour prédire.
     pub(crate) fn from_parts(k: usize, x: Vec<Vec<f32>>, y: Vec<f32>) -> Self {
-        KNearestNeighbors { k, x, y }
+        let y = rounded_labels(&y);
+        KNearestNeighbors { k, x, classes: model_classes(&y), y }
     }
 
-    // Nombre de voisins de classe 1 parmi les k plus proches, pour chaque ligne
-    fn votes(&self, x: &[Vec<f32>]) -> Result<Vec<usize>, ForgeError> {
-        if self.x.is_empty() {
-            return Err(ForgeError::NotFitted);
-        }
+    /// Le nombre de voisins consultés.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Les lignes mémorisées (vide avant `fit`).
+    pub fn rows(&self) -> &[Vec<f32>] {
+        &self.x
+    }
+
+    /// La classe de chaque ligne mémorisée.
+    pub fn labels(&self) -> &[f32] {
+        &self.y
+    }
+
+    /// Les k lignes mémorisées les plus proches de `row`, celles qui votent (voir `nearest`).
+    pub fn nearest(&self, row: &[f32]) -> Result<Vec<(usize, f32)>, ForgeError> {
+        self.check_row(row)?;
+        Ok(nearest(&self.x, row, self.k))
+    }
+
+    /// Le vote des k plus proches voisins, pour chaque ligne : ce que `predict` et
+    /// `predict_class_proba` en retiennent.
+    pub fn ballots(&self, x: &[Vec<f32>]) -> Result<Vec<Ballot>, ForgeError> {
+        let class_of = class_indices(&self.y, &self.classes);
         x.iter()
-            .map(|item| {
-                if item.len() != self.x[0].len() {
-                    return Err(ForgeError::LengthMismatch {
-                        context: "KNearestNeighbors::predict",
-                        left: item.len(),
-                        right: self.x[0].len(),
-                    });
+            .map(|row| {
+                let mut ballot = Ballot::new(self.classes.len());
+                for (i, _) in self.nearest(row)? {
+                    ballot.add(class_of[i]);
                 }
-                let mut distances: Vec<(f32, f32)> =
-                    self.x.iter().zip(&self.y).map(|(xi, &yi)| (euclidian_distance(item, xi), yi)).collect();
-                distances.sort_by(|a, b| a.0.total_cmp(&b.0));
-                Ok(distances.iter().take(self.k).filter(|(_, class)| *class == 1.0).count())
+                Ok(ballot)
             })
             .collect()
+    }
+
+    fn check_row(&self, row: &[f32]) -> Result<(), ForgeError> {
+        let Some(first) = self.x.first() else { return Err(ForgeError::NotFitted) };
+        if row.len() != first.len() {
+            return Err(ForgeError::LengthMismatch { context: "KNearestNeighbors::predict", left: row.len(), right: first.len() });
+        }
+        Ok(())
+    }
+
+    // Part des k voisins pour chaque classe
+    fn shares(&self, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ForgeError> {
+        Ok(self.ballots(x)?.iter().map(Ballot::shares).collect())
     }
 }
 
@@ -86,21 +189,33 @@ impl Model for KNearestNeighbors {
             });
         }
 
+        // refuse aussi une cible qui ressemble à un nombre à prédire
+        distinct_classes("KNearestNeighbors::fit", y)?;
+        self.y = class_labels("KNearestNeighbors::fit", y)?;
+        self.classes = model_classes(&self.y);
         self.x = x.to_vec();
-        self.y = y.to_vec();
 
         Ok(())
     }
 
     fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<f32>, ForgeError> {
-        let votes = self.votes(x)?;
-        Ok(votes.into_iter().map(|ones| if ones * 2 > self.k { 1.0 } else { 0.0 }).collect())
+        // égalité : la plus petite classe (voir `Ballot`)
+        Ok(self.ballots(x)?.iter().map(|b| self.classes[b.leader()]).collect())
     }
 
     /// Part de voisins de classe 1 : seulement k + 1 valeurs possibles.
     fn predict_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<f32>>, ForgeError> {
-        let votes = self.votes(x)?;
-        Ok(Some(votes.into_iter().map(|ones| ones as f32 / self.k as f32).collect()))
+        let shares = self.shares(x)?;
+        Ok(is_binary(&self.classes).then(|| shares.iter().map(|s| s[1]).collect()))
+    }
+
+    fn classes(&self) -> &[f32] {
+        &self.classes
+    }
+
+    /// Part des voisins de chaque classe.
+    fn predict_class_proba(&self, x: &[Vec<f32>]) -> Result<Option<Vec<Vec<f32>>>, ForgeError> {
+        self.shares(x).map(Some)
     }
 
     fn task(&self) -> crate::model::model::Task {
@@ -140,6 +255,58 @@ mod tests {
         model.fit(&[vec![0.1], vec![0.2], vec![0.3], vec![0.4], vec![10.0]], &[0.0, 1.0, 1.0, 1.0, 0.0]).unwrap();
         assert_eq!(model.predict_proba(&[vec![0.0]]).unwrap(), Some(vec![0.75]));
         assert!(matches!(KNearestNeighbors::new(1).predict_proba(&[vec![0.0]]), Err(ForgeError::NotFitted)));
+    }
+
+    // ---------- vote ----------
+
+    #[test]
+    fn a_ballot_keeps_the_class_with_most_votes_and_the_smallest_on_a_tie() {
+        let mut b = Ballot::new(3);
+        assert_eq!((b.leader(), b.cast()), (0, 0));
+        assert_eq!(b.add(2), 2);
+        // égalité 1 - 1 : la plus petite
+        assert_eq!(b.add(1), 1);
+        assert_eq!(b.add(2), 2);
+        assert_eq!(b.add(0), 2);
+        assert_eq!(b.add(0), 0);
+        assert_eq!((b.counts(), b.cast()), (&[2, 1, 2][..], 5));
+        assert_eq!(b.shares(), vec![0.4, 0.2, 0.4]);
+    }
+
+    #[test]
+    fn nearest_rows_come_closest_first_and_the_first_row_wins_a_tie() {
+        let x = [vec![5.0], vec![1.0], vec![-1.0], vec![1.0], vec![3.0]];
+        assert_eq!(nearest(&x, &[0.0], 3), vec![(1, 1.0), (2, 1.0), (3, 1.0)]);
+        assert_eq!(nearest(&x, &[4.0], 2), vec![(0, 1.0), (4, 1.0)]);
+        assert_eq!(nearest(&x, &[0.0], 9).len(), 5);
+        assert!(nearest(&[], &[0.0], 2).is_empty());
+    }
+
+    #[test]
+    fn the_model_shows_its_neighbors_and_its_ballots() {
+        // 10, 3, 7 à tour de rôle : k = 2 donne des égalités entre classes éparses
+        let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
+        let y: Vec<f32> = (0..30).map(|i| [10.0, 3.0, 7.0][i % 3]).collect();
+        for k in [1, 2, 3, 4] {
+            let mut m = KNearestNeighbors::new(k);
+            m.fit(&x, &y).unwrap();
+            assert_eq!((m.k(), m.rows(), m.labels()), (k, &x[..], &y[..]));
+            let queries: Vec<Vec<f32>> = (0..59).map(|i| vec![i as f32 * 0.5]).collect();
+            let ballots = m.ballots(&queries).unwrap();
+            let (pred, proba) = (m.predict(&queries).unwrap(), m.predict_class_proba(&queries).unwrap().unwrap());
+            for (((q, b), p), pp) in queries.iter().zip(&ballots).zip(&pred).zip(&proba) {
+                assert_eq!((m.classes()[b.leader()], &b.shares()), (*p, pp));
+                let near = m.nearest(q).unwrap();
+                assert_eq!(near, nearest(&x, q, k));
+                assert_eq!(near.iter().filter(|(i, _)| y[*i] == *p).count(), b.counts()[b.leader()]);
+            }
+        }
+        assert!(matches!(m_unfit().nearest(&[0.0]), Err(ForgeError::NotFitted)));
+        assert!(matches!(trained(1).nearest(&[0.0]), Err(ForgeError::LengthMismatch { .. })));
+    }
+
+    fn m_unfit() -> KNearestNeighbors {
+        KNearestNeighbors::new(1)
     }
 
     // ---------- prédiction ----------
@@ -210,7 +377,61 @@ mod tests {
         assert_eq!(f1, 1.0);
     }
 
+    // ---------- plus de deux classes ----------
+
+    #[test]
+    fn several_classes_vote_and_ties_go_to_the_smallest_label() {
+        let x: Vec<Vec<f32>> = [0.0, 1.0, 10.0, 11.0, 20.0, 21.0].iter().map(|v| vec![*v]).collect();
+        let y = [7.0, 7.0, 3.0, 3.0, 5.0, 5.0];
+        let mut m = KNearestNeighbors::new(2);
+        m.fit(&x, &y).unwrap();
+        assert_eq!(m.classes(), [3.0, 5.0, 7.0]);
+        assert_eq!(m.predict(&x).unwrap(), y);
+        // un voisin de classe 7, un de classe 3
+        let between = [vec![5.6]];
+        assert_eq!(m.predict(&between).unwrap(), [3.0]);
+        assert_eq!(m.predict_class_proba(&between).unwrap().unwrap(), [[0.5, 0.0, 0.5]]);
+        assert!(m.predict_proba(&between).unwrap().is_none());
+    }
+
+    // Valeurs de KNeighborsClassifier(5, algorithm="brute") (scikit-learn 1.8)
+    #[test]
+    fn negative_and_scattered_labels_match_sklearn() {
+        let x: Vec<Vec<f32>> = (0..58).map(|i| vec![((i * 37) % 61) as f32 / 7.0, ((i * 23) % 59) as f32 / 5.0]).collect();
+        let labels = [10.0, -4.0, 3.0, 7.0];
+        let class = |(i, r): (usize, &Vec<f32>)| labels[((r[0] / 3.0) as usize + (r[1] / 4.0) as usize + usize::from(i % 5 == 0)) % 4];
+        let y: Vec<f32> = x.iter().enumerate().map(class).collect();
+        let queries = [[1.03, 2.07], [4.11, 9.3], [7.77, 1.5], [8.3, 10.9], [2.5, 6.6], [6.2, 4.4]].map(|q| q.to_vec());
+        let mut m = KNearestNeighbors::new(5);
+        m.fit(&x, &y).unwrap();
+        assert_eq!(m.classes(), [-4.0, 3.0, 7.0, 10.0]);
+        assert_eq!(m.predict(&queries).unwrap(), [-4.0, 3.0, 3.0, 10.0, 3.0, 3.0]);
+        assert_eq!(
+            m.predict_class_proba(&queries).unwrap().unwrap(),
+            [[0.6, 0.2, 0.2, 0.0], [0.2, 0.6, 0.2, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.2, 0.8, 0.0, 0.0], [0.4, 0.6, 0.0, 0.0]]
+        );
+    }
+
+    #[test]
+    fn a_yes_no_gives_both_class_probabilities() {
+        let mut m = KNearestNeighbors::new(4);
+        m.fit(&[vec![0.1], vec![0.2], vec![0.3], vec![0.4], vec![10.0]], &[0.0, 1.0, 1.0, 1.0, 0.0]).unwrap();
+        assert_eq!(m.predict_class_proba(&[vec![0.0]]).unwrap().unwrap(), [[0.25, 0.75]]);
+        m.fit(&[vec![0.0], vec![1.0], vec![2.0], vec![3.0]], &[0.0; 4]).unwrap();
+        assert_eq!(m.classes(), [0.0, 1.0]);
+        assert_eq!(m.predict_proba(&[vec![0.0]]).unwrap(), Some(vec![0.0]));
+    }
+
     // ---------- erreurs ----------
+
+    #[test]
+    fn a_target_that_is_not_a_class_is_refused() {
+        let x: Vec<Vec<f32>> = (0..101).map(|i| vec![i as f32]).collect();
+        let y: Vec<f32> = (0..101).map(|i| i as f32).collect();
+        assert!(matches!(KNearestNeighbors::new(1).fit(&x, &y), Err(ForgeError::TooManyClasses { .. })));
+        let r = KNearestNeighbors::new(1).fit(&x[..2], &[1.5, 2.0]);
+        assert!(matches!(r, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+    }
 
     #[test]
     fn k_zero_returns_error() {

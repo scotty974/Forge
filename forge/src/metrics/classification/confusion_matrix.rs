@@ -15,8 +15,8 @@ pub const BINARY_LABEL_EXPECTED: &str = "0 or 1 (binary classification only)";
 /// Lit une étiquette binaire : `round(v)` doit valoir 0 ou 1 (true = classe 1).
 /// L'arrondi tolère les petites erreurs de flottant (0.9999 -> 1, -0.0 -> 0) ;
 /// toute autre valeur (2, -1, NaN, infini...) renvoie `InvalidParameter`,
-/// car les classifieurs de la crate sont binaires : compter 2 comme « négatif »
-/// fausserait silencieusement accuracy / précision / rappel / F1.
+/// car compter 2 comme « négatif » fausserait silencieusement accuracy / précision /
+/// rappel / F1. Au-delà de deux classes, voir `class_matrix` et `labels`.
 pub fn binary_label(context: &'static str, v: f32) -> Result<bool, ForgeError> {
     let r = v.round();
     if r == 1.0 {
@@ -35,8 +35,8 @@ pub fn check_binary_labels(context: &'static str, y: &[f32]) -> Result<(), Forge
 
 /// Matrice de confusion binaire (classe positive = 1).
 /// Erreur `InvalidParameter` (« class label ») si une valeur de `y_true` ou de
-/// `y_pred` ne s'arrondit pas à 0 ou 1 : la classification multi-classe
-/// n'est pas prise en charge.
+/// `y_pred` ne s'arrondit pas à 0 ou 1 : pour plus de deux classes, utiliser
+/// `class_matrix::class_matrix`.
 pub fn confusion_matrix(y_pred: &[f32], y_true: &[f32]) -> Result<ConfusionMatrix, ForgeError> {
     const CONTEXT: &str = "confusion_matrix";
     if y_true.len() != y_pred.len() {

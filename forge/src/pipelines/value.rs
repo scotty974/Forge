@@ -9,7 +9,13 @@ pub enum Value {
     Dataset(Dataset),
     Features(Vec<Vec<f32>>),
     Target(Vec<f32>),
+    // cible texte : des numéros de classe, et le nom de chaque classe. Même type de port
+    // que `Target`
+    LabelledTarget { y: Vec<f32>, class_names: Vec<String> },
     Model(Box<dyn Model>),
+    // modèle entraîné sur une cible texte : ses numéros de classe n'ont de sens qu'avec ces
+    // noms. Même type de port que `Model`
+    LabelledModel { model: Box<dyn Model>, class_names: Vec<String> },
     Report(EvaluationReport),
     // bilan d'une recherche sur grille (candidats, meilleurs paramètres)
     Search(GridSearchReport),
@@ -43,12 +49,31 @@ impl ValueType {
 }
 
 impl Value {
+    /// Une cible ; `class_names` est vide si elle est numérique.
+    pub fn target(y: Vec<f32>, class_names: Vec<String>) -> Value {
+        if class_names.is_empty() { Value::Target(y) } else { Value::LabelledTarget { y, class_names } }
+    }
+
+    /// Un modèle ; `class_names` : les noms des classes de la cible qui l'a entraîné.
+    pub fn model(model: Box<dyn Model>, class_names: Vec<String>) -> Value {
+        if class_names.is_empty() { Value::Model(model) } else { Value::LabelledModel { model, class_names } }
+    }
+
+    /// Les noms des classes d'une cible texte, ou d'un modèle entraîné sur une cible texte ;
+    /// vide pour toute autre valeur.
+    pub fn class_names(&self) -> &[String] {
+        match self {
+            Value::LabelledTarget { class_names, .. } | Value::LabelledModel { class_names, .. } => class_names,
+            _ => &[],
+        }
+    }
+
     pub fn value_type(&self) -> ValueType {
         match self {
             Value::Dataset(_) => ValueType::Dataset,
             Value::Features(_) => ValueType::Features,
-            Value::Target(_) => ValueType::Target,
-            Value::Model(_) => ValueType::Model,
+            Value::Target(_) | Value::LabelledTarget { .. } => ValueType::Target,
+            Value::Model(_) | Value::LabelledModel { .. } => ValueType::Model,
             Value::Report(_) => ValueType::Report,
             Value::Search(_) => ValueType::Search,
             Value::Validation(_) => ValueType::Validation,
@@ -77,7 +102,7 @@ impl Value {
     }
     pub fn as_target(&self) -> Result<&[f32], ForgeError> {
         match self {
-            Value::Target(y) => Ok(y),
+            Value::Target(y) | Value::LabelledTarget { y, .. } => Ok(y),
             other => Err(ForgeError::TypeMissMatch {
                 context: "Value::as_target",
                 expected: "Target".to_string(),
@@ -87,7 +112,7 @@ impl Value {
     }
     pub fn as_model(&self) -> Result<&dyn Model, ForgeError> {
         match self {
-            Value::Model(m) => Ok(m.as_ref()),
+            Value::Model(model) | Value::LabelledModel { model, .. } => Ok(model.as_ref()),
             other => Err(ForgeError::TypeMissMatch {
                 context: "Value::as_model",
                 expected: "Model".to_string(),
@@ -244,6 +269,25 @@ mod tests {
         let second = v.as_target().unwrap().len();
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_labelled_target_is_a_target_with_names() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let v = Value::target(vec![0.0, 1.0], names.clone());
+        assert_eq!(v.value_type(), ValueType::Target);
+        assert_eq!((v.as_target().unwrap(), v.class_names()), (&[0.0, 1.0][..], &names[..]));
+        assert!(matches!(Value::target(vec![0.0], vec![]), Value::Target(_)));
+        assert!(target_value().class_names().is_empty());
+    }
+
+    #[test]
+    fn a_labelled_model_is_a_model_with_names() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let v = Value::model(Box::new(LinearRegression::new()), names.clone());
+        assert_eq!((v.value_type(), v.class_names()), (ValueType::Model, &names[..]));
+        assert!(v.as_model().is_ok() && v.as_target().is_err());
+        assert!(matches!(Value::model(Box::new(LinearRegression::new()), vec![]), Value::Model(_)));
     }
 
     // ---------- as_... : le mauvais colis ----------

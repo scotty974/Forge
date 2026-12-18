@@ -699,7 +699,7 @@ impl Params {
         match kind {
             BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
             BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
-            BlockType::OneHotEncode => BlockKind::OneHotEncode,
+            BlockType::OneHotEncode => BlockKind::OneHotEncode { target: None },
             BlockType::Impute => BlockKind::Impute { strategy: self.fill.engine() },
             BlockType::TrainTestSplit => BlockKind::TrainTestSplit {
                 test_size: self.test_size,

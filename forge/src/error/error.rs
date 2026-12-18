@@ -18,6 +18,10 @@ pub enum ForgeError {
     UnknowColumn {context:&'static str, name:String},
     DuplicateColumn {context:&'static str, name:String},
     TooManyCategories {context:&'static str, column:String, count:usize, max:usize},
+    // plus de classes que la limite : la cible est sans doute un nombre à prédire
+    TooManyClasses {context:&'static str, count:usize, max:usize},
+    // cible texte : ligne de données (à partir de 1) sans étiquette
+    MissingLabel {context:&'static str, column:String, row:usize},
     TypeMissMatch {context:&'static str, expected:String, found: &'static str},
     MissingInput {context:&'static str, port:String},
     UnknowNode { context: &'static str, id: usize },
@@ -26,7 +30,41 @@ pub enum ForgeError {
     Cycle { context: &'static str },
     Cancelled { context: &'static str },
     // configuration invalide qui ne tient pas dans un seul nombre (grille vide, métrique incompatible...)
-    InvalidConfig { context: &'static str, reason: String }
+    InvalidConfig { context: &'static str, reason: String },
+    // étiquette de classe que le modèle ne sait pas relier aux siennes : laquelle, et pourquoi
+    ClassLabel { context: &'static str, problem: LabelProblem },
+}
+
+/// Pourquoi une étiquette de classe ne correspond à aucune classe du modèle. Les étiquettes
+/// sont données telles quelles, pour être citées sans relire le message anglais.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LabelProblem {
+    /// Un nom que le modèle n'a jamais appris ; `known` : les noms du modèle.
+    Unknown { label: String, known: Vec<String> },
+    /// Le modèle a appris des numéros, la cible a des noms : `label` en est un.
+    Named { label: String },
+    /// Le modèle a appris des noms (`known`), la cible a des numéros : `label` en est un.
+    Numbered { label: String, known: Vec<String> },
+    /// Un numéro de classe qui n'a pas de nom parmi les `names` donnés.
+    Unnamed { class: f32, names: usize },
+}
+
+impl fmt::Display for LabelProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // les premiers noms : il peut y en avoir cent
+        let listed = |names: &[String]| {
+            let shown = names.iter().take(10).map(String::as_str).collect::<Vec<_>>().join(", ");
+            if names.len() > 10 { format!("{shown}, ...") } else { shown }
+        };
+        match self {
+            LabelProblem::Unknown { label, known } => write!(f, "unknown label « {label} » : the known classes are {}", listed(known)),
+            LabelProblem::Named { label } => write!(f, "the model was trained on numeric classes but this target has names (label « {label} »)"),
+            LabelProblem::Numbered { label, known } => {
+                write!(f, "the model was trained on named classes ({}) but this target has numbers (label {label})", listed(known))
+            }
+            LabelProblem::Unnamed { class, names } => write!(f, "class {class} has no name ({names} names given)"),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -50,6 +88,8 @@ impl fmt::Display for ForgeError{
             ForgeError::UnknowColumn { context, name } => write!(f, "{context} : {name}"),
             ForgeError::DuplicateColumn { context, name } => write!(f, "{context} : {name}"),
             ForgeError::TooManyCategories { context, column, count, max } => write!(f, "{context} : column {column} has {count} distinct values (max {max})"),
+            ForgeError::TooManyClasses { context, count, max } => write!(f, "{context} : the target has {count} distinct values (max {max} classes) : it looks like a number to predict, use a regression model"),
+            ForgeError::MissingLabel { context, column, row } => write!(f, "{context} : the target column {column} has no label on data row {row}"),
             ForgeError::TypeMissMatch { context, expected, found } => writeln!(f, "{context} : expected :{expected}, found: {found}"),
             ForgeError::MissingInput { context, port } => write!(f, "{context}"),
             ForgeError::UnknowNode { context, id } => write!(f, "{context} : {id}"),
@@ -57,7 +97,8 @@ impl fmt::Display for ForgeError{
             ForgeError::InputAlreadyConnected { context, node, port } => write!(f, "{context} : {node}-{port}"),
             ForgeError::Cycle { context } => write!(f, "{context}"),
             ForgeError::Cancelled { context } => write!(f, "{context}"),
-            ForgeError::InvalidConfig { context, reason } => write!(f, "{context} : {reason}")
+            ForgeError::InvalidConfig { context, reason } => write!(f, "{context} : {reason}"),
+            ForgeError::ClassLabel { context, problem } => write!(f, "{context} : {problem}"),
         }
     }
 }

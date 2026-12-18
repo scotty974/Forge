@@ -1,9 +1,9 @@
 use crate::{
-    error::error::ForgeError, metrics::{
+    error::error::{ForgeError, LabelProblem}, metrics::{
         classification::{
-            accuracy::accuracy, confusion_matrix::{confusion_matrix}, f1::f1_score, precision::precision, recall::recall, roc::{RocCurve, roc_curve},
+            accuracy::accuracy, class_matrix::{ClassMatrix, MacroScore, class_matrix}, confusion_matrix::{check_binary_labels, confusion_matrix}, f1::f1_score, labels::{class_labels, is_binary}, precision::precision, recall::recall, roc::{RocCurve, roc_curve},
         }, error::{mae::mae, mse::mean_squared_error, r2::r2, rmse::rmse},
-    }, model::model::{Model, Task},
+    }, model::model::{Model, Task}, preprocessing::label::class_name,
 };
 
 pub enum EvaluationReport {
@@ -14,14 +14,21 @@ pub enum EvaluationReport {
         rmse: f32,
         predictions: Vec<f32>,
     },
+    /// Oui / non (classes 0 et 1) : précision, rappel et F1 de la classe 1. Autres
+    /// classes : leur moyenne simple sur les classes (macro) ; `matrix` donne le détail.
     Classification {
         accuracy: f32,
         precision: f32,
         recall: f32,
         f1: f32,
         /// Courbe ROC (son aire : `RocCurve::auc`). `None` si le modèle ne donne pas de
-        /// probabilités, ou si les lignes évaluées sont toutes de la même classe.
+        /// probabilités, si les lignes évaluées sont toutes de la même classe, ou
+        /// s'il y a d'autres classes que 0 et 1.
         roc: Option<RocCurve>,
+        /// Matrice de confusion, et mesures par classe (`ClassMatrix::per_class`).
+        matrix: ClassMatrix,
+        /// Cible texte : le nom de la classe `i` est `class_names[i]`. Sinon, vide.
+        class_names: Vec<String>,
         predictions: Vec<f32>,
     },
 }
@@ -32,6 +39,14 @@ impl EvaluationReport {
         match self {
             EvaluationReport::Regression { predictions, .. } => predictions,
             EvaluationReport::Classification { predictions, .. } => predictions,
+        }
+    }
+
+    /// Le nom d'une classe, pour une cible texte.
+    pub fn class_name(&self, class: f32) -> Option<&str> {
+        match self {
+            EvaluationReport::Regression { .. } => None,
+            EvaluationReport::Classification { class_names, .. } => class_name(class_names, class),
         }
     }
 }
@@ -52,6 +67,21 @@ pub fn evaluate(
     x_test: &[Vec<f32>],
     y_test: &[f32],
 ) -> Result<EvaluationReport, ForgeError> {
+    evaluate_with_names(model, x_test, y_test, &[])
+}
+
+/// Comme `evaluate`, pour une cible texte : `class_names[i]` est le nom de la classe `i`
+/// (voir `LabelEncoder`). Les noms sont repris dans le rapport.
+///
+/// `y_test` doit avoir les numéros du modèle : s'il vient d'un autre fichier, voir
+/// `Dataset::split_labels_with`. Une classe sans nom (du modèle, de `y_test` ou prédite) est
+/// une erreur ; un nom sans aucune ligne est permis. Sans effet sur une régression.
+pub fn evaluate_with_names(
+    model: &dyn Model,
+    x_test: &[Vec<f32>],
+    y_test: &[f32],
+    class_names: &[String],
+) -> Result<EvaluationReport, ForgeError> {
     let y_pred = model.predict(x_test)?;
     Ok(match model.task() {
         Task::Regression => {
@@ -66,10 +96,35 @@ pub fn evaluate(
             }
         }
         Task::Classification => {
-            // binaire uniquement : une étiquette autre que 0 / 1 renvoie une erreur
+            // oui / non ou plusieurs classes : c'est le modèle ou la cible entière qui le
+            // dit. Les lignes évaluées peuvent, par hasard, ne montrer que des 0 et des 1.
+            let mut known = model.classes().to_vec();
+            if !class_names.is_empty() {
+                check_named(class_names, [&known, y_test, &y_pred])?;
+            }
+            known.extend((0..class_names.len()).map(|i| i as f32));
+            let observed_binary = [y_test, &y_pred].iter().all(|y| check_binary_labels("evaluate", y).is_ok());
+            if !is_binary(&known) || !observed_binary {
+                let matrix = class_matrix(&y_pred, y_test, &known)?;
+                let MacroScore { precision, recall, f1 } = matrix.macro_score();
+                return Ok(EvaluationReport::Classification {
+                    accuracy: matrix.accuracy(),
+                    precision,
+                    recall,
+                    f1,
+                    roc: None,
+                    matrix,
+                    class_names: class_names.to_vec(),
+                    predictions: y_pred,
+                });
+            }
             let cm = confusion_matrix(&y_pred, y_test)?;
-            let precision = precision(cm);
-            let recall = recall(cm);
+            let (mut precision, mut recall) = (precision(cm), recall(cm));
+            let mut f1 = f1_score(precision, recall);
+            if !class_names.is_empty() {
+                // deux noms : aucun n'est le « oui », la moyenne des deux classes
+                MacroScore { precision, recall, f1 } = ClassMatrix::from(cm).macro_score();
+            }
             let roc = match model.predict_proba(x_test)?.map(|scores| roc_curve(y_test, &scores)) {
                 // une seule classe : la courbe n'est pas définie, les autres mesures si
                 None | Some(Err(ForgeError::ConstantTarget { .. })) => None,
@@ -78,14 +133,26 @@ pub fn evaluate(
 
             EvaluationReport::Classification {
                 accuracy: accuracy(cm),
-                precision: precision,
-                recall: recall,
-                f1: f1_score(precision, recall),
+                precision,
+                recall,
+                f1,
                 roc,
+                matrix: cm.into(),
+                class_names: class_names.to_vec(),
                 predictions: y_pred,
             }
         }
     })
+}
+
+fn check_named(names: &[String], classes: [&[f32]; 3]) -> Result<(), ForgeError> {
+    const CONTEXT: &str = "evaluate_with_names";
+    for class in class_labels(CONTEXT, &classes.concat())? {
+        if class_name(names, class).is_none() {
+            return Err(ForgeError::ClassLabel { context: CONTEXT, problem: LabelProblem::Unnamed { class, names: names.len() } });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,6 +270,8 @@ mod tests {
             recall: 0.75,
             f1: 0.67,
             roc: None,
+            matrix: class_matrix(&[1.0, 0.0], &[1.0, 0.0], &[]).unwrap(),
+            class_names: vec![],
             predictions: vec![1.0, 0.0, 1.0],
         };
 
@@ -388,22 +457,70 @@ mod tests {
         assert!(matches!(result, Err(ForgeError::LengthMismatch { .. })));
     }
 
-    // ---------- classification binaire uniquement ----------
+    // ---------- plus de deux classes ----------
 
     #[test]
-    fn classification_with_a_third_class_in_y_test_returns_error() {
-        let model = FakeClassifier { predictions: vec![0.0, 1.0, 1.0] };
+    fn a_third_class_in_the_rows_gives_macro_scores() {
         let x_test = vec![vec![0.0]; 3];
-        let result = evaluate(&model, &x_test, &[0.0, 1.0, 2.0]);
-        assert!(matches!(result, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+        for (pred, truth) in [([0.0, 1.0, 1.0], [0.0, 1.0, 2.0]), ([0.0, 2.0, 1.0], [0.0, 1.0, 1.0])] {
+            let report = evaluate(&FakeClassifier { predictions: pred.to_vec() }, &x_test, &truth).unwrap();
+            assert!(close(classification_metrics(&report).0, 2.0 / 3.0));
+            let EvaluationReport::Classification { matrix, roc, .. } = report else { unreachable!() };
+            assert_eq!(matrix.classes, [0.0, 1.0, 2.0]);
+            assert!(roc.is_none());
+        }
+        let r = evaluate(&FakeClassifier { predictions: vec![0.0, 1.0, 2.0] }, &x_test, &[0.0, 1.0, 1.5]);
+        assert!(matches!(r, Err(ForgeError::InvalidParameter { name: "class label", .. })));
     }
 
     #[test]
-    fn classification_with_a_third_class_in_predictions_returns_error() {
-        let model = FakeClassifier { predictions: vec![0.0, 2.0, 1.0] };
-        let x_test = vec![vec![0.0]; 3];
-        let result = evaluate(&model, &x_test, &[0.0, 1.0, 1.0]);
-        assert!(matches!(result, Err(ForgeError::InvalidParameter { name: "class label", .. })));
+    fn a_class_without_a_name_is_an_error() {
+        let names = ["lys", "rose", "tulipe"].map(String::from);
+        let x = [vec![0.0], vec![1.0], vec![2.0]];
+        let run = |y: [f32; 3], y_test: [f32; 3]| {
+            let mut m = crate::classification::knn::KNearestNeighbors::new(1);
+            m.fit(&x, &y).unwrap();
+            evaluate_with_names(&m, &x, &y_test, &names)
+        };
+        let unnamed = |r: Result<EvaluationReport, ForgeError>, class: &str| match r {
+            Err(e @ ForgeError::ClassLabel { context: "evaluate_with_names", .. }) => assert!(e.to_string().contains(class), "{e}"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("erreur attendue"),
+        };
+        unnamed(run([3.0, 5.0, 8.0], [3.0, 5.0, 8.0]), "class 3");
+        unnamed(run([0.0, 1.0, 2.0], [0.0, 1.0, 7.0]), "class 7");
+        unnamed(run([0.0, 1.0, 0.0], [0.0, -1.0, 0.0]), "class -1");
+        // « tulipe » a un nom mais aucune ligne : permis
+        assert!(run([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]).is_ok());
+    }
+
+    #[test]
+    fn test_rows_without_the_third_class_still_get_macro_scores() {
+        // 1-NN : la ligne 0.9 est vraie 0, prédite 1
+        let x = [vec![0.0], vec![1.0], vec![2.0]];
+        let (x_test, y_test) = ([vec![0.1], vec![0.9], vec![1.1]], [0.0, 0.0, 1.0]);
+        let scores = |labels: [f32; 3], names: &[String]| {
+            let mut m = crate::classification::knn::KNearestNeighbors::new(1);
+            m.fit(&x, &labels).unwrap();
+            evaluate_with_names(&m, &x_test, &y_test, names).unwrap()
+        };
+        let three = scores([0.0, 1.0, 2.0], &[]);
+        let (_, precision, recall, f1) = classification_metrics(&three);
+        assert!(close(precision, 0.75) && close(recall, 0.75) && close(f1, 2.0 / 3.0));
+        // les mêmes réponses d'un modèle oui / non : classe 1 seulement
+        let two = scores([0.0, 1.0, 1.0], &[]);
+        let (_, precision, recall, _) = classification_metrics(&two);
+        assert!(close(precision, 0.5) && close(recall, 1.0));
+        // trois noms : la cible entière a trois classes, même si le modèle n'en a vu que deux
+        let names = ["a", "b", "c"].map(String::from);
+        let named = scores([0.0, 1.0, 1.0], &names);
+        assert!(close(classification_metrics(&named).1, 0.75));
+        assert_eq!((named.class_name(2.0), named.class_name(3.0)), (Some("c"), None));
+        // deux noms : la moyenne des deux classes, mais toujours une courbe ROC
+        let two_named = scores([0.0, 1.0, 1.0], &["Lyon", "Paris"].map(String::from));
+        let (_, precision, recall, f1) = classification_metrics(&two_named);
+        assert!(close(precision, 0.75) && close(recall, 0.75) && close(f1, 2.0 / 3.0));
+        assert!(matches!(two_named, EvaluationReport::Classification { roc: Some(_), .. }));
     }
 
     // Faux régresseur : renvoie des prédictions fixées.
