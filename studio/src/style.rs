@@ -56,6 +56,20 @@ const PINK: Color = rgb(0xEE9DC0);
 const AMBER: Color = rgb(0xF0BE6A);
 const GREEN: Color = rgb(0x8FD3A0);
 
+/// Réponses d'une classification à plus de deux classes, dans cet ordre fixe. Choisies pour
+/// rester distinctes côte à côte sur `PANEL`, y compris pour un daltonien ; la forme des
+/// points (voir `charts::class_look`) fait le reste.
+pub const CLASSES: [Color; 8] = [
+    rgb(0xE0703F),
+    rgb(0x3BA3BD),
+    rgb(0x9B78DC),
+    rgb(0x6FA83F),
+    rgb(0xD65A8C),
+    rgb(0xB88A1E),
+    rgb(0x4F82DA),
+    rgb(0x1FA283),
+];
+
 /// Couleur d'une famille de blocs : en-tête, icône, mini-carte.
 pub fn category(c: Category) -> Color {
     match c {

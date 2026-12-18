@@ -157,8 +157,7 @@ fn run(pipeline: &Path, out: &Path, log: &dyn Fn(String)) -> Result<String, Stri
         summary.push(format!("{text}\n  modèle : {}", path.display()));
     }
     for v in graph.nodes.iter().filter_map(|n| result.validation(n.id)) {
-        let scoring = runner::scoring_label(v.report.scoring);
-        summary.push(format!("Validation croisée, {}\n  {scoring} : {}", v.model.title(), v.score()));
+        summary.push(format!("Validation croisée, {}\n  {} : {}", v.model.title(), v.score_name(), v.score()));
     }
     Ok(summary.join("\n"))
 }
@@ -351,6 +350,98 @@ mod tests {
                 let lab = m.predict(&raw);
                 assert!((api - lab).abs() <= 1e-4 * lab.abs().max(1.0), "{kind:?} {ville} : API {api}, Forge Lab {lab}");
             }
+        }
+    }
+
+    /// De `forge run` à l'API : des textes et des numéros quelconques reviennent tels quels,
+    /// avec les probabilités que montre Forge Lab.
+    #[test]
+    fn other_classes_survive_run_then_serve() {
+        for (name, labels) in [("texte", ["tulipe", "lys", "rose"]), ("nombres", ["3", "7", "10"])] {
+            for kind in [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+                let (dir, file) = project(&format!("{name}_{}", kind.key()), |g| {
+                    let model = g.first(BlockType::is_model).unwrap();
+                    let n = g.node_mut(model).unwrap();
+                    (n.kind, n.params.lr, n.params.epochs) = (kind, 0.5, 500);
+                });
+                let rows: String = (0..90).map(|i| format!("{},{},{}\n", (i % 3) * 10 + i % 7, i % 5, labels[i % 3])).collect();
+                std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
+                let out = dir.join("m.json");
+                let summary = run(&file, &out, &|_| {}).unwrap();
+                assert!(summary.contains("F1 moyen"), "{summary}");
+
+                let graph = project::open(&file).unwrap().graph;
+                let result = runner::run_with(&graph, &Controls::default(), &|_| {}).unwrap();
+                let m = result.model(graph.first(BlockType::is_model).unwrap()).unwrap();
+                let served = forge_server::Served::load(&out).unwrap();
+                for (a, expected) in [(2.0, labels[0]), (13.0, labels[1]), (24.0, labels[2])] {
+                    let (status, body) = served.answer(serde_json::json!({ "a": a, "b": 2.0 }).to_string().as_bytes());
+                    assert_eq!(status.as_u16(), 200, "{body}");
+                    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let text = |v: &serde_json::Value| v.as_str().map_or_else(|| v.as_f64().unwrap_or(f64::NAN).to_string(), String::from);
+                    assert_eq!(text(&answer["prediction"]), expected, "{kind:?} {body}");
+                    let lab = m.chances(&[a, 2.0]);
+                    assert_eq!(m.classes.label(lab[0].0), expected);
+                    for (class, p) in lab {
+                        let api = answer["probabilities"][m.classes.label(class)].as_f64().unwrap() as f32;
+                        assert!((api - p).abs() < 1e-4, "{kind:?} {body} : {p}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Des noms de classes peu commodes, de `forge run` à un vrai serveur HTTP.
+    #[test]
+    fn awkward_class_names_come_back_over_http_as_forge_lab_shows_them() {
+        use std::io::{Read, Write};
+        let long = format!("Saint-Étienne {}", "très long ".repeat(12));
+        let labels = ["Lyon, 3e", "« rose » | \"blanche\"", long.trim()];
+        for kind in [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+            let (dir, file) = project(&format!("noms_{}", kind.key()), |g| {
+                let model = g.first(BlockType::is_model).unwrap();
+                let n = g.node_mut(model).unwrap();
+                (n.kind, n.params.lr, n.params.epochs) = (kind, 0.5, 500);
+            });
+            let field = |l: &str| format!("\"{}\"", l.replace('"', "\"\""));
+            let rows: String = (0..90).map(|i| format!("{},{},{}\n", (i % 3) * 10 + i % 7, i % 5, field(labels[i % 3]))).collect();
+            std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
+            let out = dir.join("m.json");
+            run(&file, &out, &|_| {}).unwrap();
+            assert_eq!(ModelFile::load(&out).unwrap().class_names.len(), 3);
+
+            let graph = project::open(&file).unwrap().graph;
+            let result = runner::run_with(&graph, &Controls::default(), &|_| {}).unwrap();
+            let m = result.model(graph.first(BlockType::is_model).unwrap()).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let served = forge_server::Served::load(&out).unwrap();
+            std::thread::spawn(move || forge_server::serve(served, ([127, 0, 0, 1], 0).into(), move |a| tx.send(a).unwrap()));
+            let address = rx.recv().unwrap();
+            for a in [2.0, 13.0, 24.0, 8.5] {
+                let body = serde_json::json!({ "a": a, "b": 2.0 }).to_string();
+                let mut c = std::net::TcpStream::connect(address).unwrap();
+                write!(c, "POST /predict HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let mut text = String::new();
+                c.read_to_string(&mut text).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with("HTTP/1.1 200"), "{text}");
+                let answer: serde_json::Value = serde_json::from_str(body).unwrap();
+                let lab = m.chances(&[a, 2.0]);
+                assert_eq!(answer["prediction"].as_str(), Some(m.classes.label(lab[0].0).as_str()), "{kind:?} {body}");
+                for (class, p) in lab {
+                    let api = answer["probabilities"][m.classes.label(class)].as_f64().unwrap() as f32;
+                    assert!((api - p).abs() < 1e-4, "{kind:?} {body}");
+                }
+            }
+            // la page de description donne les noms exacts
+            let mut c = std::net::TcpStream::connect(address).unwrap();
+            write!(c, "GET /model HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut text = String::new();
+            c.read_to_string(&mut text).unwrap();
+            let model: serde_json::Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let mut sorted = labels.map(String::from).to_vec();
+            sorted.sort();
+            assert_eq!(model["classes"], serde_json::json!(sorted));
         }
     }
 

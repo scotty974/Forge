@@ -11,16 +11,18 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 
+use ml::metrics::classification::class_matrix::ClassScore;
 use ml::model::explain::Explanation;
 
-use crate::charts::{ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, Minimap, Play, RocChart, ScatterChart, TreeBox, TreeChart, tree_height};
-use crate::runner::{KCurve, TreePath};
-use ml::tree::decision_tree::DecisionTree;
+use crate::charts::{ClassMark, ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, MATRIX_CLASSES, MatrixChart, Minimap, Play, RocChart, ScatterChart, TreeBox, TreeChart, class_look, matrix_height, tree_height};
+use crate::classes::Classes;
+use crate::runner::{KCurve, Lean, TreePath};
+use ml::tree::decision_tree::{DecisionTree, Node as TreeNode};
 use crate::editor::Editor;
 use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
-use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Voter, Why, score_pm, score_text, scoring_label, split_text};
+use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Votes, Why, score_pm, score_text, split_text};
 use crate::style::{self, BOLD};
-use crate::{App, Draft, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
+use crate::{App, ClassOption, Draft, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
 
 // ---------- petites briques ----------
 
@@ -993,8 +995,8 @@ fn training_sentence(m: &ModelOut) -> String {
             (_, Some(t)) => format!("Construit sans epochs. {}", tree_sentence(t)),
             (Some(n), _) => format!(
                 "{} lignes mémorisées, sans epochs : chaque prédiction suit le vote des {} plus proches.",
-                fmt::int(n.y.len()),
-                n.k
+                fmt::int(n.labels().len()),
+                n.k()
             ),
             _ => "Calcul direct, sans epochs.".into(),
         },
@@ -1088,7 +1090,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 .push(muted("Les colonnes à exclure se sélectionnent dans la page Données."));
         }
         BlockType::SelectTarget => {
-            let headers = app.headers_for(node.id);
+            let headers = app.target_choices(node.id);
             body = body.push(field("Ce que vous voulez prédire"));
             body = if headers.is_empty() {
                 body.push(muted("Reliez d'abord un bloc « Charger CSV » contenant un fichier."))
@@ -1108,7 +1110,7 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                 })
             };
             body = body.push(gap(4.0)).push(
-                container(text("Placez ce bloc juste après « Charger CSV » et avant « Choisir la cible ». Chaque valeur devient une colonne « nom_valeur » à 1 sur ses lignes, 0 ailleurs ; une case vide donne des 0 partout. Une colonne de texte ne peut pas être la cible.").size(13))
+                container(text("Placez ce bloc juste après « Charger CSV » et avant « Choisir la cible ». Chaque valeur devient une colonne « nom_valeur » à 1 sur ses lignes, 0 ailleurs ; une case vide donne des 0 partout. La colonne à prédire reste en texte.").size(13))
                     .padding([12, 14])
                     .width(Fill)
                     .style(style::soft_card),
@@ -1148,29 +1150,31 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                     "Les colonnes ne sont pas à la même échelle : gardez un learning rate faible (0,001 ou moins) ou ajoutez « Normaliser » en amont."
                 }
                 (true, true) => {
-                    "Les colonnes sont à la même échelle : un learning rate entre 0,05 et 0,5 est recommandé. La colonne à prédire doit valoir 0 ou 1."
+                    "Les colonnes sont à la même échelle : un learning rate entre 0,05 et 0,5 est recommandé."
                 }
-                (true, false) => "Ajoutez « Normaliser » en amont de ce bloc pour accélérer l'apprentissage. La colonne à prédire doit valoir 0 ou 1.",
+                (true, false) => "Ajoutez « Normaliser » en amont de ce bloc pour accélérer l'apprentissage.",
             };
+            let hint = if node.kind.is_classifier() { format!("{hint}{CLASSES_NOTE}") } else { hint.into() };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
         BlockType::KNearestNeighbors => {
             let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
             body = neighbors_settings(d, body);
             let hint = if normalized {
-                "Les colonnes sont à la même échelle : chacune pèse autant dans la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+                "Les colonnes sont à la même échelle : chacune pèse autant dans la ressemblance entre deux lignes."
             } else {
-                "Ajoutez « Normaliser » en amont : sans cela, les colonnes aux grandes valeurs dominent la ressemblance entre deux lignes. La colonne à prédire doit valoir 0 ou 1."
+                "Ajoutez « Normaliser » en amont : sans cela, les colonnes aux grandes valeurs dominent la ressemblance entre deux lignes."
             };
-            body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
+            body = body.push(gap(4.0)).push(container(text(format!("{hint}{CLASSES_NOTE}")).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
         BlockType::RegressionTree | BlockType::ClassificationTree => {
             body = tree_settings(d, body);
             let hint = if node.kind.is_classifier() {
-                "Un arbre compare chaque colonne à un seuil : « Normaliser » n'y change rien. La colonne à prédire doit valoir 0 ou 1."
+                "Un arbre compare chaque colonne à un seuil : « Normaliser » n'y change rien."
             } else {
                 "Un arbre compare chaque colonne à un seuil : « Normaliser » n'y change rien. Il ne prédit jamais au-delà des valeurs vues à l'apprentissage."
             };
+            let hint = if node.kind.is_classifier() { format!("{hint}{CLASSES_NOTE}") } else { hint.into() };
             body = body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
         }
         BlockType::GridSearch => body = grid_search_settings(app, node, body),
@@ -1314,7 +1318,7 @@ fn neighbors_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Messa
         .push(text_input("5", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
         .push(slider(1.0..=25.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
         .push(
-            text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Un nombre impair évite les égalités.")
+            text("Peu de voisins : le modèle colle aux cas particuliers ; beaucoup : il lisse les décisions. Avec deux réponses possibles, un nombre impair évite les égalités.")
                 .size(12)
                 .color(style::MUTED),
         );
@@ -1363,7 +1367,7 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
     }
     if let Some(m) = model {
         body = match (&m.neighbors, &m.tree) {
-            (Some(n), _) => body.push(kv("Voisins (k)", val(n.k.to_string()))),
+            (Some(n), _) => body.push(kv("Voisins (k)", val(n.k().to_string()))),
             (_, Some(t)) => body.push(kv("Profondeur de l'arbre", val(t.depth().to_string()))),
             _ => body.push(kv("Epochs", val(fmt::int(m.epochs)))),
         };
@@ -1373,11 +1377,11 @@ fn results_inspector<'a>(app: &'a App, node: &'a Node, e: &'a EvalOut) -> El<'a>
             .push(gap(6.0))
             .push(field("Réglages retenus par la recherche"))
             .push(text(sr.best_params()).size(13))
-            .push(text(format!("{} en validation croisée : {}", scoring_label(sr.report.scoring), score_text(sr.report.scoring, sr.report.best_score))).size(12).color(style::MUTED));
+            .push(text(format!("{} en validation croisée : {}", sr.score_name(), score_text(sr.report.scoring, sr.report.best_score))).size(12).color(style::MUTED));
     }
     body = body.push(gap(10.0)).push(field(prediction_title(e))).push(prediction_chart(e, String::new(), 200.0));
     if let Some(m) = model.filter(|m| m.has_weights()) {
-        body = body.push(gap(10.0)).push(field("Ce qui compte le plus")).push(weight_bars(m, false));
+        body = body.push(gap(10.0)).push(field("Ce qui compte le plus")).push(weights_view(app, m, false));
         let note = if m.scaling.is_some() { "Poids calculés sur des colonnes mises à la même échelle." } else { "Poids calculés sur les colonnes brutes." };
         body = body.push(text(note).size(12).color(style::MUTED));
     }
@@ -1468,12 +1472,13 @@ fn overview_inspector(app: &App) -> El<'_> {
 
 /// Ce qui compte le plus : une barre par colonne, la plus forte en cuivre.
 /// `plain` : nom joli et effet en mots ; sinon nom brut et poids chiffré.
-fn weight_bars<'a>(m: &ModelOut, plain: bool) -> El<'a> {
+/// `effects` : ce que fait une colonne de poids positif, puis négatif.
+fn weight_bars<'a>(m: &ModelOut, weights: &[f32], plain: bool, effects: (String, String)) -> El<'a> {
     let mut items: Vec<(String, f32)> = m
         .features
         .iter()
         .map(|f| if plain { pretty(f) } else { f.clone() })
-        .zip(m.weights.iter().copied())
+        .zip(weights.iter().copied())
         .collect();
     items.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
     let max = items.first().map_or(1.0, |i| i.1.abs()).max(1e-9);
@@ -1487,12 +1492,7 @@ fn weight_bars<'a>(m: &ModelOut, plain: bool) -> El<'a> {
             bar = bar.push(Space::new().width(FillPortion(1000 - a)));
         }
         let right: El = if plain {
-            let effect = match (m.is_classifier(), w >= 0.0) {
-                (false, true) => "augmente",
-                (false, false) => "diminue",
-                (true, true) => "favorise « oui »",
-                (true, false) => "favorise « non »",
-            };
+            let effect = if w >= 0.0 { effects.0.clone() } else { effects.1.clone() };
             text(effect).size(12).color(style::MUTED).width(100).align_x(Horizontal::Right).into()
         } else {
             val(fmt::num(w, 2)).width(56).align_x(Horizontal::Right).into()
@@ -1510,6 +1510,96 @@ fn weight_bars<'a>(m: &ModelOut, plain: bool) -> El<'a> {
     col.into()
 }
 
+/// Les poids d'un modèle linéaire ou logistique. Au-delà de deux classes, chacune a les
+/// siens : on les montre une classe à la fois.
+fn weights_view<'a>(app: &App, m: &ModelOut, plain: bool) -> El<'a> {
+    let toward = |class: f32| format!("favorise « {} »", fmt::clip(&m.classes.label(class), 12));
+    if !m.is_classifier() {
+        return weight_bars(m, &m.weights, plain, ("augmente".into(), "diminue".into()));
+    }
+    if m.class_weights.is_empty() {
+        return weight_bars(m, &m.weights, plain, (toward(1.0), toward(0.0)));
+    }
+    let option = |class: f32| ClassOption { class, label: m.classes.label(class) };
+    let class = app.weight_class.filter(|c| m.learned.contains(c)).unwrap_or(m.learned[0]);
+    let weights = m.leaning(class).map(|(w, _)| w).unwrap_or_default();
+    column![
+        row![
+            muted("Pour la réponse").size(13),
+            class_mark(&m.classes, class),
+            pick_list(m.learned.iter().map(|c| option(*c)).collect::<Vec<_>>(), Some(option(class)), |o| Message::PickWeightClass(o.class))
+                .padding([6, 10])
+                .text_size(13)
+                .style(style::select),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        weight_bars(m, &weights, plain, ("favorise".into(), "défavorise".into())),
+        text("Poids de cette réponse, par rapport à la moyenne de toutes les réponses.").size(12).color(style::MUTED),
+    ]
+    .spacing(14)
+    .into()
+}
+
+/// La forme et la couleur d'une classe, à côté de son nom.
+fn class_mark<'a>(classes: &Classes, class: f32) -> El<'a> {
+    canvas(ClassMark { look: class_look(classes, class) }).width(13).height(13).into()
+}
+
+/// Une probabilité ou une part : jamais « 0 % » ni « 100 % » si ce n'est pas exact.
+fn share(p: f32) -> String {
+    match p {
+        p if p > 0.0 && p < 0.01 => "moins de 1 %".into(),
+        p if p > 0.99 && p < 0.9999 => "plus de 99 %".into(),
+        p => format!("{} %", fmt::num(p * 100.0, 0)),
+    }
+}
+
+/// Réponses détaillées dans une liste de probabilités ; les suivantes sont résumées.
+const CHANCES_SHOWN: usize = 5;
+
+/// Les premières réponses, puis ce qui reste : (nombre d'autres réponses, part totale).
+/// Une seule réponse de plus est montrée plutôt que résumée.
+fn split_chances(chances: &[(f32, f32)]) -> (&[(f32, f32)], Option<(usize, f32)>) {
+    if chances.len() <= CHANCES_SHOWN + 1 {
+        return (chances, None);
+    }
+    let (shown, rest) = chances.split_at(CHANCES_SHOWN);
+    (shown, Some((rest.len(), rest.iter().map(|c| c.1).sum())))
+}
+
+/// Chaque réponse et sa part, la plus grande d'abord. `write` : comment écrire la part.
+fn chance_bars<'a>(classes: &Classes, chances: &[(f32, f32)], write: impl Fn(f32) -> String) -> El<'a> {
+    let (shown, rest) = split_chances(chances);
+    let mut col = column![].spacing(10);
+    for &(class, p) in shown {
+        let part = (p * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        let mut bar = row![].height(6);
+        if part > 0 {
+            bar = bar.push(container(Space::new()).width(FillPortion(part)).height(6).style(style::rounded_fill(class_look(classes, class).0, 3.0)));
+        }
+        if part < 1000 {
+            bar = bar.push(Space::new().width(FillPortion(1000 - part)));
+        }
+        col = col.push(
+            column![
+                row![class_mark(classes, class), text(classes.title(class)).size(13).width(Fill), text(write(p)).size(13).font(BOLD)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                container(bar).width(Fill).style(style::rounded_fill(style::SURFACE, 3.0)),
+            ]
+            .spacing(5),
+        );
+    }
+    if let Some((n, p)) = rest {
+        col = col.push(
+            row![text(format!("Les {n} autres réponses")).size(12).color(style::MUTED).width(Fill), text(format!("{} au total", write(p))).size(12).color(style::MUTED)]
+                .spacing(8),
+        );
+    }
+    col.into()
+}
+
 /// Titre du graphique de prédictions, selon le type de modèle.
 fn prediction_title(e: &EvalOut) -> &'static str {
     match e.metrics {
@@ -1518,36 +1608,163 @@ fn prediction_title(e: &EvalOut) -> &'static str {
     }
 }
 
-/// Nuage réel/prédit pour un nombre, tableau des bonnes réponses pour un oui/non.
+/// Nuage réel/prédit pour un nombre, tableau des bonnes réponses pour un oui / non, grille
+/// réel × prédit ou liste des confusions pour d'autres classes.
 fn prediction_chart<'a>(e: &'a EvalOut, unit: String, height: f32) -> El<'a> {
     match e.metrics {
         Metrics::Regression { .. } => canvas(ScatterChart { y_true: &e.y_true, y_pred: &e.y_pred, unit }).width(Fill).height(height).into(),
-        Metrics::Classification { .. } => canvas(ConfusionChart { m: e.confusion() }).width(Fill).height(height).into(),
+        Metrics::Classification { .. } => match (e.confusion().filter(|_| e.classes.yes_no()), &e.matrix) {
+            (Some(m), _) => canvas(ConfusionChart { m }).width(Fill).height(height).into(),
+            (None, Some(matrix)) if matrix.classes.len() <= MATRIX_CLASSES => {
+                canvas(MatrixChart { matrix, classes: &e.classes }).width(Fill).height(matrix_height(matrix)).into()
+            }
+            _ => confusion_list(e),
+        },
     }
+}
+
+/// Confusions listées ; les suivantes sont seulement comptées.
+const CONFUSIONS_SHOWN: usize = 10;
+
+/// Réponse réelle, réponse donnée à la place et nombre de lignes, les plus fréquentes d'abord.
+fn confusion_list<'a>(e: &EvalOut) -> El<'a> {
+    let all = e.confusions();
+    if all.is_empty() {
+        return text("Aucune confusion : toutes les réponses sont justes sur ces lignes.").size(14).into();
+    }
+    let scores = e.scores();
+    let mut col = column![
+        row![
+            text("Réel").size(12).color(style::MUTED).width(Fill),
+            text("Prédit").size(12).color(style::MUTED).width(Fill),
+            text("Lignes").size(12).color(style::MUTED).width(54).align_x(Horizontal::Right),
+            text("Part du réel").size(12).color(style::MUTED).width(80).align_x(Horizontal::Right),
+        ]
+        .spacing(8)
+        .padding([6, 0])
+    ];
+    let name = |class: f32| {
+        row![class_mark(&e.classes, class), text(e.classes.label(class)).size(13)].spacing(6).align_y(Alignment::Center).width(Fill)
+    };
+    let shown = if all.len() == CONFUSIONS_SHOWN + 1 { all.len() } else { CONFUSIONS_SHOWN };
+    for &(real, predicted, n) in all.iter().take(shown) {
+        let of = scores.iter().find(|s| s.class == real).map_or(0, |s| s.support);
+        col = col.push(hline()).push(
+            row![
+                name(real),
+                name(predicted),
+                text(fmt::int(n)).size(13).font(BOLD).width(54).align_x(Horizontal::Right),
+                text(share(n as f32 / of.max(1) as f32)).size(13).width(80).align_x(Horizontal::Right),
+            ]
+            .spacing(8)
+            .padding([8, 0])
+            .align_y(Alignment::Center),
+        );
+    }
+    if all.len() > shown {
+        let rest = &all[shown..];
+        let s = format!("Et {} : {}.", fmt::count(rest.len(), "autre"), fmt::count(rest.iter().map(|c| c.2).sum(), "ligne"));
+        col = col.push(hline()).push(gap(6.0)).push(text(s).size(12).color(style::MUTED));
+    }
+    col.into()
+}
+
+/// Classes détaillées dans le tableau des mesures.
+const SCORES_SHOWN: usize = 12;
+
+/// Les classes à montrer dans le tableau : toutes s'il y en a peu, sinon les moins bien
+/// reconnues parmi celles qui ont été vérifiées.
+fn scores_to_show(e: &EvalOut) -> Vec<ClassScore> {
+    let mut scores = e.scores();
+    if scores.len() > SCORES_SHOWN + 1 {
+        scores.retain(|s| s.support > 0);
+        scores.sort_by(|a, b| a.f1.total_cmp(&b.f1));
+        scores.truncate(SCORES_SHOWN);
+    }
+    scores
+}
+
+/// Précision, rappel et F1 de chaque classe.
+fn class_table<'a>(e: &EvalOut) -> El<'a> {
+    let head = |s: &'static str| text(s).size(12).color(style::MUTED).width(64).align_x(Horizontal::Right);
+    let mut table = column![
+        row![text("Réponse").size(12).color(style::MUTED).width(Fill), head("Précision"), head("Rappel"), head("F1"), head("Lignes")]
+            .spacing(6)
+            .padding([6, 0])
+    ];
+    let shown = scores_to_show(e);
+    for s in &shown {
+        // sans ligne réelle ni prédite, la mesure n'existe pas : « 0 » accuserait le modèle
+        let of = |v: f32, n: usize| if n == 0 { "—".into() } else { fmt::num(v, 2) };
+        let number = |s: String| text(s).size(13).width(64).align_x(Horizontal::Right);
+        table = table.push(hline()).push(
+            row![
+                row![class_mark(&e.classes, s.class), text(e.classes.label(s.class)).size(13)].spacing(8).align_y(Alignment::Center).width(Fill),
+                number(of(s.precision, s.predicted)),
+                number(of(s.recall, s.support)),
+                number(of(s.f1, s.support + s.predicted)).font(BOLD),
+                number(fmt::int(s.support)),
+            ]
+            .spacing(6)
+            .padding([8, 0])
+            .align_y(Alignment::Center),
+        );
+    }
+    let mut note = "Précision : quand le modèle donne cette réponse, à quelle fréquence il a raison. Rappel : part des lignes de cette réponse qu'il retrouve.".to_string();
+    let total = e.scores().len();
+    if total > shown.len() {
+        note.insert_str(0, &format!("Les {} réponses les moins bien reconnues, sur {total} ; toutes sont dans le rapport. ", shown.len()));
+    }
+    table.push(hline()).push(gap(8.0)).push(text(note).size(12).color(style::MUTED)).into()
+}
+
+/// Ce que le modèle confond, réponse par réponse. `None` pour un nombre ou un oui / non.
+fn classes_card<'a>(e: &'a EvalOut) -> Option<El<'a>> {
+    let matrix = e.matrix.as_ref().filter(|_| !e.classes.yes_no())?;
+    let (title, hint) = if matrix.classes.len() <= MATRIX_CLASSES {
+        ("Réel et prédit", "Chaque ligne est une réponse réelle. En orange, les bonnes réponses ; ailleurs, ce que le modèle a répondu à la place.")
+    } else {
+        ("Confusions les plus fréquentes", "Les erreurs du modèle, regroupées par réponse réelle et réponse prédite.")
+    };
+    let block = |title: &'static str, hint: &'static str, body: El<'a>| {
+        column![column![section(title), text(hint).size(12).color(style::MUTED)].spacing(2), body].spacing(14).width(Fill)
+    };
+    Some(
+        card(
+            row![
+                block(title, hint, prediction_chart(e, String::new(), 0.0)),
+                block("Réponse par réponse", "Toutes comptent autant dans les moyennes affichées en haut de page.", class_table(e)),
+            ]
+            .spacing(32),
+        )
+        .into(),
+    )
 }
 
 // ---------- page Résultats ----------
 
 /// Mise en page des pages : contenu à gauche, carte d'actions à droite, tout défile.
+/// Identifiant de la zone qui défile, dans les pages « Données » et « Résultats ».
+pub const PAGE: &str = "page";
+
 fn page_frame<'a>(main: impl Into<El<'a>>, side: El<'a>) -> El<'a> {
     scrollable(
         row![container(main).width(Fill), container(side).padding(24).width(340).style(style::soft_card)]
             .spacing(32)
             .padding(Padding { top: 32.0, right: 40.0, bottom: 40.0, left: 40.0 }),
     )
+    .id(PAGE)
     .height(Fill)
     .into()
 }
 
-/// Une valeur prédite ou réelle, lisible : « 312 », « oui », « oui (82 %) ».
-fn shown(v: f32, classifier: bool, predicted: bool) -> String {
-    if classifier {
-        let yes = if v >= 0.5 { "oui" } else { "non" };
-        if predicted && v.fract() != 0.0 { format!("{yes} ({} %)", fmt::num(v.max(1.0 - v) * 100.0, 0)) } else { yes.into() }
-    } else {
-        fmt::num(v, if v.abs() >= 100.0 { 0 } else { 1 })
-    }
+/// Une valeur prédite ou réelle, lisible : « 312 », « oui », « Paris ».
+fn shown(v: f32, classes: &Classes) -> String {
+    if classes.is_empty() { fmt::num(v, if v.abs() >= 100.0 { 0 } else { 1 }) } else { classes.label(v) }
 }
+
+/// Classes nommées dans la légende du plan ; les suivantes sont seulement comptées.
+const LEGEND_SHOWN: usize = 12;
 
 /// Plus proches voisins : les classes placées sur deux colonnes au choix.
 fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
@@ -1571,11 +1788,7 @@ fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
         .spacing(4)
     };
     let swatch = |color: Color| container(Space::new().width(10).height(10)).style(style::rounded_fill(color, 5.0));
-    let legend = row![
-        swatch(style::INK),
-        muted("non").size(12),
-        swatch(style::COPPER),
-        muted("oui").size(12),
+    let missed = row![
         container(Space::new().width(12).height(12)).style(|_| container::Style {
             border: iced::Border { color: style::INK, width: 1.5, radius: 6.0.into() },
             ..container::Style::default()
@@ -1584,17 +1797,37 @@ fn knn_plane<'a>(app: &App, m: &'a ModelOut, e: &'a EvalOut) -> Option<El<'a>> {
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    let note = if dims > 2 {
-        "Fond : la réponse du modèle en chaque point du plan, les autres colonnes tenues à leur moyenne. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+    let title = text("Les classes sur deux colonnes").size(13).font(BOLD);
+    let head: El = if m.classes.yes_no() {
+        let legend = row![swatch(style::INK), muted("non").size(12), swatch(style::COPPER), muted("oui").size(12), missed].spacing(6).align_y(Alignment::Center);
+        row![title, fill_x(), legend].align_y(Alignment::Center).into()
     } else {
-        "Fond : la réponse du modèle en chaque point du plan. Gros points : lignes de vérification, couleur de leur réponse réelle ; petits points : lignes d'apprentissage."
+        let all = m.classes.values();
+        let named = if all.len() == LEGEND_SHOWN + 1 { all.len() } else { LEGEND_SHOWN };
+        let mut items: Vec<El> = all
+            .iter()
+            .take(named)
+            .map(|c| row![class_mark(&m.classes, *c), muted(fmt::clip(&m.classes.label(*c), 24)).size(12)].spacing(5).align_y(Alignment::Center).into())
+            .collect();
+        if all.len() > named {
+            items.push(muted(format!("et {}", fmt::count(all.len() - named, "autre"))).size(12).into());
+        }
+        items.push(missed.into());
+        column![title, row(items).spacing(12).wrap()].spacing(8).into()
+    };
+    let form = if m.classes.yes_no() { "" } else { " et forme" };
+    let note = if dims > 2 {
+        format!("Fond : la réponse du modèle en chaque point du plan, les autres colonnes tenues à leur moyenne. Gros points : lignes de vérification, couleur{form} de leur réponse réelle ; petits points : lignes d'apprentissage.")
+    } else {
+        format!("Fond : la réponse du modèle en chaque point du plan. Gros points : lignes de vérification, couleur{form} de leur réponse réelle ; petits points : lignes d'apprentissage.")
     };
     Some(
         column![
-            row![text("Les classes sur deux colonnes").size(13).font(BOLD), fill_x(), legend].align_y(Alignment::Center),
+            head,
             row![pick("Abscisse", ax, Message::KnnAxisX), pick("Ordonnée", ay, Message::KnnAxisY)].spacing(12),
             canvas(KnnPlaneChart {
                 neighbors: n,
+                classes: &m.classes,
                 x_test: &e.x_test,
                 y_true: &e.y_true,
                 y_pred: &e.y_pred,
@@ -1657,9 +1890,26 @@ pub fn tree_sentence(t: &DecisionTree) -> String {
     }
 }
 
-/// Réponse d'un groupe : « 62 % de oui » ou « ≈ 210,4 ».
-fn group_answer(value: f32, classifier: bool) -> String {
-    if classifier { format!("{} % de oui", fmt::num(value * 100.0, 0)) } else { format!("≈ {}", fmt::compact(value, 1)) }
+/// Réponse d'un groupe : « 62 % de oui », « 62 % de Paris » ou « ≈ 210,4 ».
+fn group_answer(m: &ModelOut, node: &TreeNode) -> String {
+    if !m.is_classifier() {
+        return format!("≈ {}", fmt::compact(node.value, 1));
+    }
+    if m.classes.yes_no() {
+        return format!("{} % de oui", fmt::num(node.value * 100.0, 0));
+    }
+    // la classe la plus fréquente du groupe, comme la réponse de l'arbre
+    let (class, p) = if m.is_multi() {
+        let i = m.learned.iter().position(|c| *c == node.value);
+        (node.value, i.and_then(|i| node.shares.get(i)).copied().unwrap_or_default())
+    } else if node.value > 0.5 {
+        (1.0, node.value)
+    } else {
+        (0.0, 1.0 - node.value)
+    };
+    let name = m.classes.label(class);
+    // « 35 % de 3 » se lirait comme un calcul
+    if m.classes.names().is_empty() { format!("{} de « {name} »", share(p)) } else { format!("{} de {name}", share(p)) }
 }
 
 /// Assez de décimales pour distinguer la valeur du seuil. Égaux à l'arrondi de
@@ -1698,7 +1948,7 @@ fn tree_boxes(m: &ModelOut, levels: usize) -> Vec<TreeBox> {
             x: 0.0,
             level,
             question: node.split.as_ref().map(|s| (m.features.get(s.feature).cloned().unwrap_or_default(), threshold_text(m.threshold(s)))),
-            answer: group_answer(node.value, m.is_classifier()),
+            answer: group_answer(m, node),
             rows: fmt::count(node.n_samples, "ligne"),
             children,
         });
@@ -1800,29 +2050,34 @@ fn depth_advice(c: &KCurve) -> String {
 /// Courbe ROC d'un classifieur et ce que veut dire son aire.
 fn roc_card(e: &EvalOut) -> Option<El<'_>> {
     let roc = e.roc.as_ref()?;
-    let [[tn, fp], [fn_, tp]] = e.confusion();
+    let [[tn, fp], [fn_, tp]] = e.confusion()?;
+    let (yes, no) = (e.classes.label(1.0), e.classes.label(0.0));
     let (fpr, tpr) = (fp as f32 / (fp + tn).max(1) as f32, tp as f32 / (tp + fn_).max(1) as f32);
     let auc = roc.auc();
     let verdict = if auc >= 0.9 {
-        "Le modèle distingue très bien les « oui » des « non »."
+        format!("Le modèle distingue très bien les « {yes} » des « {no} ».")
     } else if auc >= 0.75 {
-        "Le modèle distingue bien les « oui » des « non »."
+        format!("Le modèle distingue bien les « {yes} » des « {no} ».")
     } else if auc >= 0.6 {
-        "Le modèle distingue un peu les « oui » des « non »."
+        format!("Le modèle distingue un peu les « {yes} » des « {no} ».")
     } else if auc >= 0.4 {
-        "Le modèle ne fait guère mieux que le hasard pour classer les lignes."
+        "Le modèle ne fait guère mieux que le hasard pour classer les lignes.".into()
     } else {
-        "Le modèle classe les lignes à l'envers : les « non » reçoivent souvent une probabilité plus élevée que les « oui »."
+        format!("Le modèle classe les lignes à l'envers : les « {no} » reçoivent souvent une probabilité plus élevée que les « {yes} ».")
     };
+    // la courbe suit la probabilité du « oui », ou de la seconde réponse par ordre alphabétique
+    let of = if e.classes.yes_no() { String::new() } else { format!(" d'être « {yes} »") };
+    // « oui » tient toujours sur une ligne, un nom long non
+    let quoted = |s: String| if e.classes.yes_no() { s } else { keep_quotes(&s) };
     let explain = column![
         text(fmt::num(auc, 3)).size(26).font(BOLD).color(style::COPPER),
         muted("aire sous la courbe (AUC) : 1 = parfait, 0,5 = hasard").size(12),
         gap(4.0),
-        text(verdict).size(14),
-        text(format!("Pour un « oui » et un « non » tirés au hasard, le « oui » reçoit la probabilité la plus élevée dans {} des cas.", pct(auc)))
+        text(quoted(verdict)).size(14),
+        text(quoted(format!("Pour un « {yes} » et un « {no} » tirés au hasard, le « {yes} » reçoit la probabilité{of} la plus élevée dans {} des cas.", pct(auc))))
             .size(13)
             .color(style::MUTED),
-        text(format!("Point orange : le seuil actuel de 50 % retrouve {} des « oui », avec {} de fausses alertes parmi les « non ».", pct(tpr), pct(fpr)))
+        text(quoted(format!("Point orange : le seuil actuel de 50 % retrouve {} des « {yes} », avec {} de fausses alertes parmi les « {no} ».", pct(tpr), pct(fpr))))
             .size(13)
             .color(style::MUTED),
     ]
@@ -1831,7 +2086,7 @@ fn roc_card(e: &EvalOut) -> Option<El<'_>> {
         card(
             column![
                 row![section("Courbe ROC"), fill_x(), muted("pointillé : réponses au hasard").size(12)].align_y(Alignment::Center),
-                row![canvas(RocChart { points: &roc.points, current: (fpr, tpr) }).width(FillPortion(3)).height(280), container(explain).width(FillPortion(2))]
+                row![canvas(RocChart { class: yes.clone(), points: &roc.points, current: (fpr, tpr) }).width(FillPortion(3)).height(280), container(explain).width(FillPortion(2))]
                     .spacing(24)
                     .align_y(Alignment::Center),
             ]
@@ -1938,7 +2193,7 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
     );
     hint.push_str(folds_note(app, node.id));
     if classifier {
-        hint.push_str(BINARY_NOTE);
+        hint.push_str(CLASSES_NOTE);
     }
     body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
 }
@@ -1962,7 +2217,7 @@ fn folds_note(app: &App, id: usize) -> &'static str {
     }
 }
 
-const BINARY_NOTE: &str = " La colonne à prédire doit valoir 0 ou 1.";
+const CLASSES_NOTE: &str = " La colonne à prédire peut contenir des 0 et des 1, des textes ou de petits nombres entiers : jusqu'à 100 réponses différentes.";
 
 /// Plis, découpage et mesure : réglages communs à « Optimiser les paramètres » et
 /// « Validation croisée ». `explain` : ce qui est entraîné et noté à chaque pli.
@@ -2023,7 +2278,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
     );
     hint.push_str(folds_note(app, node.id));
     if model.is_classifier() {
-        hint.push_str(BINARY_NOTE);
+        hint.push_str(CLASSES_NOTE);
     }
     body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
 }
@@ -2031,7 +2286,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
 /// « Bonnes réponses, moyenne ± écart-type sur 5 plis stratifiés. »
 fn validation_sentence(v: &ValidationOut) -> String {
     let r = &v.report;
-    let mut s = format!("{}, moyenne ± écart-type", scoring_label(r.scoring));
+    let mut s = format!("{}, moyenne ± écart-type", v.score_name());
     match v.cut() {
         Some(cut) => s.push_str(&format!(". {cut}")),
         None => s.push_str(&format!(" sur {}.", split_text(r.split, r.n_splits))),
@@ -2039,9 +2294,9 @@ fn validation_sentence(v: &ValidationOut) -> String {
     s
 }
 
-/// Une ligne par pli : score, lignes apprises et notées, part de 1 pour un oui / non.
+/// Une ligne par pli : score, lignes apprises et notées, part de 1 pour deux réponses possibles.
 fn fold_table<'a>(v: &ValidationOut) -> El<'a> {
-    let classifier = v.model.is_classifier();
+    let part = v.share_name();
     let line = |cells: [String; 4], share: Option<String>, head: bool| {
         let cell = |s: String, portion: u16, bold: bool| {
             let t = text(s).size(if head { 12 } else { 13 }).width(FillPortion(portion));
@@ -2056,21 +2311,23 @@ fn fold_table<'a>(v: &ValidationOut) -> El<'a> {
     };
     let mut table = column![line(
         ["Pli".into(), "Score".into(), "Appris".into(), "Notées".into()],
-        classifier.then(|| "Part de 1".into()),
+        part.clone(),
         true
     )];
     for (i, fold) in v.report.folds.iter().enumerate() {
         table = table.push(hline()).push(line(
             [(i + 1).to_string(), score_text(v.report.scoring, fold.score), fmt::int(fold.n_train), fmt::int(fold.n_test)],
-            classifier.then(|| fold.positive_share.map_or("—".into(), pct)),
+            part.as_ref().map(|_| fold.positive_share.map_or("—".into(), pct)),
             false,
         ));
     }
-    let note = if classifier {
-        "Appris : lignes servant à entraîner ; notées : lignes du pli mis de côté ; part de 1 : part de oui parmi les lignes notées."
-    } else {
-        "Appris : lignes servant à entraîner ; notées : lignes du pli mis de côté."
-    };
+    let mut note = "Appris : lignes servant à entraîner ; notées : lignes du pli mis de côté".to_string();
+    if v.classes.yes_no() {
+        note += " ; part de 1 : part de oui parmi les lignes notées";
+    } else if let Some(name) = part {
+        note += &format!(" ; {} : sa part parmi les lignes notées", fmt::lower_first(&name));
+    }
+    note.push('.');
     table.push(gap(6.0)).push(text(note).size(12).color(style::MUTED)).into()
 }
 
@@ -2105,7 +2362,7 @@ fn validation_card<'a>(v: &'a ValidationOut) -> El<'a> {
         ]
         .spacing(2),
         row![
-            stat_card(scoring_label(r.scoring), v.score(), format!("moyenne ± écart-type sur {}", fmt::count(r.folds.len(), "pli"))),
+            stat_card(v.score_name(), v.score(), format!("moyenne ± écart-type sur {}", fmt::count(r.folds.len(), "pli"))),
             stat_card(
                 "Découpage",
                 if r.split == ml::model_selection::kfold::SplitKind::Stratified { "Stratifié" } else { "K-fold" }.to_string(),
@@ -2175,7 +2432,7 @@ fn search_sentence(sr: &SearchOut) -> String {
         if r.candidates.len() > 1 { "s" } else { "" },
         r.n_splits,
         sr.best_params(),
-        fmt::lower_first(scoring_label(r.scoring)),
+        fmt::lower_first(&sr.score_name()),
         score_text(r.scoring, r.best_score),
     );
     if r.stopped_early {
@@ -2198,7 +2455,7 @@ fn search_table<'a>(sr: &'a SearchOut, max: usize, elsewhere: &str) -> El<'a> {
     let mut table = column![
         row![
             text("Réglages").size(12).color(style::MUTED).width(FillPortion(3)),
-            text(format!("{} (moyenne ± écart)", scoring_label(scoring))).size(12).color(style::MUTED).width(FillPortion(2)),
+            text(format!("{} (moyenne ± écart)", sr.score_name())).size(12).color(style::MUTED).width(FillPortion(2)),
         ]
         .spacing(10)
         .padding([6, 10])
@@ -2242,7 +2499,7 @@ fn search_card<'a>(sr: &'a SearchOut, held_out: bool) -> El<'a> {
                 fmt::count(r.n_candidates, "combinaison"),
                 split_text(r.split, r.n_splits),
                 fmt::int(sr.trainings()),
-                fmt::lower_first(scoring_label(scoring))
+                fmt::lower_first(&sr.score_name())
             ))
             .size(12)
             .color(style::MUTED),
@@ -2251,7 +2508,7 @@ fn search_card<'a>(sr: &'a SearchOut, held_out: bool) -> El<'a> {
         row![
             stat_card("Réglages retenus", sr.best_params(), sr.model.kind.title().into()),
             stat_card(
-                format!("{} en validation croisée", scoring_label(scoring)),
+                format!("{} en validation croisée", sr.score_name()),
                 score_text(scoring, r.best_score),
                 best.and_then(|c| c.score).map_or(String::new(), |(m, s)| format!("moyenne ± écart : {}", score_pm(scoring, m, s))),
             ),
@@ -2422,14 +2679,14 @@ fn runs_page(app: &App) -> El<'_> {
             model = model.push(text(kind).size(12).color(style::MUTED));
         }
         let (score, name) = match (&r.validation, r.metrics) {
-            (Some(v), _) => (score_pm(v.scoring, v.mean, v.std), scoring_label(v.scoring)),
-            (None, Some(m)) => (fmt::num(m.score(), 3), m.score_name()),
-            (None, None) => ("—".into(), ""),
+            (Some(v), _) => (score_pm(v.scoring, v.mean, v.std), r.measure.clone()),
+            (None, Some(m)) => (fmt::num(m.score(), 3), m.score_name().to_string()),
+            (None, None) => ("—".into(), String::new()),
         };
         let is_best = best.contains(&i) && app.history.len() > 1;
         let score = column![
             text(score).size(14).font(BOLD).color(if is_best { style::COPPER } else { style::INK }),
-            text(if is_best { format!("{name}, meilleur") } else { name.to_string() }).size(12).color(style::MUTED),
+            text(if is_best { format!("{name}, meilleur") } else { name }).size(12).color(style::MUTED),
         ];
         let second = r.metrics.map_or("—".into(), |m| {
             let (name, value) = m.second();
@@ -2532,13 +2789,13 @@ fn results_page(app: &App) -> El<'_> {
                     .spacing(2),
                 text(format!(
                     "Pour une nouvelle ligne, le modèle cherche les {} lignes d'apprentissage qui lui ressemblent le plus, puis retient la réponse la plus fréquente parmi elles.",
-                    n.k
+                    n.k()
                 ))
                 .size(14),
                 knn_plane(app, m, e).unwrap_or_else(|| Space::new().into()),
                 knn_curve(e).unwrap_or_else(|| column![
-                    kv("Voisins (k)", val(n.k.to_string())),
-                    kv("Lignes mémorisées", val(fmt::int(n.y.len()))),
+                    kv("Voisins (k)", val(n.k().to_string())),
+                    kv("Lignes mémorisées", val(fmt::int(n.labels().len()))),
                     kv("Colonnes comparées", val(m.features.len().to_string())),
                 ]
                 .spacing(6)
@@ -2550,7 +2807,7 @@ fn results_page(app: &App) -> El<'_> {
             column![
                 column![section(format!("Ce qui compte le plus pour {target}")), text("Poids de chaque colonne dans la prédiction").size(12).color(style::MUTED)]
                     .spacing(2),
-                weight_bars(m, true),
+                weights_view(app, m, true),
             ]
             .spacing(18),
         ),
@@ -2574,8 +2831,8 @@ fn results_page(app: &App) -> El<'_> {
         let on = opened == Some(i);
         let line = row![
             text(format!("Ligne {}", i + 1)).size(14).width(Fill),
-            text(shown(e.y_true[i], classifier, false)).size(14).color(style::MUTED).width(Fill),
-            text(shown(e.y_pred[i], classifier, true)).size(14).font(BOLD).width(Fill),
+            text(shown(e.y_true[i], &e.classes)).size(14).color(style::MUTED).width(Fill),
+            text(shown(e.y_pred[i], &e.classes)).size(14).font(BOLD).width(Fill),
             container(
                 button(text(if on { "Fermer" } else { "Expliquer" }).size(13)).padding(0).style(style::btn_link).on_press(Message::ExplainRow(i))
             )
@@ -2592,7 +2849,7 @@ fn results_page(app: &App) -> El<'_> {
     let mut predictions = column![
         column![section("Prédictions sur les lignes de vérification"), text("Lignes que le modèle n'avait jamais vues").size(12).color(style::MUTED)]
             .spacing(2),
-        container(row![show("Premières lignes", false), show("Plus grandes erreurs", true)]).padding(3).style(style::segment_track),
+        container(row![show("Premières lignes", false), show(if classifier && !e.classes.yes_no() { "Erreurs" } else { "Plus grandes erreurs" }, true)]).padding(3).style(style::segment_track),
         table,
     ]
     .spacing(14);
@@ -2607,7 +2864,7 @@ fn results_page(app: &App) -> El<'_> {
         m.stop.label().into()
     };
     let first_stat = match (&m.neighbors, &m.tree) {
-        (Some(n), _) => stat_card("Voisins", n.k.to_string(), "vote majoritaire".into()),
+        (Some(n), _) => stat_card("Voisins", n.k().to_string(), "vote majoritaire".into()),
         (_, Some(t)) => stat_card("Profondeur", t.depth().to_string(), format!("{} au bout des questions", fmt::count(leaves(t), "groupe"))),
         _ => stat_card("Epochs", fmt::int(m.epochs), passes_sub),
     };
@@ -2664,13 +2921,15 @@ fn results_page(app: &App) -> El<'_> {
             column![row![section(prediction_title(e)), fill_x(), muted(hint).size(12)].align_y(Alignment::Center), prediction_chart(e, unit, 240.0)]
                 .spacing(12),
         );
+        // plusieurs classes : leur grille est déjà plus haut, en grand
+        let grid_above = classifier && !e.classes.yes_no();
+        let raw = || card(column![section("Poids bruts"), weights_view(app, m, false)].spacing(14));
         details = match m.has_weights() {
             // pas de passes ni de poids : la courbe d'erreur et les poids n'ont pas de sens
+            false if grid_above => details.push(card(measures)),
             false => details.push(row![scatter, card(measures)].spacing(16)),
-            true => {
-                let raw = card(column![section("Poids bruts"), weight_bars(m, false)].spacing(14));
-                details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw].spacing(16))
-            }
+            true if grid_above => details.push(row![loss_card, card(measures)].spacing(16)).push(raw()),
+            true => details.push(row![loss_card, scatter].spacing(16)).push(row![card(measures), raw()].spacing(16)),
         };
         if let Some(roc) = roc_card(e) {
             details = details.push(roc);
@@ -2688,6 +2947,9 @@ fn results_page(app: &App) -> El<'_> {
         main = main.push(validation_card(v));
     }
     main = main.push(row![weights, predictions].spacing(16));
+    if let Some(c) = classes_card(e) {
+        main = main.push(c);
+    }
     if let Some(c) = tree_card(m) {
         main = main.push(c);
     }
@@ -2719,19 +2981,26 @@ fn results_page(app: &App) -> El<'_> {
         );
     }
     side = side.push(gap(6.0)).push(pill_wide("Prédire", Pill::Primary).on_press(Message::Predict));
-    if let Some(crate::Prediction { value: p, why }) = &app.prediction {
+    if let Some(crate::Prediction { value: p, chances, why }) = &app.prediction {
         let p = *p;
-        let (caption, value) = if classifier {
+        let yes_no = m.classes.yes_no();
+        let (caption, value) = if classifier && !yes_no {
+            let answer = chances.first().map_or("—".into(), |c| m.classes.label(c.0));
+            (format!("{target_title} : réponse la plus probable"), answer)
+        } else if classifier {
             (format!("{target_title} : {} % de chances que ce soit oui", fmt::num(p * 100.0, 0)), if p > 0.5 { "Oui" } else { "Non" }.to_string())
         } else {
             (format!("{target_title} prédit"), format!("≈ {}", fmt::num(p, 1)))
         };
         side = side.push(
-            container(column![text(caption).size(13).color(style::MUTED), text(value).size(30).font(BOLD).color(style::COPPER)].spacing(2))
+            container(column![text(caption).size(13).color(style::MUTED), text(value.clone()).size(if value.chars().count() > 16 { 20 } else { 30 }).font(BOLD).color(style::COPPER)].spacing(2))
                 .padding([14, 18])
                 .width(Fill)
                 .style(style::rounded_fill(style::COPPER_SOFT, 12.0)),
         );
+        if classifier && !yes_no {
+            side = side.push(gap(4.0)).push(section("Probabilité de chaque réponse")).push(chance_bars(&m.classes, chances, share)).push(gap(4.0));
+        }
         if let Some(why) = why {
             side = side.push(why_card(m, why));
         }
@@ -2757,9 +3026,10 @@ fn keep_quotes(s: &str) -> String {
 fn why_card<'a>(m: &ModelOut, why: &Why) -> El<'a> {
     match why {
         Why::Sum(e) => explanation_card(&m.features, e),
-        Why::Push(e) => push_card(&m.features, e),
-        Why::Votes(voters) => voters_card(&m.features, voters, m.scaling.is_some()),
-        Why::Path(p) => path_card(p, m.is_classifier()),
+        Why::Push(e) => push_card(&m.features, e, &m.classes),
+        Why::Lean(l) => lean_card(&m.features, l, &m.classes),
+        Why::Votes(votes) => voters_card(&m.features, votes, m.scaling.is_some(), &m.classes),
+        Why::Path(p) => path_card(p, &m.classes),
     }
 }
 
@@ -2769,9 +3039,16 @@ fn explained_row_card<'a>(m: &ModelOut, e: &EvalOut, r: &crate::ExplainedRow) ->
         return Space::new().into();
     };
     let verdict = if m.is_classifier() {
-        let chance = format!("{} % de oui", fmt::num(r.prediction.value * 100.0, 0));
         let check = if real == pred { "bonne réponse" } else { "erreur" };
-        format!("Réel : {} · prédit : {} ({chance}) · {check}", shown(real, true, false), shown(pred, true, false))
+        let (real_name, pred_name) = (shown(real, &e.classes), shown(pred, &e.classes));
+        if m.classes.yes_no() {
+            let chance = format!("{} % de oui", fmt::num(r.prediction.value * 100.0, 0));
+            format!("Réel : {real_name} · prédit : {pred_name} ({chance}) · {check}")
+        } else {
+            let chance = |class: f32| r.prediction.chances.iter().find(|c| c.0 == class).map_or(String::new(), |c| format!(" ({})", share(c.1)));
+            let of_real = if real == pred { String::new() } else { chance(real) };
+            format!("Réel : {real_name}{of_real} · prédit : {pred_name}{} · {check}", chance(pred))
+        }
     } else {
         format!("Réel : {} · prédit : {} · écart : {}", fmt::num(real, 1), fmt::num(pred, 1), fmt::num((pred - real).abs(), 1))
     };
@@ -2853,22 +3130,19 @@ fn explanation_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
 /// En dessous (avant la sigmoïde), une colonne change la probabilité d'à peine un point.
 const FAINT_PUSH: f32 = 0.05;
 
-fn side_of(v: f32) -> &'static str {
-    if v < 0.0 { "non" } else { "oui" }
-}
-
 /// La colonne qui soutient le plus la réponse du modèle (`yes`), puis la plus forte
-/// contre elle ; à défaut, la deuxième qui la soutient. La seconde citée doit peser au
+/// contre elle ; à défaut, la deuxième qui la soutient. `answers` : les noms des classes 1
+/// et 0 (« oui », « non »). La seconde citée doit peser au
 /// moins 10 % de la plus forte. `items` : `ranked_contributions`. `None` sans aucune colonne.
-fn push_sentence(items: &[(String, f32)], yes: bool) -> Option<String> {
+fn push_sentence(items: &[(String, f32)], yes: bool, answers: (&str, &str)) -> Option<String> {
     let largest = items.first()?.1.abs();
     if largest < FAINT_PUSH {
-        return Some("Cette ligne est proche de la moyenne : aucune colonne ne pousse vraiment vers « oui » ou vers « non ».".into());
+        return Some(format!("Cette ligne est proche de la moyenne : aucune colonne ne pousse vraiment vers « {} » ou vers « {} ».", answers.0, answers.1));
     }
-    let (answer, other) = if yes { ("oui", "non") } else { ("non", "oui") };
+    let (answer, other) = if yes { answers } else { (answers.1, answers.0) };
     // le groupe « n autres colonnes », placé après, n'est pas une colonne à citer
     let (with, against): (Vec<_>, Vec<_>) =
-        items.iter().take(EXPLAINED).filter(|i| i.1.abs() >= 0.1 * largest).partition(|i| side_of(i.1) == answer);
+        items.iter().take(EXPLAINED).filter(|i| i.1.abs() >= 0.1 * largest).partition(|i| (i.1 >= 0.0) == yes);
     let Some((name, v)) = with.first() else {
         let name = &against.first()?.0;
         return Some(format!(
@@ -2888,14 +3162,21 @@ fn push_sentence(items: &[(String, f32)], yes: bool) -> Option<String> {
 }
 
 /// Sous la prédiction d'une régression logistique : le sens et la force de chaque colonne.
-fn push_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
+fn push_card<'a>(features: &[String], e: &Explanation, classes: &Classes) -> El<'a> {
+    let (yes, no) = (classes.label(1.0), classes.label(0.0));
+    // un oui / non donne toujours la part de oui ; deux noms, celle de la réponse du modèle
+    let (of, side) = match (classes.yes_no(), e.total() > 0.0) {
+        (true, _) => (yes.clone(), 1.0),
+        (false, true) => (format!("« {} »", fmt::clip(&yes, 18)), 1.0),
+        (false, false) => (format!("« {} »", fmt::clip(&no, 18)), -1.0),
+    };
     let items = ranked_contributions(features, e);
     let largest = items.iter().map(|i| i.1.abs()).fold(1e-9, f32::max);
-    let chance = |logit: f32| format!("{} % de oui", fmt::num(ml::utils::sigmoid::sigmoid(logit) * 100.0, 0));
+    let chance = |logit: f32| format!("{} % de {of}", fmt::num(ml::utils::sigmoid::sigmoid(side * logit) * 100.0, 0));
     let line = |name: &str, value: String| row![text(name.to_string()).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
 
     let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
-    if let Some(s) = push_sentence(&items, e.total() > 0.0) {
+    if let Some(s) = push_sentence(&items, e.total() > 0.0, (&yes, &no)) {
         col = col.push(text(keep_quotes(&s)).size(14));
     }
     col = col.push(line("Pour une ligne moyenne", chance(e.base))).push(hline());
@@ -2908,7 +3189,7 @@ fn push_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
         }
         col = col.push(
             column![
-                row![text(name).size(13).width(Fill), text(format!("vers « {} »", side_of(v))).size(12).color(style::MUTED)].spacing(8),
+                row![text(name).size(13).width(Fill), text(format!("vers « {} »", fmt::clip(if v < 0.0 { &no } else { &yes }, 18))).size(12).color(style::MUTED)].spacing(8),
                 bar,
             ]
             .spacing(4),
@@ -2924,6 +3205,80 @@ fn push_card<'a>(features: &[String], e: &Explanation) -> El<'a> {
         .into()
 }
 
+/// Softmax : ce qui a avantagé la réponse du modèle, puis ce qui a joué contre elle.
+/// `items` : `ranked_contributions`. `None` sans aucune colonne.
+fn lean_sentence(items: &[(String, f32)], l: &Lean, classes: &Classes) -> Option<String> {
+    let largest = items.first()?.1.abs();
+    let answer = classes.label(l.class);
+    if largest < FAINT_PUSH {
+        return Some(format!("Aucune colonne n'avantage ni ne dessert vraiment « {answer} » sur cette ligne."));
+    }
+    let (with, against): (Vec<_>, Vec<_>) = items.iter().take(EXPLAINED).filter(|i| i.1.abs() >= 0.1 * largest).partition(|i| i.1 > 0.0);
+    let Some((name, v)) = with.first() else {
+        let average = l.base.first().map_or(l.class, |c| c.0);
+        // avec plus de deux classes, une réponse peut gagner parce qu'une autre recule davantage
+        return Some(if average == l.class {
+            let name = &against.first()?.0;
+            format!("Une ligne moyenne donnerait déjà « {answer} » ; « {name} » joue contre, mais pas assez pour changer la réponse.")
+        } else {
+            let average = classes.label(average);
+            // une petite barre « pour » reste dessinée : la phrase la nomme plutôt que de la nier
+            match items.iter().find(|i| i.1 > 0.0) {
+                Some((small, _)) => format!(
+                    "« {small} » n'avantage « {answer} » qu'à peine : cette réponse l'emporte surtout parce que « {average} », celle d'une ligne moyenne, recule davantage."
+                ),
+                None => format!("Aucune colonne n'avantage « {answer} » : cette réponse l'emporte parce que « {average} », celle d'une ligne moyenne, recule davantage."),
+            }
+        });
+    };
+    let mut s = format!("« {name} » est ce qui avantage le plus « {answer} »");
+    match (against.first(), with.get(1)) {
+        (Some((name, o)), _) if o.abs() > v.abs() => s.push_str(&format!(", malgré « {name} », qui pèse davantage contre cette réponse")),
+        (Some((name, _)), _) => s.push_str(&format!(" ; « {name} » joue au contraire contre cette réponse")),
+        (None, Some((name, _))) => s.push_str(&format!(", suivie de « {name} »")),
+        (None, None) => {}
+    }
+    Some(s + ".")
+}
+
+/// Sous la prédiction d'une régression logistique à plus de deux classes.
+fn lean_card<'a>(features: &[String], l: &Lean, classes: &Classes) -> El<'a> {
+    let items = ranked_contributions(features, &l.effect);
+    // des effets tous négligeables restent de petites barres, comme le dit la phrase
+    let largest = items.iter().map(|i| i.1.abs()).fold(FAINT_PUSH, f32::max);
+    let name = format!("« {} »", fmt::clip(&classes.label(l.class), 18));
+    let chance = |chances: &[(f32, f32)]| {
+        let p = chances.iter().find(|c| c.0 == l.class).map_or(0.0, |c| c.1);
+        format!("{} de {name}", share(p))
+    };
+    let line = |name: &str, value: String| row![text(name.to_string()).size(13).width(Fill), text(value).size(13).font(BOLD)].spacing(8);
+
+    let mut col = column![section("Pourquoi ce résultat ?")].spacing(8);
+    if let Some(s) = lean_sentence(&items, l, classes) {
+        col = col.push(text(keep_quotes(&s)).size(14));
+    }
+    col = col.push(line("Ligne moyenne", chance(&l.base))).push(hline());
+    for (column, v) in items {
+        let part = ((v.abs() / largest) * 1000.0).round().clamp(14.0, 1000.0) as u16;
+        let (color, side) = if v < 0.0 { (style::INK, "contre") } else { (style::COPPER, "pour") };
+        let mut bar = row![container(Space::new()).width(FillPortion(part)).height(6).style(style::rounded_fill(color, 3.0))];
+        if part < 1000 {
+            bar = bar.push(Space::new().width(FillPortion(1000 - part)));
+        }
+        col = col.push(
+            column![row![text(column).size(13).width(Fill), text(format!("{side} {name}")).size(12).color(style::MUTED)].spacing(8), bar].spacing(4),
+        );
+    }
+    col.push(hline())
+        .push(line("Prédiction", chance(&l.chances)))
+        .push(
+            text(format!("Chaque barre compare votre valeur à la moyenne de la colonne : elle avantage ou dessert {name} face à la moyenne de toutes les réponses. Les barres ne s'additionnent pas en pourcentages."))
+                .size(12)
+                .color(style::MUTED),
+        )
+        .into()
+}
+
 /// Voisins détaillés ; les suivants sont seulement comptés.
 const VOTERS_SHOWN: usize = 5;
 /// Colonnes rappelées sous chaque voisin.
@@ -2931,30 +3286,53 @@ const VOTER_COLUMNS: usize = 4;
 /// Colonnes rappelées pour la ligne de vérification expliquée.
 const ROW_COLUMNS: usize = 8;
 
-/// Le résultat du vote en une phrase. À égalité, le modèle répond non.
-fn vote_sentence(voters: &[Voter]) -> String {
-    let (n, yes) = (voters.len(), voters.iter().filter(|v| v.yes).count());
-    let answer = if yes * 2 > n { "oui" } else { "non" };
+/// Les voix de chaque réponse qui en a reçu, lues dans les parts du modèle : sa réponse
+/// d'abord, puis la plus fréquente. Rien n'est recompté ici.
+fn tally(votes: &Votes) -> Vec<(f32, usize)> {
+    let n = votes.voters.len() as f32;
+    votes.chances.iter().map(|&(c, share)| (c, (share * n).round() as usize)).filter(|v| v.1 > 0).collect()
+}
+
+/// Le résultat du vote en une phrase. À égalité, un oui / non répond non.
+fn vote_sentence(v: &Votes, classes: &Classes) -> String {
+    let (n, votes) = (v.voters.len(), tally(v));
+    let Some(&(class, winners)) = votes.first() else { return String::new() };
+    let tied: Vec<f32> = votes.iter().take_while(|v| v.1 == winners).map(|v| v.0).collect();
+    // « oui » est un mot de la phrase, « Paris » une réponse citée
+    let name = classes.label(class);
+    let (a, of, says) = if classes.yes_no() { ("un ", "des ", name.clone()) } else { ("", "", format!("« {name} »")) };
     if n == 1 {
-        return format!("La ligne d'apprentissage la plus proche est un « {answer} » : le modèle répond {answer}.");
+        return format!("La ligne d'apprentissage la plus proche est {a}« {name} » : le modèle répond {says}.");
     }
-    if yes * 2 == n {
-        return format!("Égalité entre les {n} lignes les plus proches : {yes} « oui » et {yes} « non ». Dans ce cas, le modèle répond non.");
+    if tied.len() > 1 && classes.yes_no() {
+        return format!("Égalité entre les {n} lignes les plus proches : {winners} « oui » et {winners} « non ». Dans ce cas, le modèle répond non.");
     }
-    let winners = yes.max(n - yes);
+    if tied.len() > 1 {
+        let mut names: Vec<String> = tied.iter().take(3).map(|c| format!("« {} »", classes.label(*c))).collect();
+        if tied.len() > 3 {
+            names.push(fmt::count(tied.len() - 3, "autre"));
+        }
+        let last = names.pop().unwrap_or_default();
+        return format!(
+            "Égalité entre {} et {last}, {} chacune. Dans ce cas, le modèle répond la première de la liste des réponses : « {name} ».",
+            names.join(", "),
+            fmt::count(winners, "ligne")
+        );
+    }
     if winners == n {
-        format!("Les {n} lignes d'apprentissage les plus proches sont toutes des « {answer} » : le modèle répond {answer}.")
+        format!("Les {n} lignes d'apprentissage les plus proches sont toutes {of}« {name} » : le modèle répond {says}.")
     } else {
-        format!("{winners} des {n} lignes d'apprentissage les plus proches sont des « {answer} » : le modèle répond {answer}.")
+        format!("{winners} des {n} lignes d'apprentissage les plus proches sont {of}« {name} » : le modèle répond {says}.")
     }
 }
 
 /// À quel point se fier à ce vote, en une phrase. Repères simples, pas une probabilité.
 /// `None` à égalité : `vote_sentence` le dit déjà.
-fn vote_confidence(voters: &[Voter]) -> Option<&'static str> {
-    let (n, yes) = (voters.len(), voters.iter().filter(|v| v.yes).count());
-    let winners = yes.max(n - yes);
-    if winners * 2 == n {
+fn vote_confidence(v: &Votes) -> Option<&'static str> {
+    let (n, votes) = (v.voters.len(), tally(v));
+    let winners = votes.first()?.1;
+    let lead = winners - votes.get(1).map_or(0, |v| v.1);
+    if lead == 0 {
         return None;
     }
     Some(if n < 3 {
@@ -2962,7 +3340,7 @@ fn vote_confidence(voters: &[Voter]) -> Option<&'static str> {
         "Peu de voisins consultés : une seule ligne inhabituelle peut changer la réponse."
     } else if winners * 5 >= n * 4 {
         "Vote net : les lignes qui ressemblent à la vôtre vont presque toutes dans le même sens."
-    } else if winners * 3 > n * 2 {
+    } else if lead * 3 > n {
         "Vote assez net, mais pas unanime."
     } else {
         "Vote serré : à prendre avec prudence, un ou deux voisins différents pourraient changer la réponse."
@@ -2982,10 +3360,16 @@ fn row_values(features: &[String], values: &[f32], max: usize) -> String {
 }
 
 /// Sous la prédiction d'un k-NN : le vote, puis les lignes qui ont voté.
-fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a> {
-    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&vote_sentence(voters))).size(14)].spacing(8);
-    if let Some(s) = vote_confidence(voters) {
+fn voters_card<'a>(features: &[String], v: &Votes, scaled: bool, classes: &Classes) -> El<'a> {
+    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&vote_sentence(v, classes))).size(14)].spacing(8);
+    if let Some(s) = vote_confidence(v) {
         col = col.push(text(s).size(14));
+    }
+    let (voters, votes) = (&v.voters, tally(v));
+    if !classes.yes_no() && votes.len() > 1 {
+        let n = voters.len() as f32;
+        let shares: Vec<(f32, f32)> = votes.iter().map(|(c, v)| (*c, *v as f32 / n)).collect();
+        col = col.push(gap(2.0)).push(chance_bars(classes, &shares, |p| fmt::count((p * n).round() as usize, "ligne"))).push(gap(4.0));
     }
     col = col.push(row![
         text("Ligne voisine").size(12).color(style::MUTED).width(Fill),
@@ -2995,7 +3379,7 @@ fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a
         col = col.push(hline()).push(
             column![
                 row![
-                    text(if v.yes { "Oui" } else { "Non" }).size(13).font(BOLD).width(Fill),
+                    text(classes.title(v.class)).size(13).font(BOLD).width(Fill),
                     text(fmt::compact(v.distance, 2)).size(13),
                 ],
                 text(row_values(features, &v.values, VOTER_COLUMNS)).size(12).color(style::MUTED),
@@ -3004,8 +3388,12 @@ fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a
         );
     }
     if let Some(rest) = voters.get(VOTERS_SHOWN..).filter(|r| !r.is_empty()) {
-        let yes = rest.iter().filter(|v| v.yes).count();
-        let s = format!("Et {} : {yes} « oui », {} « non ».", fmt::count(rest.len(), "autre"), rest.len() - yes);
+        let s = if classes.yes_no() {
+            let yes = rest.iter().filter(|v| v.class == 1.0).count();
+            format!("Et {} : {yes} « oui », {} « non ».", fmt::count(rest.len(), "autre"), rest.len() - yes)
+        } else {
+            format!("Et {}, déjà comptées dans le vote.", fmt::count(rest.len(), "autre"))
+        };
         col = col.push(hline()).push(text(s).size(12).color(style::MUTED));
     }
     let note = if scaled {
@@ -3020,7 +3408,7 @@ fn voters_card<'a>(features: &[String], voters: &[Voter], scaled: bool) -> El<'a
 const STEPS_SHOWN: usize = 8;
 
 /// « 3 questions mènent à un groupe de 12 lignes d'apprentissage, dont 92 % de « oui ». »
-fn path_sentence(p: &TreePath, classifier: bool) -> String {
+fn path_sentence(p: &TreePath, classes: &Classes) -> String {
     let group = match p.rows {
         1 => "une seule ligne d'apprentissage".to_string(),
         n => format!("un groupe de {} lignes d'apprentissage", fmt::int(n)),
@@ -3031,18 +3419,35 @@ fn path_sentence(p: &TreePath, classifier: bool) -> String {
         n => format!("{n} questions mènent à {group}"),
     };
     if p.rows == 1 {
-        let answer = if classifier { format!("« {} »", if p.value > 0.5 { "oui" } else { "non" }) } else { fmt::compact(p.value, 1) };
+        let answer = match p.shares.first() {
+            Some((class, _)) => format!("« {} »", classes.label(*class)),
+            None => fmt::compact(p.value, 1),
+        };
         format!("{start}, dont la réponse est {answer} : l'arbre la répète.")
-    } else if classifier {
+    } else if classes.yes_no() {
         format!("{start}, dont {} % de « oui ».", fmt::num(p.value * 100.0, 0))
+    } else if let Some((class, part)) = p.shares.first() {
+        let name = classes.label(*class);
+        // à égalité, la première de la liste gagne : le dire, sinon la réponse semble arbitraire
+        if *part == 1.0 {
+            format!("{start}, toutes « {name} ».")
+        } else if p.shares.get(1).is_some_and(|s| s.1 == *part) {
+            format!("{start}, dont {} de « {name} », à égalité avec une autre réponse : l'arbre retient la première de la liste.", share(*part))
+        } else {
+            format!("{start}, dont {} de « {name} », la réponse la plus fréquente.", share(*part))
+        }
     } else {
         format!("{start} : la prédiction est leur moyenne.")
     }
 }
 
 /// Sous la prédiction d'un arbre : les questions posées, de la première à la dernière.
-fn path_card<'a>(p: &TreePath, classifier: bool) -> El<'a> {
-    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&path_sentence(p, classifier))).size(14)].spacing(8);
+fn path_card<'a>(p: &TreePath, classes: &Classes) -> El<'a> {
+    let mut col = column![section("Pourquoi ce résultat ?"), text(keep_quotes(&path_sentence(p, classes))).size(14)].spacing(8);
+    let shares: Vec<(f32, f32)> = p.shares.iter().copied().filter(|s| s.1 > 0.0).collect();
+    if !classes.yes_no() && shares.len() > 1 {
+        col = col.push(gap(2.0)).push(text("Réponses dans ce groupe").size(12).color(style::MUTED)).push(chance_bars(classes, &shares, share)).push(gap(4.0));
+    }
     if !p.steps.is_empty() {
         col = col.push(row![
             text("Réponses de cette ligne").size(12).color(style::MUTED).width(Fill),
@@ -3072,25 +3477,45 @@ fn path_card<'a>(p: &TreePath, classifier: bool) -> El<'a> {
 // ---------- page Données ----------
 
 /// Parcours guidé : la colonne à prédire, ce qui va être fait, et le bouton pour le faire.
-fn guide_panel<'a>(app: &'a App, headers: &'a [String], target: &str) -> El<'a> {
-    let choices = row(headers.iter().map(|h| {
+fn guide_panel<'a>(app: &'a App, columns: Vec<String>, target: &str) -> El<'a> {
+    let choices = row(columns.into_iter().map(|h| {
         let on = h == target;
-        button(text(pretty(h)).size(13))
+        button(text(pretty(&h)).size(13))
             .padding([6, 14])
             .style(if on { style::btn_primary } else { style::btn_outline })
-            .on_press(Message::SetTarget(h.clone()))
+            .on_press(Message::SetTarget(h))
             .into()
     }))
     .spacing(8)
     .wrap();
     let mut col = column![muted("Cliquez sur une colonne. Les autres serviront à la deviner."), choices].spacing(12);
-    if app.data().is_some_and(|d| !d.dataset.text_columns().is_empty()) {
-        col = col.push(text("Une colonne de texte peut aider à prédire, mais pas être prédite. Pour prédire oui ou non, écrivez 1 ou 0 dans le fichier.").size(12).color(style::MUTED));
-    }
     match app.guide_plan() {
         None => {}
         Some(Err(e)) => col = col.push(container(text(keep_quotes(&e)).size(13)).padding(14).width(Fill).style(style::card)),
         Some(Ok(plan)) => {
+            if let Some(question) = plan.question() {
+                let category = plan.kind.is_classifier();
+                let option = |label: &'static str, on: bool, value: bool| {
+                    button(text(label).size(13).width(Fill).align_x(Horizontal::Center))
+                        .padding([8, 12])
+                        .width(Fill)
+                        .style(if on { style::btn_primary } else { style::btn_outline })
+                        .on_press(Message::GuideCategory(value))
+                };
+                col = col.push(
+                    container(
+                        column![
+                            field("Catégorie ou nombre ?"),
+                            text(keep_quotes(&question)).size(13),
+                            row![option("Une catégorie", category, true), option("Un nombre", !category, false)].spacing(8),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(14)
+                    .width(Fill)
+                    .style(style::card),
+                );
+            }
             let mut steps = column![field("Ce que Forge Lab va faire")].spacing(8);
             for (i, step) in plan.steps().into_iter().enumerate() {
                 let number = text(format!("{}", i + 1)).size(13).font(BOLD).color(style::COPPER).width(14);
@@ -3140,7 +3565,10 @@ fn data_page(app: &App) -> El<'_> {
     .spacing(8);
 
     // aperçu : la colonne cible surlignée en cuivre doux
-    let portion = |h: &String| FillPortion(h.chars().count().max(6) as u16);
+    let text_target = d.dataset.text_columns().iter().find(|t| t.name() == target);
+    // la cible texte prend la place de ses réponses, pas seulement de son nom
+    let longest = text_target.map_or(0, |t| t.values().iter().take(5).map(|v| v.chars().count()).max().unwrap_or(0).min(24));
+    let portion = |h: &String| FillPortion(h.chars().count().max(if *h == target { longest } else { 0 }).max(6) as u16);
     let cell_box = |content: text::Text<'static>, h: &String, is_target: bool| -> El<'static> {
         let c = container(content).width(portion(h)).padding([10, 14]);
         if is_target { c.style(style::fill(style::COPPER_SOFT)).into() } else { c.into() }
@@ -3150,9 +3578,17 @@ fn data_page(app: &App) -> El<'_> {
         let label = if is_target { format!("{h} · cible") } else { h.clone() };
         r.push(cell_box(text(label).size(12).color(if is_target { style::COPPER } else { style::MUTED }), h, is_target))
     });
+    // l'aperçu montre les nombres, et la colonne à prédire même si c'est un texte
+    let header_row = match text_target {
+        Some(_) => header_row.push(cell_box(text(format!("{target} · cible")).size(12).color(style::COPPER), &target, true)),
+        None => header_row,
+    };
     let mut table = column![header_row, hline()];
-    for values in d.dataset.rows().iter().take(5) {
-        let r = headers.iter().zip(values).fold(row![], |r, (h, v)| r.push(cell_box(text(cell(*v)).size(14), h, *h == target)));
+    for (i, values) in d.dataset.rows().iter().take(5).enumerate() {
+        let mut r = headers.iter().zip(values).fold(row![], |r, (h, v)| r.push(cell_box(text(cell(*v)).size(14), h, *h == target)));
+        if let Some(t) = text_target {
+            r = r.push(cell_box(text(fmt::clip(t.values().get(i).map_or("", String::as_str), 24)).size(14), &target, true));
+        }
         table = table.push(r).push(hline());
     }
     table = table.push(
@@ -3225,12 +3661,13 @@ fn data_page(app: &App) -> El<'_> {
     .spacing(32);
 
     // ce qu'on prédit, et avec quoi
+    let columns: Vec<String> = headers.iter().cloned().chain(d.dataset.text_columns().iter().map(|t| t.name().to_string())).collect();
     let mut side = column![section(if guiding { "Que voulez-vous prédire ?" } else { "Ce que vous voulez prédire" }), gap(2.0)].spacing(8);
     side = if guiding {
-        side.push(guide_panel(app, headers, &target))
+        side.push(guide_panel(app, columns, &target))
     } else if app.target_node().is_some() {
         side.push(
-            pick_list(headers.to_vec(), (!target.is_empty()).then(|| target.clone()), Message::SetTarget).padding(10).width(Fill).style(style::select),
+            pick_list(columns, (!target.is_empty()).then(|| target.clone()), Message::SetTarget).padding(10).width(Fill).style(style::select),
         )
     } else {
         side.push(muted("Ajoutez un bloc « Choisir la cible » dans l'éditeur."))
@@ -3268,7 +3705,7 @@ fn data_page(app: &App) -> El<'_> {
     }
     // colonnes de texte : hors aperçu et hors cartes, utilisables seulement après encodage.
     // On peut les exclure (identifiants, dates…) comme les colonnes numériques.
-    let texts = d.dataset.text_columns();
+    let texts: Vec<_> = d.dataset.text_columns().iter().filter(|t| t.name() != target).collect();
     if !texts.is_empty() {
         side = side.push(gap(10.0)).push(section("Colonnes de texte")).push(gap(2.0));
         for t in texts {
@@ -3303,10 +3740,11 @@ fn data_page(app: &App) -> El<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KCurve, TreePath, depth_advice, path_sentence, threshold_text, value_and_threshold};
+    use super::{KCurve, TreePath, depth_advice, lean_sentence, path_sentence, threshold_text, value_and_threshold};
     use super::{Explanation, explanation_sentence, one_hot_sentence, push_sentence, ranked_contributions, row_values, signed, stability_note, validation_sentence, vote_confidence, vote_sentence};
+    use crate::classes::Classes;
     use crate::graph::BlockType;
-    use crate::runner::{ValidationOut, Voter};
+    use crate::runner::{ValidationOut, Voter, Votes};
     use ml::model_selection::{
         cross_validation::{CrossValidationReport, FoldReport},
         kfold::SplitKind,
@@ -3329,9 +3767,10 @@ mod tests {
             epochs: 0,
             metrics,
             validation: None,
+            measure: String::new(),
         };
         let r2 = |r2| Some(Metrics::Regression { r2, mae: 1.0, rmse: 1.0 });
-        let acc = |accuracy| Some(Metrics::Classification { accuracy, precision: 1.0, recall: 1.0, f1: 1.0, auc: None });
+        let acc = |accuracy| Some(Metrics::Classification { accuracy, precision: 1.0, recall: 1.0, f1: 1.0, auc: None, averaged: false });
         let history = [run(r2(-2.5)), run(None), run(acc(0.7)), run(r2(0.9)), run(acc(0.99)), run(r2(0.4))];
         let mut best = super::best_runs(&history);
         best.sort();
@@ -3355,6 +3794,7 @@ mod tests {
             model: BlockType::KNearestNeighbors,
             settings: "k 3".into(),
             features: vec![],
+            classes: yes_no(),
             report: CrossValidationReport {
                 scoring: Scoring::Accuracy,
                 split: SplitKind::Stratified,
@@ -3451,7 +3891,7 @@ mod tests {
     fn push_sentence_shows_both_sides_when_they_matter() {
         let named = |items: &[(&str, f32)]| items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
         // réponse du modèle : le signe de la première colonne
-        let say = |items: &[(&str, f32)]| push_sentence(&named(items), items.first().is_some_and(|i| i.1 > 0.0));
+        let say = |items: &[(&str, f32)]| push_sentence(&named(items), items.first().is_some_and(|i| i.1 > 0.0), ("oui", "non"));
         assert_eq!(
             say(&[("Panier", 2.0), ("Visites", 1.5), ("Distance", -0.9)]).unwrap(),
             "« Panier » pousse le plus vers « oui » ; « Distance » pousse au contraire vers « non »."
@@ -3470,13 +3910,67 @@ mod tests {
         // la plus forte pousse contre la réponse : la phrase commence par ce qui la soutient
         let items = named(&[("Distance", -2.0), ("Panier", 1.7), ("Visites", 0.9)]);
         assert_eq!(
-            push_sentence(&items, true).unwrap(),
+            push_sentence(&items, true, ("oui", "non")).unwrap(),
             "« Panier » pousse le plus vers « oui », malgré « Distance », qui pousse plus fort vers « non »."
         );
         assert_eq!(
-            push_sentence(&items[..1], true).unwrap(),
+            push_sentence(&items[..1], true, ("oui", "non")).unwrap(),
             "Une ligne moyenne donnerait déjà « oui » ; « Distance » pousse vers « non », mais pas assez pour changer la réponse."
         );
+        // deux textes : leurs noms, jamais oui ni non
+        assert_eq!(
+            push_sentence(&items, false, ("Paris", "Lyon")).unwrap(),
+            "« Distance » pousse le plus vers « Lyon » ; « Panier » pousse au contraire vers « Paris »."
+        );
+    }
+
+    #[test]
+    fn lean_sentence_never_invents_a_supporting_column() {
+        let lean = |base: f32| super::Lean {
+            class: 2.0,
+            effect: Explanation { base: 0.0, contributions: vec![] },
+            base: vec![(base, 0.5), (1.0, 0.3)],
+            chances: vec![(2.0, 0.6)],
+        };
+        let say = |items: &[(&str, f32)], base| {
+            lean_sentence(&items.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>(), &lean(base), &cities())
+        };
+        assert_eq!(
+            say(&[("Panier", 2.0), ("Distance", -0.9)], 0.0).unwrap(),
+            "« Panier » est ce qui avantage le plus « Paris » ; « Distance » joue au contraire contre cette réponse."
+        );
+        assert!(say(&[("Distance", -2.0), ("Panier", 1.5)], 0.0).unwrap().contains("malgré « Distance »"));
+        assert_eq!(say(&[("Panier", 2.0), ("Visites", 1.0)], 0.0).unwrap(), "« Panier » est ce qui avantage le plus « Paris », suivie de « Visites ».");
+        // rien ne soutient la réponse : une ligne moyenne la donnait déjà, ou l'autre recule
+        assert!(say(&[("Distance", -2.0)], 2.0).unwrap().starts_with("Une ligne moyenne donnerait déjà « Paris »"));
+        assert!(say(&[("Distance", -2.0)], 0.0).unwrap().contains("parce que « Lyon », celle d'une ligne moyenne, recule davantage"));
+        assert!(say(&[("Panier", 0.01)], 0.0).unwrap().starts_with("Aucune colonne n'avantage ni ne dessert"));
+        // une petite barre « pour » est dessinée : la phrase ne dit pas qu'il n'y en a aucune
+        let small = say(&[("Distance", -5.0), ("Panier", 0.4)], 0.0).unwrap();
+        assert!(!small.starts_with("Aucune colonne n'avantage « Paris » :"), "{small}");
+        assert_eq!(small, "« Panier » n'avantage « Paris » qu'à peine : cette réponse l'emporte surtout parce que « Lyon », celle d'une ligne moyenne, recule davantage.");
+        assert_eq!(say(&[], 0.0), None);
+    }
+
+    /// Une classification oui / non, et une à trois villes.
+    fn yes_no() -> Classes {
+        Classes::new(vec![0.0, 1.0], &[])
+    }
+
+    fn cities() -> Classes {
+        Classes::new(vec![0.0, 1.0, 2.0], &["Lyon", "Nice", "Paris"].map(String::from))
+    }
+
+    #[test]
+    fn chances_are_summarised_past_a_few_answers() {
+        let chances = |n: usize| (0..n).map(|i| (i as f32, 1.0 / n as f32)).collect::<Vec<_>>();
+        assert_eq!(super::split_chances(&chances(6)), (&chances(6)[..], None));
+        let all = chances(20);
+        let (shown, rest) = super::split_chances(&all);
+        assert_eq!(shown.len(), 5);
+        let (n, p) = rest.unwrap();
+        assert!(n == 15 && (p - 0.75).abs() < 1e-5);
+        assert_eq!([0.0, 0.004, 0.5, 0.996, 1.0].map(super::share), ["0 %", "moins de 1 %", "50 %", "plus de 99 %", "100 %"]);
     }
 
     #[test]
@@ -3498,26 +3992,49 @@ mod tests {
         assert_eq!(threshold_text(100.0), "100");
         assert_eq!(threshold_text(0.0123), "0,0123");
         let step = crate::runner::TreeStep { column: "a".into(), value: 1.0, threshold: 2.0, below: true, rows: 12 };
-        let path = |n: usize| TreePath { steps: vec![step.clone(); n], rows: 12, value: 0.92 };
-        assert_eq!(path_sentence(&path(3), true), "3 questions mènent à un groupe de 12 lignes d'apprentissage, dont 92 % de « oui ».");
-        assert_eq!(path_sentence(&path(1), false), "1 question mène à un groupe de 12 lignes d'apprentissage : la prédiction est leur moyenne.");
-        assert!(path_sentence(&path(0), true).contains("aucune question"));
-        let alone = TreePath { rows: 1, value: 0.0, ..path(7) };
-        assert_eq!(path_sentence(&alone, true), "7 questions mènent à une seule ligne d'apprentissage, dont la réponse est « non » : l'arbre la répète.");
+        let path = |n: usize| TreePath { steps: vec![step.clone(); n], rows: 12, value: 0.92, shares: vec![(1.0, 0.92), (0.0, 0.08)] };
+        assert_eq!(path_sentence(&path(3), &yes_no()), "3 questions mènent à un groupe de 12 lignes d'apprentissage, dont 92 % de « oui ».");
+        let number = TreePath { shares: vec![], ..path(1) };
+        assert_eq!(path_sentence(&number, &Classes::default()), "1 question mène à un groupe de 12 lignes d'apprentissage : la prédiction est leur moyenne.");
+        assert!(path_sentence(&path(0), &yes_no()).contains("aucune question"));
+        let alone = TreePath { rows: 1, value: 0.0, shares: vec![(0.0, 1.0)], ..path(7) };
+        assert_eq!(path_sentence(&alone, &yes_no()), "7 questions mènent à une seule ligne d'apprentissage, dont la réponse est « non » : l'arbre la répète.");
+        let city = TreePath { value: 2.0, shares: vec![(2.0, 0.5), (0.0, 0.3), (1.0, 0.2)], ..path(2) };
+        assert!(path_sentence(&city, &cities()).ends_with("dont 50 % de « Paris », la réponse la plus fréquente."));
+        let tied = TreePath { value: 0.0, shares: vec![(0.0, 0.5), (2.0, 0.5)], ..path(2) };
+        let pure = TreePath { value: 2.0, shares: vec![(2.0, 1.0)], ..path(2) };
+        assert!(path_sentence(&pure, &cities()).ends_with("12 lignes d'apprentissage, toutes « Paris »."));
+        assert!(path_sentence(&tied, &cities()).contains("50 % de « Lyon », à égalité"));
     }
 
-    fn voters(answers: &[u8]) -> Vec<Voter> {
-        answers.iter().map(|a| Voter { yes: *a == 1, distance: 0.5, values: vec![120.0, 3.5, 1.0, 2.0, 3.0, 4.0] }).collect()
+    /// Le vote de lignes de ces classes, compté par le moteur, et rangé comme le fait
+    /// `ModelOut::chances` : la réponse d'abord, puis la plus fréquente.
+    fn voters(answers: &[u8]) -> Votes {
+        let voters: Vec<Voter> = answers.iter().map(|a| Voter { class: *a as f32, distance: 0.5, values: vec![120.0, 3.5, 1.0, 2.0, 3.0, 4.0] }).collect();
+        let mut ballot = ml::classification::knn::Ballot::new(3);
+        answers.iter().for_each(|a| _ = ballot.add(*a as usize));
+        let mut chances: Vec<(f32, f32)> = ballot.shares().into_iter().enumerate().map(|(c, s)| (c as f32, s)).collect();
+        chances.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let answer = chances.iter().position(|c| c.0 == ballot.leader() as f32).unwrap();
+        chances[..=answer].rotate_right(1);
+        Votes { voters, chances }
     }
 
     #[test]
     fn vote_sentence_gives_the_count_and_the_answer() {
-        assert_eq!(vote_sentence(&voters(&[1, 0, 1])), "2 des 3 lignes d'apprentissage les plus proches sont des « oui » : le modèle répond oui.");
-        assert_eq!(vote_sentence(&voters(&[0, 0, 1])), "2 des 3 lignes d'apprentissage les plus proches sont des « non » : le modèle répond non.");
-        assert!(vote_sentence(&voters(&[1, 1])).starts_with("Les 2 lignes d'apprentissage les plus proches sont toutes des « oui »"));
-        assert!(vote_sentence(&voters(&[0])).ends_with("est un « non » : le modèle répond non."));
+        assert_eq!(vote_sentence(&voters(&[1, 0, 1]), &yes_no()), "2 des 3 lignes d'apprentissage les plus proches sont des « oui » : le modèle répond oui.");
+        assert_eq!(vote_sentence(&voters(&[0, 0, 1]), &yes_no()), "2 des 3 lignes d'apprentissage les plus proches sont des « non » : le modèle répond non.");
+        assert!(vote_sentence(&voters(&[1, 1]), &yes_no()).starts_with("Les 2 lignes d'apprentissage les plus proches sont toutes des « oui »"));
+        assert!(vote_sentence(&voters(&[0]), &yes_no()).ends_with("est un « non » : le modèle répond non."));
         // même règle que le moteur : l'égalité donne non
-        assert!(vote_sentence(&voters(&[1, 0, 0, 1])).ends_with("2 « oui » et 2 « non ». Dans ce cas, le modèle répond non."));
+        assert!(vote_sentence(&voters(&[1, 0, 0, 1]), &yes_no()).ends_with("2 « oui » et 2 « non ». Dans ce cas, le modèle répond non."));
+        let say = |answers: &[u8]| super::vote_sentence(&voters(answers), &cities());
+        assert_eq!(say(&[2, 0, 2, 1]), "2 des 4 lignes d'apprentissage les plus proches sont « Paris » : le modèle répond « Paris ».");
+        assert_eq!(
+            say(&[2, 0, 2, 0, 1]),
+            "Égalité entre « Lyon » et « Paris », 2 lignes chacune. Dans ce cas, le modèle répond la première de la liste des réponses : « Lyon »."
+        );
+        assert!(say(&[1]).ends_with("est « Nice » : le modèle répond « Nice »."));
     }
 
     #[test]
@@ -3529,13 +4046,13 @@ mod tests {
         assert!(starts(&[1], "Peu de voisins") && starts(&[0, 0], "Peu de voisins"));
         assert_eq!(vote_confidence(&voters(&[1, 0])), None);
         assert_eq!(vote_confidence(&voters(&[1, 0, 1, 0])), None);
-        assert_eq!(vote_confidence(&[]), None);
+        assert_eq!(vote_confidence(&voters(&[])), None);
     }
 
     #[test]
     fn row_values_stay_short() {
         let names: Vec<String> = ["surface_m2", "etage", "c", "d", "e", "f"].map(String::from).to_vec();
-        let v = &voters(&[1])[0];
+        let v = &voters(&[1]).voters[0];
         assert_eq!(row_values(&names[..2], &v.values, 4), "surface m2 120 · etage 3,5");
         assert_eq!(row_values(&names, &v.values, 4), "surface m2 120 · etage 3,5 · c 1 · d 2 · et 2 autres colonnes");
     }

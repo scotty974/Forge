@@ -5,11 +5,13 @@ use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke, Text, path::Arc};
 use iced::{Color, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, alignment, border};
 
-use ml::metrics::classification::roc::RocPoint;
+use ml::metrics::classification::{class_matrix::ClassMatrix, roc::RocPoint};
 
+use crate::classes::Classes;
 use crate::fmt;
 use crate::graph::{BlockType, Graph};
 use crate::runner::Neighbors;
+use ml::model::model::Model;
 use crate::style;
 
 // ---------- icônes de blocs ----------
@@ -444,11 +446,152 @@ impl<Message> canvas::Program<Message> for ConfusionChart {
     }
 }
 
+// ---------- les classes : une couleur et une forme chacune ----------
+
+const SHAPES: usize = 5;
+
+/// Couleur et forme d'une classe, les mêmes dans tous les graphiques. Huit couleurs et cinq
+/// formes qui n'avancent pas au même rythme : 40 classes se distinguent, et deux classes
+/// voisines n'ont jamais la même forme. Un oui / non garde l'encre et le cuivre.
+pub fn class_look(classes: &Classes, class: f32) -> (Color, usize) {
+    if classes.yes_no() {
+        return (if class > 0.5 { style::COPPER } else { style::INK }, 0);
+    }
+    classes.position(class).map_or((style::FAINT, 0), |i| (style::CLASSES[i % style::CLASSES.len()], i % SHAPES))
+}
+
+/// Rond, carré, triangle, losange ou croix, de surface comparable à un rond de rayon `r`.
+fn shape_path(shape: usize, c: Point, r: f32) -> Path {
+    let p = |x: f32, y: f32| c + Vector::new(x * r, y * r);
+    match shape {
+        0 => Path::circle(c, r),
+        1 => Path::rectangle(p(-0.9, -0.9), Size::new(1.8 * r, 1.8 * r)),
+        2 => polygon(&[p(0.0, -1.2), p(1.15, 0.85), p(-1.15, 0.85)]),
+        3 => polygon(&[p(0.0, -1.3), p(1.3, 0.0), p(0.0, 1.3), p(-1.3, 0.0)]),
+        _ => {
+            let (a, b) = (0.42, 1.2);
+            polygon(&[
+                p(-a, -b), p(a, -b), p(a, -a), p(b, -a), p(b, a), p(a, a), p(a, b), p(-a, b), p(-a, a), p(-b, a), p(-b, -a), p(-a, -a),
+            ])
+        }
+    }
+}
+
+fn polygon(points: &[Point]) -> Path {
+    Path::new(|b| {
+        for (i, p) in points.iter().enumerate() {
+            if i == 0 { b.move_to(*p) } else { b.line_to(*p) }
+        }
+        b.close();
+    })
+}
+
+/// Le repère d'une classe, dans une légende ou un tableau.
+pub struct ClassMark {
+    pub look: (Color, usize),
+}
+
+impl<Message> canvas::Program<Message> for ClassMark {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (color, shape) = self.look;
+        frame.fill(&shape_path(shape, frame.center(), bounds.width.min(bounds.height) * 0.38), color);
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------- matrice de confusion à plusieurs classes ----------
+
+/// Au-delà, les cases et les noms ne se lisent plus : on donne les confusions en liste.
+pub const MATRIX_CLASSES: usize = 10;
+
+/// Réel en lignes, prédit en colonnes. La teinte suit la part de la ligne : une classe rare
+/// se lit aussi bien qu'une classe fréquente.
+pub struct MatrixChart<'a> {
+    pub matrix: &'a ClassMatrix,
+    pub classes: &'a Classes,
+}
+
+const MATRIX_ROW: f32 = 40.0;
+const MATRIX_TOP: f32 = 44.0;
+
+pub fn matrix_height(matrix: &ClassMatrix) -> f32 {
+    MATRIX_TOP + matrix.classes.len() as f32 * MATRIX_ROW
+}
+
+impl<Message> canvas::Program<Message> for MatrixChart<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let n = self.matrix.classes.len().max(1);
+        let names: Vec<String> = self.matrix.classes.iter().map(|c| self.classes.label(*c)).collect();
+        // environ 6,5 px par caractère à cette taille
+        const CHAR: f32 = 6.5;
+        let longest = names.iter().map(|s| s.chars().count()).max().unwrap_or(0) as f32;
+        // pas de `clamp` : dans un canvas étroit, le plafond passe sous le plancher, et il
+        // l'emporte (`clamp` paniquerait)
+        let mut left = (longest * CHAR + 28.0).max(56.0).min(bounds.width * 0.36);
+        let mut cell = (bounds.width - left) / n as f32;
+        // noms trop longs pour les colonnes : elles portent le numéro donné aux lignes
+        let numbered = longest * CHAR + 8.0 > cell && longest > 3.0;
+        if numbered {
+            left = (left + 18.0).min(bounds.width * 0.4);
+            cell = (bounds.width - left) / n as f32;
+        }
+        let axis = |s: &str, p: Point, a| Text { font: style::BOLD, ..small(s.to_string(), p, a) };
+        frame.fill_text(axis("Prédit", Point::new(left + cell * n as f32 / 2.0, 8.0), alignment::Horizontal::Center));
+        frame.fill_text(axis("Réel", Point::new(0.0, 28.0), alignment::Horizontal::Left));
+        for (i, (name, counts)) in names.iter().zip(&self.matrix.counts).enumerate() {
+            let head = if numbered { (i + 1).to_string() } else { name.clone() };
+            frame.fill_text(small(head, Point::new(left + cell * (i as f32 + 0.5), 28.0), alignment::Horizontal::Center));
+
+            let y = MATRIX_TOP + MATRIX_ROW * i as f32;
+            let (color, shape) = class_look(self.classes, self.matrix.classes[i]);
+            frame.fill(&shape_path(shape, Point::new(7.0, y + MATRIX_ROW / 2.0), 4.5), color);
+            let row = if numbered { format!("{}. {name}", i + 1) } else { name.clone() };
+            let chars = ((left - 24.0) / CHAR).max(3.0) as usize;
+            let label = Text { color: style::INK, ..small(fmt::clip(&row, chars), Point::new(18.0, y + MATRIX_ROW / 2.0), alignment::Horizontal::Left) };
+            frame.fill_text(label);
+
+            let total = counts.iter().sum::<usize>().max(1) as f32;
+            for (j, &count) in counts.iter().enumerate() {
+                let share = count as f32 / total;
+                let tl = Point::new(left + cell * j as f32 + 1.5, y + 1.5);
+                let size = Size::new((cell - 3.0).max(1.0), MATRIX_ROW - 3.0);
+                // diagonale : bonnes réponses, en cuivre ; ailleurs : erreurs, en encre
+                let fill = match (i == j, count) {
+                    (true, _) => Color { a: 0.10 + 0.40 * share, ..style::COPPER },
+                    (false, 0) => Color { a: 0.03, ..style::INK },
+                    (false, _) => Color { a: 0.08 + 0.30 * share, ..style::INK },
+                };
+                frame.fill(&Path::rounded_rectangle(tl, size, border::Radius::from(6.0)), fill);
+                let faint = count == 0;
+                frame.fill_text(Text {
+                    content: fmt::int(count),
+                    position: tl + Vector::new(size.width / 2.0, size.height / 2.0),
+                    color: if faint { style::FAINT } else { style::INK },
+                    size: if n <= 6 { 15.0 } else { 13.0 }.into(),
+                    font: if i == j { style::BOLD } else { style::REGULAR },
+                    align_x: alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 // ---------- courbe ROC ----------
 
-/// Courbe ROC : « oui » retrouvés selon les fausses alertes, la diagonale du hasard
+/// Courbe ROC : « oui » (ou la seconde classe) retrouvés selon les fausses alertes, la diagonale du hasard
 /// en pointillé, et en cuivre le point du modèle (son seuil de 50 %).
 pub struct RocChart<'a> {
+    /// La classe cherchée : « oui », ou son nom.
+    pub class: String,
     pub points: &'a [RocPoint],
     /// (fausses alertes, « oui » retrouvés) avec les réponses du modèle.
     pub current: (f32, f32),
@@ -470,7 +613,7 @@ impl<Message> canvas::Program<Message> for RocChart<'_> {
             frame.fill_text(small(label.clone(), at(0.0, v) - Vector::new(8.0, 0.0), alignment::Horizontal::Right));
             frame.fill_text(small(label, at(v, 0.0) + Vector::new(0.0, 14.0), alignment::Horizontal::Center));
         }
-        frame.fill_text(small("« oui » retrouvés".into(), Point::new(0.0, 6.0), alignment::Horizontal::Left));
+        frame.fill_text(small(format!("« {} » retrouvés", self.class), Point::new(0.0, 6.0), alignment::Horizontal::Left));
         frame.fill_text(small("fausses alertes".into(), at(1.0, 0.0) + Vector::new(0.0, 34.0), alignment::Horizontal::Right));
 
         let mut chance = Stroke::default().with_color(Color { a: 0.4, ..style::INK }).with_width(1.5);
@@ -645,11 +788,11 @@ impl<Message> canvas::Program<Message> for TreeChart {
                     // le nom a sa propre ligne : coupé, il pourrait désigner deux colonnes
                     write(cut(name, chars), 13.0, true);
                     write(format!("≤ {threshold} ?"), 28.0, true);
-                    write(b.answer.clone(), 44.0, false);
+                    write(cut(&b.answer, chars), 44.0, false);
                     write(b.rows.clone(), 59.0, false);
                 }
                 None => {
-                    write(b.answer.clone(), 28.0, true);
+                    write(cut(&b.answer, chars), 28.0, true);
                     write(b.rows.clone(), 46.0, false);
                 }
             }
@@ -668,6 +811,7 @@ impl<Message> canvas::Program<Message> for TreeChart {
 /// les points de vérification portent leur classe réelle, cerclés s'ils sont mal prédits.
 pub struct KnnPlaneChart<'a> {
     pub neighbors: &'a Neighbors,
+    pub classes: &'a Classes,
     pub x_test: &'a [Vec<f32>],
     pub y_true: &'a [f32],
     pub y_pred: &'a [f32],
@@ -686,26 +830,22 @@ pub struct PlaneCache {
     key: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
 }
 
-/// Classe « non » : encre ; classe « oui » : cuivre.
-fn class_color(yes: bool) -> Color {
-    if yes { style::COPPER } else { style::INK }
-}
-
 impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
     type State = PlaneCache;
 
     fn draw(&self, state: &PlaneCache, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
         let (ax, ay) = self.axes;
         let n = self.neighbors;
-        let dims = n.x.first().map_or(0, Vec::len);
-        if ax >= dims || ay >= dims || n.x.is_empty() {
+        let (rows, labels) = (n.rows(), n.labels());
+        let dims = rows.first().map_or(0, Vec::len);
+        if ax >= dims || ay >= dims || rows.is_empty() {
             return vec![];
         }
         let plot = Rectangle::new(Point::new(52.0, 22.0), Size::new(bounds.width - 64.0, bounds.height - 64.0));
 
         // étendue de chaque axe : toutes les lignes, avec une petite marge
         let range = |i: usize| {
-            let (lo, hi) = n.x.iter().chain(self.x_test).fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[i]), b.max(r[i])));
+            let (lo, hi) = rows.iter().chain(self.x_test).fold((f32::MAX, f32::MIN), |(a, b), r| (a.min(r[i]), b.max(r[i])));
             let pad = ((hi - lo) * 0.06).max(1e-3);
             (lo - pad, hi + pad)
         };
@@ -715,37 +855,46 @@ impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
             Point::new(plot.x + (x - x0) / (x1 - x0) * plot.width, plot.y + (1.0 - (y - y0) / (y1 - y0)) * plot.height)
         };
 
-        // fond : vote des voisins sur une grille, les autres colonnes à leur moyenne
-        let key = (n.x.as_ptr() as usize, n.k, ax, ay);
+        // fond : vote du modèle sur une grille, les autres colonnes à leur moyenne
+        let key = (rows.as_ptr() as usize, n.k(), ax, ay);
         if state.key.get() != Some(key) {
             state.regions.clear();
             state.key.set(Some(key));
         }
         let regions = state.regions.draw(renderer, bounds.size(), |frame| {
             let mut base = vec![0.0_f32; dims];
-            for r in &n.x {
+            for r in rows {
                 for (b, v) in base.iter_mut().zip(r) {
-                    *b += v / n.x.len() as f32;
+                    *b += v / rows.len() as f32;
                 }
             }
             let cell = 8.0;
-            let cols = (plot.width / cell).ceil() as usize;
-            let rows = (plot.height / cell).ceil() as usize;
-            let mut d: Vec<(f32, bool)> = Vec::with_capacity(n.x.len());
-            for j in 0..rows {
-                for i in 0..cols {
+            let cols = (plot.width.max(0.0) / cell).ceil() as usize;
+            let lines = (plot.height.max(0.0) / cell).ceil() as usize;
+            let grid: Vec<Vec<f32>> = (0..lines * cols)
+                .map(|g| {
+                    let (j, i) = (g / cols, g % cols);
                     let mut q = base.clone();
                     q[ax] = x0 + (i as f32 + 0.5) * cell / plot.width * (x1 - x0);
                     q[ay] = y1 - (j as f32 + 0.5) * cell / plot.height * (y1 - y0);
-                    let share = vote_share(n, &q, &mut d);
-                    let yes = share > 0.5;
-                    // plus le vote est net, plus la teinte est franche
-                    let sure = ((share - 0.5).abs() * 2.0).clamp(0.0, 1.0);
-                    let alpha = if yes { 0.08 + 0.14 * sure } else { 0.03 + 0.07 * sure };
-                    let tl = Point::new(plot.x + i as f32 * cell, plot.y + j as f32 * cell);
-                    let size = Size::new(cell.min(plot.x + plot.width - tl.x), cell.min(plot.y + plot.height - tl.y));
-                    frame.fill_rectangle(tl, size, Color { a: alpha, ..class_color(yes) });
-                }
+                    q
+                })
+                .collect();
+            // le vote du modèle lui-même : sa réponse, et la part des voix qu'elle a reçues
+            let Ok(ballots) = n.ballots(&grid) else { return };
+            let possible = self.classes.values().len().max(2) as f32;
+            for (g, ballot) in ballots.iter().enumerate() {
+                let (j, i) = (g / cols, g % cols);
+                let class = n.classes()[ballot.leader()];
+                let share = ballot.shares()[ballot.leader()];
+                // plus le vote est net, plus la teinte est franche
+                let sure = ((share * possible - 1.0) / (possible - 1.0)).clamp(0.0, 1.0);
+                let (color, _) = class_look(self.classes, class);
+                // l'encre, plus claire, marque davantage que les autres couleurs
+                let alpha = if color == style::INK { 0.03 + 0.07 * sure } else { 0.08 + 0.14 * sure };
+                let tl = Point::new(plot.x + i as f32 * cell, plot.y + j as f32 * cell);
+                let size = Size::new(cell.min(plot.x + plot.width - tl.x), cell.min(plot.y + plot.height - tl.y));
+                frame.fill_rectangle(tl, size, Color { a: alpha, ..color });
             }
         });
 
@@ -775,9 +924,10 @@ impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
         frame.fill_text(name(self.names.0, Point::new(plot.x + plot.width, bottom + 34.0), alignment::Horizontal::Right));
 
         // lignes d'apprentissage : petites et discrètes
-        let step = (n.x.len() / 600).max(1);
-        for (r, y) in n.x.iter().zip(&n.y).step_by(step) {
-            frame.fill(&Path::circle(to_p(r[ax], r[ay]), 2.0), Color { a: 0.28, ..class_color(*y >= 0.5) });
+        let step = (rows.len() / 600).max(1);
+        for (r, y) in rows.iter().zip(labels).step_by(step) {
+            let (color, shape) = class_look(self.classes, *y);
+            frame.fill(&shape_path(shape, to_p(r[ax], r[ay]), 2.0), Color { a: 0.28, ..color });
         }
         // lignes de vérification : classe réelle, cerclées si le modèle se trompe
         let ring = Stroke::default().with_color(style::PANEL).with_width(2.0);
@@ -785,27 +935,17 @@ impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
         let step = (self.x_test.len() / 600).max(1);
         for ((r, t), p) in self.x_test.iter().zip(self.y_true).zip(self.y_pred).step_by(step) {
             let c = to_p(r[ax], r[ay]);
-            let truth = *t >= 0.5;
-            frame.fill(&Path::circle(c, 4.0), class_color(truth));
-            frame.stroke(&Path::circle(c, 4.0), ring);
-            if truth != (*p >= 0.5) {
+            let (color, shape) = class_look(self.classes, *t);
+            // un peu plus grand quand il faut aussi lire la forme
+            let mark = shape_path(shape, c, if self.classes.yes_no() { 4.0 } else { 5.0 });
+            frame.fill(&mark, color);
+            frame.stroke(&mark, ring);
+            if t != p {
                 frame.stroke(&Path::circle(c, 7.5), miss);
             }
         }
         vec![regions, frame.into_geometry()]
     }
-}
-
-/// Part de « oui » parmi les k plus proches de `q` (même règle que le modèle),
-/// avec une sélection partielle plutôt qu'un tri complet : le fond reste rapide.
-fn vote_share(n: &Neighbors, q: &[f32], d: &mut Vec<(f32, bool)>) -> f32 {
-    d.clear();
-    d.extend(n.x.iter().zip(&n.y).map(|(r, &y)| (r.iter().zip(q).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), y >= 0.5)));
-    let k = n.k.min(d.len()).max(1);
-    if k < d.len() {
-        d.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
-    }
-    d[..k].iter().filter(|(_, yes)| *yes).count() as f32 / k as f32
 }
 
 // ---------- mini-carte ----------
@@ -893,5 +1033,64 @@ impl<Message> canvas::Program<Message> for Play {
         });
         frame.fill(&tri, style::ON_ACCENT);
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::renderer::Headless;
+
+    /// Un moteur de rendu sans fenêtre, en logiciel : le même que celui des captures sans GPU.
+    fn renderer() -> Renderer {
+        iced::futures::executor::block_on(<Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia")))
+            .expect("rendu logiciel")
+    }
+
+    fn draw(program: &impl canvas::Program<()>, width: f32, height: f32) -> Vec<Geometry> {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(width, height));
+        program.draw(&Default::default(), &renderer(), &Theme::Dark, bounds, Cursor::Unavailable)
+    }
+
+    #[test]
+    fn a_matrix_is_drawn_at_any_width() {
+        let names: Vec<String> = ["une ville au nom très long", "Lyon", "Paris"].map(String::from).to_vec();
+        let classes = Classes::new(vec![0.0, 1.0, 2.0], &names);
+        let matrix = ClassMatrix { classes: vec![0.0, 1.0, 2.0], counts: vec![vec![3, 1, 0], vec![0, 2, 1], vec![1, 0, 4]] };
+        let chart = MatrixChart { matrix: &matrix, classes: &classes };
+        // iced dessine un canvas jusqu'à 1 px de large, dans une fenêtre étroite
+        for width in [0.0, 1.0, 50.0, 120.0, 155.0, 160.0, 300.0, 1000.0] {
+            assert_eq!(draw(&chart, width, matrix_height(&matrix)).len(), 1, "largeur {width}");
+        }
+    }
+
+    #[test]
+    fn every_chart_survives_a_tiny_canvas() {
+        use ml::model::model::Model;
+        let mut knn = ml::classification::knn::KNearestNeighbors::new(2);
+        let x: Vec<Vec<f32>> = (0..12).map(|i| vec![i as f32, (i % 3) as f32]).collect();
+        let y: Vec<f32> = (0..12).map(|i| [3.0, 7.0, 10.0][i % 3]).collect();
+        knn.fit(&x, &y).unwrap();
+        let classes = Classes::new(y.clone(), &[]);
+        let points = [RocPoint { fpr: 0.0, tpr: 0.0, threshold: 1.0 }, RocPoint { fpr: 1.0, tpr: 1.0, threshold: 0.0 }];
+        let (losses, scores) = ([1.0, 0.5, 0.3], [0.5, 0.7, 0.6]);
+        for (w, h) in [(0.0, 0.0), (1.0, 1.0), (20.0, 300.0), (300.0, 20.0)] {
+            let plane = KnnPlaneChart {
+                neighbors: &knn,
+                classes: &classes,
+                x_test: &x,
+                y_true: &y,
+                y_pred: &y,
+                axes: (0, 1),
+                names: ("a", "b"),
+                scaling: None,
+            };
+            draw(&plane, w, h);
+            draw(&RocChart { class: "oui".into(), points: &points, current: (0.5, 0.5) }, w, h);
+            draw(&KCurveChart { train: &scores, test: &scores, k: 2 }, w, h);
+            draw(&LossChart { losses: &losses, x_max: 3, live: false, early_stop: false }, w, h);
+            draw(&ScatterChart { y_true: &losses, y_pred: &scores, unit: String::new() }, w, h);
+            draw(&ConfusionChart { m: [[3, 1], [0, 2]] }, w, h);
+        }
     }
 }

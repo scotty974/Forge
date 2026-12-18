@@ -49,6 +49,15 @@ pub fn compact(x: f32, decimals: usize) -> String {
     }
 }
 
+/// Au plus `max` caractères, la fin remplacée par « … ».
+pub fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>().trim_end())
+    }
+}
+
 /// Première lettre en minuscule, pour citer un libellé dans une phrase ; les
 /// sigles (« F1 ») ne changent pas.
 pub fn lower_first(s: &str) -> String {

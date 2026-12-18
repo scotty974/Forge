@@ -125,7 +125,7 @@ impl BlockType {
             BlockType::LogisticRegression => "Régression logistique",
             BlockType::KNearestNeighbors => "Plus proches voisins",
             BlockType::RegressionTree => "Arbre numérique",
-            BlockType::ClassificationTree => "Arbre oui / non",
+            BlockType::ClassificationTree => "Arbre de catégories",
             BlockType::GridSearch => "Optimiser les paramètres",
             BlockType::CrossValidate => "Validation croisée",
             BlockType::Evaluate => "Évaluer",
@@ -143,13 +143,13 @@ impl BlockType {
             BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
             BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. À placer après « Normaliser ».",
             BlockType::RidgeRegression => "Comme la régression multiple, mais retient les poids trop grands pour éviter de coller aux données d'apprentissage. À placer après « Normaliser ».",
-            BlockType::LogisticRegression => "Prédit une réponse oui ou non (colonne à 0 ou 1). À placer après « Normaliser ».",
-            BlockType::KNearestNeighbors => "Prédit une réponse oui ou non (colonne à 0 ou 1) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
+            BlockType::LogisticRegression => "Prédit une catégorie : oui ou non (colonne à 0 ou 1), un texte (« Paris », « Lyon »…) ou un petit nombre entier. À placer après « Normaliser ».",
+            BlockType::KNearestNeighbors => "Prédit une catégorie (oui ou non, un texte, un petit nombre entier) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
             BlockType::RegressionTree => "Prédit une valeur numérique par une suite de questions simples (« surface ≤ 80 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
-            BlockType::ClassificationTree => "Prédit une réponse oui ou non (colonne à 0 ou 1) par une suite de questions simples (« panier ≤ 40 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
+            BlockType::ClassificationTree => "Prédit une catégorie (oui ou non, un texte, un petit nombre entier) par une suite de questions simples (« panier ≤ 40 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
             BlockType::GridSearch => "Essaie plusieurs réglages d'un modèle et garde le meilleur, choisi par validation croisée sur les lignes d'apprentissage. À placer après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ».",
             BlockType::CrossValidate => "Estime le score d'un modèle sans dépendre d'un seul découpage : les lignes sont partagées en plis, et chaque pli est noté par un modèle entraîné sur les autres. Donne un score moyen et son écart, pas un modèle à évaluer.",
-            BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour un oui ou non.",
+            BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour une catégorie.",
         }
     }
 
@@ -183,7 +183,7 @@ impl BlockType {
         matches!(self, BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression)
     }
 
-    /// Modèle de classification : prédit une classe 0 ou 1.
+    /// Modèle de classification : prédit une classe (oui / non, un nom, un numéro).
     /// (« Optimiser les paramètres » et « Validation croisée » dépendent du modèle
     /// choisi : voir `Node::model_kind`.)
     pub fn is_classifier(self) -> bool {
@@ -308,7 +308,7 @@ impl std::fmt::Display for SearchModel {
 }
 
 /// La mesure qui départage les réglages essayés. `Auto` : R² pour une valeur
-/// numérique, part de bonnes réponses pour un oui / non.
+/// numérique, part de bonnes réponses pour une catégorie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScoreChoice {
@@ -390,7 +390,7 @@ impl std::fmt::Display for ScoreOption {
 }
 
 /// Comment les lignes sont réparties entre les plis de validation croisée.
-/// `Auto` : stratifié pour un oui / non, k-fold pour une valeur numérique.
+/// `Auto` : stratifié pour une catégorie, k-fold pour une valeur numérique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitChoice {
@@ -445,15 +445,15 @@ impl SplitChoice {
     pub fn sentence(self, classifier: bool) -> &'static str {
         match self {
             SplitChoice::Auto if classifier => {
-                "Choisit « Stratifié » pour ce modèle : chaque pli garde à peu près la même proportion de oui et de non que l'ensemble."
+                "Choisit « Stratifié » pour ce modèle : chaque pli garde à peu près la même proportion de chaque réponse que l'ensemble."
             }
             SplitChoice::Auto => "Choisit « K-fold » pour ce modèle : les lignes sont mélangées, puis partagées en plis de même taille.",
             SplitChoice::KFold if classifier => {
-                "Les lignes sont mélangées, puis partagées en plis de même taille sans regarder la réponse : un pli peut contenir plus de oui qu'un autre."
+                "Les lignes sont mélangées, puis partagées en plis de même taille sans regarder la réponse : une réponse peut être plus fréquente dans un pli que dans un autre."
             }
             SplitChoice::KFold => "Les lignes sont mélangées, puis partagées en plis de même taille.",
             SplitChoice::Stratified => {
-                "Chaque pli garde à peu près la même proportion de oui et de non que l'ensemble : à préférer quand l'une des deux réponses est rare."
+                "Chaque pli garde à peu près la même proportion de chaque réponse que l'ensemble : à préférer quand une réponse est rare."
             }
         }
     }
@@ -699,6 +699,7 @@ impl Params {
         match kind {
             BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
             BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
+            // la cible est ajoutée par `runner::compile`, qui connaît les colonnes du fichier
             BlockType::OneHotEncode => BlockKind::OneHotEncode { target: None },
             BlockType::Impute => BlockKind::Impute { strategy: self.fill.engine() },
             BlockType::TrainTestSplit => BlockKind::TrainTestSplit {
@@ -880,6 +881,33 @@ impl Graph {
 
     pub fn kind(&self, id: usize) -> Option<BlockType> {
         self.node(id).map(|n| n.kind)
+    }
+
+    /// Le bloc « Choisir la cible » dont viennent les réponses lues par ce bloc. Seuls les
+    /// fils « y » comptent : ses variables peuvent venir d'une autre cible.
+    pub fn target_of(&self, id: usize) -> Option<&Node> {
+        let y = ml::pipelines::block::Y;
+        let mut link = self.input_link(id, y)?;
+        while self.kind(link.from) != Some(BlockType::SelectTarget) {
+            link = self.input_link(link.from, y)?;
+        }
+        self.node(link.from)
+    }
+
+    /// Les cibles choisies après ce bloc « Encoder le texte », sans doublon.
+    pub fn targets_after(&self, encoder: usize) -> Vec<String> {
+        let dataset = ml::pipelines::block::DATASET;
+        let mut out: Vec<String> = Vec::new();
+        for select in self.nodes.iter().filter(|n| n.kind == BlockType::SelectTarget) {
+            let mut link = self.input_link(select.id, dataset);
+            while let Some(l) = link {
+                if l.from == encoder && !out.contains(&select.params.target) {
+                    out.push(select.params.target.clone());
+                }
+                link = self.input_link(l.from, dataset);
+            }
+        }
+        out
     }
 
     /// Le type de modèle entraîné par un bloc (voir `Node::model_kind`).

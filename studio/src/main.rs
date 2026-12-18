@@ -25,7 +25,7 @@ use ml::model_selection::cross_validation::CrossValidationReport;
 use ml::pipelines::value::ValueType;
 use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
-use forge_studio::{fmt, graph, project, runner};
+use forge_studio::{classes, fmt, graph, project, runner};
 use graph::{BlockType, Fill, Graph, Preset, ScoreChoice, SearchModel, SplitChoice};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
 
@@ -50,7 +50,7 @@ fn main() -> iced::Result {
         .default_font(style::REGULAR)
         .subscription(App::subscription)
         .window(iced::window::Settings {
-            size: Size::new(1440.0, 900.0),
+            size: shots::window_size(),
             position: iced::window::Position::Centered,
             icon: iced::window::icon::from_rgba(icon::rgba(64), 64, 64).ok(),
             ..Default::default()
@@ -136,8 +136,31 @@ impl DataInfo {
 /// Résultat de « Prédire », figé avec les valeurs saisies à ce moment-là.
 #[derive(Debug, Clone)]
 pub struct Prediction {
+    /// Voir `ModelOut::predict_row`.
     pub value: f32,
+    /// Classifieurs : la probabilité de chaque réponse, la plus probable d'abord.
+    pub chances: Vec<(f32, f32)>,
     pub why: Option<runner::Why>,
+}
+
+impl Prediction {
+    /// `row` : dans l'espace d'entrée du modèle.
+    fn of(m: &ModelOut, row: &[f32]) -> Prediction {
+        Prediction { value: m.predict_row(row), chances: m.chances_row(row), why: m.explain_row(row) }
+    }
+}
+
+/// Une réponse possible, dans la liste qui choisit les poids affichés.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassOption {
+    pub class: f32,
+    pub label: String,
+}
+
+impl std::fmt::Display for ClassOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 /// Ligne de vérification dont l'explication est ouverte.
@@ -368,6 +391,8 @@ pub struct RunRecord {
     pub metrics: Option<runner::Metrics>,
     /// Le score pli par pli, pour une « Validation croisée » (`metrics` reste vide).
     pub validation: Option<CrossValidationReport>,
+    /// Le nom de ce score : « Bonnes réponses », « F1 moyen »… Vide sans validation croisée.
+    pub measure: String,
 }
 
 impl RunRecord {
@@ -454,6 +479,8 @@ pub enum Message {
     // page Données
     SetTarget(String),
     ToggleFeature(String, bool),
+    /// Parcours guidé : prédire une catégorie plutôt qu'un nombre, ou l'inverse.
+    GuideCategory(bool),
     /// Construire le pipeline proposé ; `true` : puis l'entraîner.
     BuildGuide(bool),
     // exécution
@@ -467,6 +494,8 @@ pub enum Message {
     ToggleDetails,
     KnnAxisX(String),
     KnnAxisY(String),
+    /// Régression logistique à plusieurs classes : celle dont on montre les poids.
+    PickWeightClass(f32),
     PredictInput(usize, String),
     /// Choisir une catégorie de texte, par sa colonne 0 / 1.
     PredictCategory(usize),
@@ -501,6 +530,8 @@ pub struct App {
     refit: bool,
     /// Colonne choisie dans le parcours guidé, avant que les blocs existent.
     pub guide_target: Option<String>,
+    /// Catégorie (`true`) ou nombre, quand l'utilisateur a choisi ; sinon, la proposition.
+    pub guide_category: Option<bool>,
     pub selected: Option<usize>,
     pub library_query: String,
     pub library_pick: Option<BlockType>,
@@ -550,6 +581,8 @@ pub struct App {
     pub show_details: bool,
     /// Plus proches voisins : colonnes en abscisse et en ordonnée du plan des classes.
     pub knn_axes: (usize, usize),
+    /// Régression logistique à plusieurs classes : celle dont les poids sont affichés.
+    pub weight_class: Option<f32>,
 }
 
 impl App {
@@ -594,6 +627,7 @@ impl App {
             canvas_size: Size::new(900.0, 700.0),
             refit: false,
             guide_target: None,
+            guide_category: None,
             selected: None,
             library_query: String::new(),
             library_pick: None,
@@ -631,6 +665,7 @@ impl App {
             trained_at: None,
             show_details: false,
             knn_axes: (0, 1),
+            weight_class: None,
         }
     }
 
@@ -701,7 +736,7 @@ impl App {
     /// Le pipeline proposé pour la colonne choisie, ou ce qui l'empêche.
     pub fn guide_plan(&self) -> Option<Result<guide::Plan, String>> {
         let target = self.guide_target.as_ref().filter(|_| self.guiding())?;
-        Some(guide::plan(self.data()?, &self.load_node()?.params.excluded, target))
+        Some(guide::plan_as(self.data()?, &self.load_node()?.params.excluded, target, self.guide_category))
     }
 
     fn build_guide(&mut self, train: bool) -> Task<Message> {
@@ -732,6 +767,16 @@ impl App {
             .and_then(|n| self.datasets.get(&n.params.path))
             .map(|d| d.dataset.headers().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Colonnes que ce bloc peut prédire : les nombres, puis les textes.
+    pub fn target_choices(&self, id: usize) -> Vec<String> {
+        let mut out = self.headers_for(id);
+        let load = self.graph.upstream(id, |k| k == BlockType::LoadCsv).and_then(|l| self.graph.node(l));
+        if let Some(d) = load.and_then(|n| self.datasets.get(&n.params.path)) {
+            out.extend(d.dataset.text_columns().iter().map(|t| t.name().to_string()));
+        }
+        out
     }
 
     /// Les blocs « Choisir la cible » alimentés (même indirectement) par ce « Charger CSV ».
@@ -968,6 +1013,7 @@ impl App {
         match DataInfo::load(&path) {
             Ok(info) => {
                 let headers = info.dataset.headers().to_vec();
+                let texts: Vec<String> = info.dataset.text_columns().iter().map(|t| t.name().to_string()).collect();
                 self.datasets.insert(path.clone(), info);
                 files::remember(&mut self.recent, &path);
                 self.refresh_nearby();
@@ -975,7 +1021,10 @@ impl App {
                     node.params.path = path;
                     node.params.excluded.clear();
                 }
+                // nouveau fichier : la cible et le choix catégorie / nombre sont à refaire, même
+                // pour une colonne du même nom
                 self.guide_target = None;
+                self.guide_category = None;
                 // une cible vide en aval prend la dernière colonne
                 let targets: Vec<usize> = self
                     .graph
@@ -987,8 +1036,8 @@ impl App {
                     .collect();
                 for t in targets {
                     if let Some(n) = self.graph.node_mut(t) {
-                        if !headers.contains(&n.params.target) {
-                            n.params.target = headers.last().cloned().unwrap_or_default();
+                        if !headers.contains(&n.params.target) && !texts.contains(&n.params.target) {
+                            n.params.target = headers.last().or(texts.last()).cloned().unwrap_or_default();
                         }
                     }
                 }
@@ -1071,6 +1120,7 @@ impl App {
             epochs: 0,
             metrics: None,
             validation: None,
+            measure: String::new(),
         }).collect();
 
         let controls = Arc::new(Controls::default());
@@ -1163,7 +1213,9 @@ impl App {
                         rec.settings = s.best_params();
                         rec.searched = true;
                     }
-                    rec.validation = self.result.as_deref().and_then(|r| r.validation(rec.node)).map(|v| v.report.clone());
+                    if let Some(v) = self.result.as_deref().and_then(|r| r.validation(rec.node)) {
+                        (rec.validation, rec.measure) = (Some(v.report.clone()), v.score_name());
+                    }
                 }
                 self.history.extend(records);
                 self.journal.push(JournalLine {
@@ -1507,10 +1559,15 @@ impl App {
 
             // ---------- page Données ----------
             Message::BuildGuide(train) => return self.build_guide(train),
+            Message::GuideCategory(on) => self.guide_category = Some(on),
             Message::SetTarget(t) => {
                 if self.guiding() {
                     if let Some(n) = self.load_node().map(|n| n.id).and_then(|l| self.graph.node_mut(l)) {
                         n.params.excluded.retain(|c| *c != t);
+                    }
+                    // le choix d'une colonne ne vaut pas pour une autre
+                    if self.guide_target.as_ref() != Some(&t) {
+                        self.guide_category = None;
                     }
                     self.guide_target = Some(t);
                     return Task::none();
@@ -1587,6 +1644,8 @@ impl App {
                 }
             }
 
+            Message::PickWeightClass(class) => self.weight_class = Some(class),
+
             // ---------- résultats ----------
             Message::PredictInput(i, s) => {
                 if let Some(v) = self.predict_inputs.get_mut(i) {
@@ -1606,7 +1665,7 @@ impl App {
             Message::Predict => {
                 let values: Option<Vec<f32>> = self.predict_inputs.iter().map(|s| fmt::parse(s)).collect();
                 match (values, self.model_out()) {
-                    (Some(v), Some(m)) => self.prediction = Some(Prediction { value: m.predict(&v), why: m.explain(&v) }),
+                    (Some(v), Some(m)) => self.prediction = Some(Prediction::of(m, &m.scaled(&v))),
                     (None, _) => self.notice = Some("Chaque champ doit contenir une valeur numérique.".into()),
                     _ => {}
                 }
@@ -1615,7 +1674,7 @@ impl App {
                 let opened = self.explained_row.as_ref().is_some_and(|r| r.index == index);
                 self.explained_row = match (self.model_out(), self.eval_out().and_then(|e| e.x_test.get(index))) {
                     (Some(m), Some(row)) if !opened => {
-                        Some(ExplainedRow { index, prediction: Prediction { value: m.predict_row(row), why: m.explain_row(row) } })
+                        Some(ExplainedRow { index, prediction: Prediction::of(m, row) })
                     }
                     _ => None,
                 };
@@ -1857,7 +1916,7 @@ impl App {
                     r.end(),
                     match &r.validation {
                         // pas une mesure sur les lignes de vérification : le dire
-                        Some(v) => format!("{} {} (plis)", runner::scoring_label(v.scoring), runner::score_pm(v.scoring, v.mean, v.std)),
+                        Some(v) => format!("{} {} (plis)", r.measure, runner::score_pm(v.scoring, v.mean, v.std)),
                         None => r.metrics.map_or("—".into(), |m| format!("{} {}", m.score_name(), fmt::num(m.score(), 3))),
                     },
                     r.metrics.map_or("—".into(), |m| {
@@ -1881,13 +1940,16 @@ impl App {
             for (name, value) in e.metrics.all() {
                 s += &format!("- {name} (vérification) : {value}\n");
             }
+            if !e.classes.is_empty() && !e.classes.yes_no() {
+                s += &classes_markdown(e);
+            }
         }
         if let Some(search) = self.model_id().and_then(|id| self.result.as_deref()?.search(id)) {
             let scoring = search.report.scoring;
             s += &format!(
                 "\n## Recherche des meilleurs paramètres\n\n- Meilleurs réglages : {}\n- {}, moyenne sur {} plis : {}\n- Découpage : {}\n- Combinaisons évaluées : {} sur {}{}\n{}\n| Réglages | {} (moyenne ± écart-type) |\n|---|---|\n",
                 search.best_params(),
-                runner::scoring_label(scoring),
+                search.score_name(),
                 search.report.n_splits,
                 runner::score_text(scoring, search.report.best_score),
                 runner::split_text(search.report.split, search.report.n_splits),
@@ -1895,7 +1957,7 @@ impl App {
                 search.report.n_candidates,
                 if search.report.stopped_early { " (recherche arrêtée avant la fin)" } else { "" },
                 search.refit_cut().map_or(String::new(), |s| format!("- {s}\n")),
-                runner::scoring_label(scoring),
+                search.score_name(),
             );
             for c in &search.ranked {
                 let score = match (c.score, &c.error) {
@@ -1909,17 +1971,30 @@ impl App {
         if let Some(n) = &m.neighbors {
             s += &format!(
                 "\n## Plus proches voisins\n\nChaque prédiction est le vote majoritaire des {} lignes d'apprentissage les plus proches (distance euclidienne), parmi {} lignes mémorisées.\n",
-                n.k,
-                n.y.len()
+                n.k(),
+                n.labels().len()
             );
         } else if let Some(t) = &m.tree {
             s += &format!("\n## Arbre de décision\n\n{}\n\n{}", views::tree_sentence(t), views::tree_outline(m));
-        } else {
-            s += if m.is_classifier() {
-                "\n## Poids appris (logit)\n\n| Variable | Poids |\n|---|---|\n"
-            } else {
-                "\n## Poids appris\n\n| Variable | Poids |\n|---|---|\n"
+        } else if !m.class_weights.is_empty() {
+            // une colonne par réponse ; le softmax ne compare que des écarts entre elles
+            let columns: Vec<(Vec<f32>, f32)> = m.learned.iter().filter_map(|c| m.leaning(*c)).collect();
+            s += "\n## Poids appris, par réponse\n\nÉcart à la moyenne des réponses : un poids positif avantage la réponse quand la variable augmente.\n\n| Variable |";
+            s += &m.learned.iter().map(|c| format!(" {} |", md(&m.classes.label(*c)))).collect::<String>();
+            s += &format!("\n|---|{}\n", "---|".repeat(columns.len()));
+            let line = |name: &str, v: &dyn Fn(&(Vec<f32>, f32)) -> f32| {
+                format!("| {} |{}\n", md(name), columns.iter().map(|c| format!(" {} |", fmt::num(v(c), 3))).collect::<String>())
             };
+            for (j, f) in m.features.iter().enumerate() {
+                s += &line(f, &|c| c.0[j]);
+            }
+            s += &line("(biais)", &|c| c.1);
+        } else {
+            s += if m.is_classifier() { "\n## Poids appris (logit)\n\n" } else { "\n## Poids appris\n\n" };
+            if m.is_classifier() && !m.classes.yes_no() {
+                s += &format!("Un poids positif favorise « {} », un poids négatif « {} ».\n\n", m.classes.label(1.0), m.classes.label(0.0));
+            }
+            s += "| Variable | Poids |\n|---|---|\n";
             for (f, w) in m.features.iter().zip(&m.weights) {
                 s += &format!("| {f} | {} |\n", fmt::num(*w, 3));
             }
@@ -1929,15 +2004,46 @@ impl App {
     }
 }
 
+/// Un texte dans une case de tableau Markdown.
+fn md(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+/// Section du rapport pour plusieurs classes : toutes les mesures, puis les confusions, en
+/// grille tant qu'elle se lit.
+fn classes_markdown(e: &runner::EvalOut) -> String {
+    let name = |c: f32| md(&e.classes.label(c));
+    let mut s = "\n## Réponse par réponse\n\n| Réponse | Précision | Rappel | F1 | Lignes vérifiées |\n|---|---|---|---|---|\n".to_string();
+    for c in e.scores() {
+        let of = |v: f32, n: usize| if n == 0 { "—".into() } else { fmt::num(v, 3) };
+        s += &format!("| {} | {} | {} | {} | {} |\n", name(c.class), of(c.precision, c.predicted), of(c.recall, c.support), of(c.f1, c.support + c.predicted), c.support);
+    }
+    let Some(m) = &e.matrix else { return s };
+    if m.classes.len() <= charts::MATRIX_CLASSES {
+        s += "\n## Réel (lignes) et prédit (colonnes)\n\n| |";
+        s += &m.classes.iter().map(|c| format!(" {} |", name(*c))).collect::<String>();
+        s += &format!("\n|---|{}\n", "---|".repeat(m.classes.len()));
+        for (c, counts) in m.classes.iter().zip(&m.counts) {
+            s += &format!("| {} |{}\n", name(*c), counts.iter().map(|n| format!(" {n} |")).collect::<String>());
+        }
+    } else {
+        s += "\n## Confusions\n\n| Réel | Prédit | Lignes |\n|---|---|---|\n";
+        for (real, predicted, n) in e.confusions() {
+            s += &format!("| {} | {} | {n} |\n", name(real), name(predicted));
+        }
+    }
+    s
+}
+
 /// Section du rapport pour une « Validation croisée » : la moyenne, puis chaque pli.
 fn validation_markdown(v: &runner::ValidationOut) -> String {
     let r = &v.report;
-    let classifier = v.model.is_classifier();
+    let part = v.share_name();
     let mut s = format!(
         "\n## Validation croisée · {}\n\n- Réglages : {}\n- {}, moyenne ± écart-type : {}\n- Découpage : {}\n- Temps de calcul : {}\n",
         v.model.title(),
         v.settings,
-        runner::scoring_label(r.scoring),
+        v.score_name(),
         v.score(),
         runner::split_text(r.split, r.n_splits),
         fmt::duration_ms(v.duration),
@@ -1947,8 +2053,8 @@ fn validation_markdown(v: &runner::ValidationOut) -> String {
     }
     s += &format!(
         "\n| Pli | Score | Lignes apprises | Lignes notées |{}\n|---|---|---|---|{}\n",
-        if classifier { " Part de 1 |" } else { "" },
-        if classifier { "---|" } else { "" },
+        part.as_ref().map_or(String::new(), |p| format!(" {} |", md(p))),
+        if part.is_some() { "---|" } else { "" },
     );
     for (i, fold) in r.folds.iter().enumerate() {
         s += &format!("| {} | {} | {} | {} |", i + 1, runner::score_text(r.scoring, fold.score), fold.n_train, fold.n_test);
@@ -2002,6 +2108,7 @@ pub type El<'a> = Element<'a, Message>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml::model::model::Model;
     use ml::pipelines::block::DATASET;
 
     // ---------- parcours guidé ----------
@@ -2051,12 +2158,276 @@ mod tests {
     #[test]
     fn the_guide_explains_an_unusable_target_and_builds_nothing() {
         let mut app = App::init();
-        send(&mut app, Message::FileDropped(text_csv("forge_main_guide_refused.csv").into()));
+        let path = std::env::temp_dir().join("forge_main_guide_refused.csv");
+        std::fs::write(&path, format!("ville,y\n{}", rows(12, |i| format!("client{i},{i}")))).unwrap();
+        send(&mut app, Message::FileDropped(path));
+        // un texte différent sur chaque ligne
         send(&mut app, Message::SetTarget("ville".into()));
         assert!(app.guide_plan().unwrap().is_err());
         let _ = views::view(&app);
         send(&mut app, Message::BuildGuide(true));
         assert!(app.guiding() && !app.is_running());
+    }
+
+    /// Trois groupes nets selon `a` ; une ligne sur neuf contredit la règle.
+    fn groups(name: &str, labels: &[&str]) -> PathBuf {
+        let n = labels.len();
+        let line = |i: usize| {
+            let g = i % n;
+            format!("{},{},{},{}\n", g * 10 + i % 7, i % 5, ["France", "Italie"][i % 2], labels[if i % 9 == 4 { (g + 1) % n } else { g }])
+        };
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, format!("a,b,pays,y\n{}", (0..40 * n).map(line).collect::<String>())).unwrap();
+        path
+    }
+
+    /// Après un modèle à trois textes, un nouveau fichier 0 / 1 : rien de l'ancien ne reste.
+    #[test]
+    fn a_new_yes_no_file_after_three_texts_leaves_no_old_class_behind() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(groups("forge_main_stale_texts.csv", &["tulipe", "lys", "rose"])));
+        send(&mut app, Message::SetTarget("y".into()));
+        send(&mut app, Message::GuideCategory(true));
+        send(&mut app, Message::BuildGuide(false));
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        let n = app.graph.node_mut(id).unwrap();
+        (n.kind, n.params) = (BlockType::LogisticRegression, graph::Params { lr: 0.5, epochs: 300, ..graph::Params::for_kind(BlockType::LogisticRegression) });
+        launch_sync(&mut app);
+        app.page = Page::Resultats;
+        send(&mut app, Message::Predict);
+        send(&mut app, Message::ExplainRow(0));
+        send(&mut app, Message::PickWeightClass(2.0));
+        let _ = views::view(&app);
+        assert_eq!(app.prediction.as_ref().unwrap().chances.len(), 3);
+
+        // même colonnes, réponse 0 / 1, et un autre modèle
+        let path = std::env::temp_dir().join("forge_main_stale_yes_no.csv");
+        let rows: String = (0..120).map(|i| format!("{},{},{},{}\n", i % 30, i % 5, ["France", "Italie"][i % 2], u8::from(i % 30 >= 15))).collect();
+        std::fs::write(&path, format!("a,b,pays,y\n{rows}")).unwrap();
+        let load = app.graph.first(|k| k == BlockType::LoadCsv).unwrap();
+        app.graph.node_mut(load).unwrap().params.path = path.to_string_lossy().to_string();
+        let n = app.graph.node_mut(id).unwrap();
+        (n.kind, n.params) = (BlockType::KNearestNeighbors, graph::Params::for_kind(BlockType::KNearestNeighbors));
+        launch_sync(&mut app);
+        let m = app.model_out().unwrap();
+        assert!(m.classes.yes_no() && app.eval_out().unwrap().classes.yes_no());
+        // une prédiction de l'ancien modèle ne doit pas rester affichée avec ses trois classes
+        assert!(app.prediction.as_ref().is_none_or(|p| p.chances.len() == 2));
+        assert!(app.explained_row.as_ref().is_none_or(|r| r.prediction.chances.len() == 2));
+        for page in [Page::Resultats, Page::Donnees, Page::Essais, Page::Editeur] {
+            app.page = page;
+            let _ = views::view(&app);
+        }
+        app.page = Page::Resultats;
+        send(&mut app, Message::Predict);
+        send(&mut app, Message::ExplainRow(0));
+        let _ = views::view(&app);
+        assert_eq!(app.prediction.as_ref().unwrap().chances.len(), 2);
+        let md = app.report_markdown().unwrap();
+        assert!(!["tulipe", "lys", "rose", "Réponse par réponse"].iter().any(|w| md.contains(w)), "{md}");
+    }
+
+    /// Du fichier déposé au rapport : aucun écran ne dit « oui » ou « non » d'une autre réponse.
+    #[test]
+    fn any_classes_go_from_the_file_to_the_report() {
+        const ELEVEN: [&str; 11] = ["20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30"];
+        for (name, labels) in [("texte", &["tulipe", "lys | blanc", "rose"][..]), ("nombres", &["3", "7", "10"]), ("deux", &["Paris", "Lyon"]), ("onze", &ELEVEN)] {
+            for kind in [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+                let what = format!("{name} {}", kind.title());
+                let mut app = App::init();
+                send(&mut app, Message::FileDropped(groups(&format!("forge_main_groups_{name}_{}.csv", kind.key()), labels)));
+                send(&mut app, Message::SetTarget("y".into()));
+                send(&mut app, Message::GuideCategory(true));
+                let _ = views::view(&app);
+                send(&mut app, Message::BuildGuide(false));
+                let id = app.graph.first(BlockType::is_model).unwrap();
+                let n = app.graph.node_mut(id).unwrap();
+                (n.kind, n.params) = (kind, graph::Params { lr: 0.5, epochs: 400, ..graph::Params::for_kind(kind) });
+                let select = app.target_node().unwrap().id;
+                assert!(app.target_choices(select).contains(&"y".to_string()));
+                launch_sync(&mut app);
+                for id in app.graph.nodes.iter().map(|n| n.id).collect::<Vec<_>>() {
+                    send(&mut app, Message::Select(Some(id)));
+                    let _ = views::view(&app);
+                }
+
+                app.page = Page::Resultats;
+                app.show_details = true;
+                send(&mut app, Message::Predict);
+                let p = app.prediction.clone().unwrap();
+                assert!(p.chances.len() == labels.len() && p.why.is_some() && p.chances.is_sorted_by(|a, b| a.1 >= b.1), "{what}");
+                assert!((p.chances.iter().map(|c| c.1).sum::<f32>() - 1.0).abs() < 1e-4);
+                let e = app.eval_out().unwrap().clone();
+                for i in 0..e.y_pred.len() {
+                    send(&mut app, Message::ExplainRow(i));
+                    assert_eq!(app.explained_row.as_ref().unwrap().prediction.chances[0].0, e.y_pred[i], "{what}");
+                }
+                send(&mut app, Message::ShowErrors(true));
+                let last = *app.model_out().unwrap().learned.last().unwrap();
+                send(&mut app, Message::PickWeightClass(last));
+                let _ = views::view(&app);
+                // une classe d'un autre modèle : on retombe sur une classe connue
+                send(&mut app, Message::PickWeightClass(99.0));
+                let _ = views::view(&app);
+
+                let md = app.report_markdown().unwrap();
+                assert!(md.contains("## Réponse par réponse") && md.contains("F1 moyen"), "{md}");
+                assert_eq!(md.contains("## Confusions"), labels.len() > charts::MATRIX_CLASSES, "{md}");
+                assert_eq!(md.contains("## Poids appris, par réponse"), kind == BlockType::LogisticRegression && labels.len() > 2, "{md}");
+                assert!(!md.contains("oui"), "{md}");
+                // un tableau dont les lignes n'ont pas le même nombre de cases est illisible
+                for table in md.split("\n\n").filter(|t| t.starts_with('|')) {
+                    let cells = |l: &str| l.replace("\\|", "").matches('|').count();
+                    let widths: Vec<usize> = table.lines().take_while(|l| l.starts_with('|')).map(cells).collect();
+                    assert!(widths.iter().all(|w| *w == widths[0]), "{table}");
+                }
+                for page in [Page::Donnees, Page::Essais, Page::Editeur] {
+                    app.page = page;
+                    let _ = views::view(&app);
+                }
+            }
+        }
+    }
+
+    /// Une app entraînée par le parcours guidé, `kind` à la place du modèle proposé.
+    fn trained(file: PathBuf, kind: BlockType) -> App {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(file));
+        send(&mut app, Message::SetTarget("y".into()));
+        send(&mut app, Message::GuideCategory(true));
+        send(&mut app, Message::BuildGuide(false));
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        let n = app.graph.node_mut(id).unwrap();
+        (n.kind, n.params) = (kind, graph::Params { lr: 0.5, epochs: 100, ..graph::Params::for_kind(kind) });
+        launch_sync(&mut app);
+        app
+    }
+
+    #[test]
+    fn the_sign_of_the_weights_is_explained_under_their_header() {
+        let app = trained(groups("forge_main_sign_two_names.csv", &["Paris", "Lyon"]), BlockType::LogisticRegression);
+        let md = app.report_markdown().unwrap();
+        let (header, sentence) = (md.find("## Poids appris (logit)").unwrap(), md.find("Un poids positif favorise « Paris »").unwrap());
+        assert!(header < sentence && md[header..sentence].lines().count() <= 3, "{md}");
+        assert!(md[sentence..].contains("| Variable | Poids |"), "{md}");
+    }
+
+    /// Ce que montre Forge Lab (réponse, probabilités, vote, trajet, fond du plan, courbes)
+    /// est la réponse du modèle du moteur, y compris à égalité et avec des classes éparses.
+    #[test]
+    fn what_forge_lab_shows_is_the_models_answer_even_on_a_tie() {
+        // trois lignes identiques par abscisse, 10, 3 et 7 : des égalités partout
+        let rows: String = (0..150).map(|i| format!("{},{},{}\n", i / 3, (i / 3) % 4, [10, 3, 7][i % 3])).collect();
+        let path = std::env::temp_dir().join("forge_main_ties_3_7_10.csv");
+        std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+        let yes_no: String = (0..120).map(|i| format!("{},{},{}\n", i / 2, (i / 2) % 4, i % 2)).collect();
+        let yes_no_path = std::env::temp_dir().join("forge_main_ties_0_1.csv");
+        std::fs::write(&yes_no_path, format!("a,b,y\n{yes_no}")).unwrap();
+        let cases = [(BlockType::LogisticRegression, 1), (BlockType::KNearestNeighbors, 2), (BlockType::KNearestNeighbors, 3), (BlockType::ClassificationTree, 1)];
+        for (file, multi) in [(&path, true), (&yes_no_path, false)] {
+            for (kind, k) in cases {
+                let what = format!("{} k = {k} {}", kind.title(), if multi { "3/7/10" } else { "0/1" });
+                let mut app = App::init();
+                send(&mut app, Message::FileDropped(file.clone()));
+                send(&mut app, Message::SetTarget("y".into()));
+                send(&mut app, Message::GuideCategory(true));
+                send(&mut app, Message::BuildGuide(false));
+                let id = app.graph.first(BlockType::is_model).unwrap();
+                let n = app.graph.node_mut(id).unwrap();
+                (n.kind, n.params) = (kind, graph::Params { lr: 0.5, epochs: 50, k, ..graph::Params::for_kind(kind) });
+                launch_sync(&mut app);
+                app.page = Page::Resultats;
+                let (m, e) = (app.model_out().unwrap().clone(), app.eval_out().unwrap().clone());
+                let engine = m.file.as_ref().unwrap().build().unwrap();
+                let mut ties = 0;
+                for (i, x) in e.x_test.iter().enumerate() {
+                    send(&mut app, Message::ExplainRow(i));
+                    let _ = views::view(&app);
+                    let p = app.explained_row.as_ref().unwrap().prediction.clone();
+                    let raw = [m.unscaled(x)];
+                    let (answer, proba) = (engine.predict(&raw).unwrap()[0], engine.predict_class_proba(&raw).unwrap().unwrap().remove(0));
+                    assert_eq!((p.chances[0].0, e.y_pred[i]), (answer, answer), "{what} ligne {i} {:?}", p.chances);
+                    // 0 / 1 : la probabilité du « oui », comme avant
+                    let value = if multi { answer } else { proba[1] };
+                    assert_eq!(p.value, value, "{what}");
+                    for (class, share) in &p.chances {
+                        assert_eq!(*share, proba[m.learned.iter().position(|c| c == class).unwrap()], "{what}");
+                    }
+                    ties += usize::from(p.chances[1].1 == p.chances[0].1);
+                    match p.why.unwrap() {
+                        runner::Why::Votes(v) => {
+                            assert_eq!(v.chances, p.chances, "{what}");
+                            assert_eq!(v.voters.iter().filter(|v| v.class == answer).count() as f32 / k as f32, p.chances[0].1, "{what}");
+                        }
+                        runner::Why::Path(t) => assert_eq!(t.shares, p.chances, "{what}"),
+                        runner::Why::Lean(l) => assert_eq!((l.class, &l.chances), (answer, &p.chances), "{what}"),
+                        runner::Why::Push(push) => assert_eq!(push.total() > 0.0, answer == 1.0, "{what}"),
+                        runner::Why::Sum(_) => panic!("{what}"),
+                    }
+                    // le fond du plan des voisins
+                    if let Some(n) = &m.neighbors {
+                        let b = &n.ballots(std::slice::from_ref(x)).unwrap()[0];
+                        assert_eq!(n.classes()[b.leader()], answer, "{what}");
+                    }
+                }
+                // un vote de 3 voisins entre deux classes ne peut pas être à égalité
+                assert!(kind == BlockType::LogisticRegression || (!multi && k == 3) || ties > 0, "{what} : aucune égalité");
+                let runner::Metrics::Classification { accuracy, .. } = e.metrics else { panic!() };
+                for (curve, at) in [(&e.k_curve, k), (&e.depth_curve, m.tree.as_ref().map_or(1, |t| t.depth()))] {
+                    if let Some(c) = curve {
+                        assert!((c.test[at - 1] - accuracy).abs() < 1e-6 && (c.train[at - 1] - m.train_score).abs() < 1e-6, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_choice_between_a_category_and_a_number_is_kept_for_its_column_only() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(groups("forge_main_guide_choice.csv", &["3", "7", "10"])));
+        send(&mut app, Message::SetTarget("y".into()));
+        let kind = |app: &App| app.guide_plan().unwrap().unwrap().kind;
+        assert_eq!(kind(&app), BlockType::LogisticRegression);
+        send(&mut app, Message::GuideCategory(false));
+        assert_eq!(kind(&app), BlockType::MultipleRegression);
+        send(&mut app, Message::SetTarget("y".into()));
+        assert_eq!(kind(&app), BlockType::MultipleRegression);
+        send(&mut app, Message::SetTarget("b".into()));
+        assert!(app.guide_category.is_none() && kind(&app) == BlockType::LogisticRegression);
+        let _ = views::view(&app);
+    }
+
+    #[test]
+    fn a_new_file_forgets_the_choice_between_a_category_and_a_number() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(groups("forge_main_choice_a.csv", &["3", "7", "10"])));
+        send(&mut app, Message::SetTarget("y".into()));
+        send(&mut app, Message::GuideCategory(false));
+        let kind = |app: &App| app.guide_plan().unwrap().unwrap().kind;
+        assert_eq!(kind(&app), BlockType::MultipleRegression);
+        // une autre colonne « y », dans un autre fichier
+        send(&mut app, Message::FileDropped(groups("forge_main_choice_b.csv", &["2", "4", "8"])));
+        assert_eq!(app.guide_category, None);
+        send(&mut app, Message::SetTarget("y".into()));
+        assert_eq!(kind(&app), BlockType::LogisticRegression);
+        // le même fichier, déposé à nouveau : un nouveau départ aussi
+        send(&mut app, Message::GuideCategory(false));
+        send(&mut app, Message::FileDropped(groups("forge_main_choice_b.csv", &["2", "4", "8"])));
+        assert_eq!(app.guide_category, None);
+    }
+
+    #[test]
+    fn a_text_target_survives_reloading_its_file() {
+        let path = text_csv("forge_main_text_target.csv");
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(path.clone().into()));
+        send(&mut app, Message::SetTarget("ville".into()));
+        send(&mut app, Message::BuildGuide(false));
+        assert_eq!(app.target_name().as_deref(), Some("ville"));
+        send(&mut app, Message::FileDropped(path.into()));
+        assert_eq!(app.target_name().as_deref(), Some("ville"));
+        assert!(app.issues().is_empty(), "{:?}", app.issues());
     }
 
     #[test]
@@ -2623,6 +2994,7 @@ mod tests {
             epochs: 0,
             metrics: None,
             validation: None,
+            measure: String::new(),
         }];
         let (tx, mut rx) = mpsc::unbounded();
         runner::run(app.graph.clone(), Arc::default(), tx);

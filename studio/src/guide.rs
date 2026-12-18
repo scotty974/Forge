@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use iced::Point;
+use ml::metrics::classification::labels::{MAX_CLASSES, distinct_classes};
 use ml::pipelines::block::{DATASET, MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
 use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
@@ -13,12 +14,32 @@ use crate::{DataInfo, fmt};
 /// En dessous, les 20 % de vérification ne veulent plus rien dire.
 const MIN_ROWS: usize = 10;
 
+/// Une colonne de nombres entiers avec au plus ce nombre de valeurs ressemble à des catégories
+/// (une note, une gamme) : on propose de prédire une catégorie.
+const FEW_VALUES: usize = 8;
+
+/// Au-delà, des nombres entiers sont une quantité : le choix n'est plus proposé.
+const MAYBE_CATEGORIES: usize = 20;
+
+/// Ce que contient la colonne à prédire, qui décide du modèle.
+#[derive(Debug, Clone, PartialEq)]
+enum Answer {
+    YesNo,
+    Number,
+    /// Des textes : le nombre de textes différents.
+    Texts(usize),
+    /// Des nombres entiers qui reviennent souvent, du plus petit au plus grand. Catégorie ou
+    /// quantité : seul l'utilisateur le sait, on propose et il peut changer.
+    Few(Vec<f32>),
+}
+
 /// Le pipeline proposé pour une colonne à prédire.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub target: String,
-    /// Le modèle : oui / non si la cible ne contient que des 0 et des 1.
+    /// Le modèle : une catégorie pour des 0 et des 1, des textes ou quelques nombres entiers.
     pub kind: BlockType,
+    answer: Answer,
     /// Cases vides à compléter dans les colonnes numériques utilisées.
     pub empty_cells: usize,
     /// Colonnes de texte à transformer en colonnes 0 / 1.
@@ -41,25 +62,62 @@ fn step(choices: &[f32], limit: f32) -> f32 {
     choices.iter().copied().find(|s| *s <= limit).unwrap_or(choices[choices.len() - 1])
 }
 
+/// Ce que contient la colonne à prédire, ou pourquoi elle ne peut pas l'être.
+fn read_answer(d: &DataInfo, target: &str) -> Result<Answer, String> {
+    let data = &d.dataset;
+    let no_empty = |empty: usize| {
+        let s = if empty > 1 { "s" } else { "" };
+        match empty {
+            0 => Ok(()),
+            _ => Err(format!(
+                "« {target} » a {} case{s} vide{s} : complétez le fichier ou retirez ces lignes, le modèle ne peut pas apprendre sans la réponse.",
+                fmt::int(empty)
+            )),
+        }
+    };
+    if let Ok(text) = data.text_column(target) {
+        no_empty(text.values().iter().filter(|v| v.trim().is_empty()).count())?;
+        return match distinct_categories(text).len() {
+            0 | 1 => Err(format!("« {target} » a le même texte sur toutes les lignes : il n'y a rien à prédire.")),
+            n if n == data.n_row() => Err(format!("« {target} » a un texte différent sur chaque ligne : le modèle ne peut rien en apprendre.")),
+            n if n > MAX_CLASSES => Err(format!(
+                "« {target} » contient {} textes différents : Forge Lab en prédit {MAX_CLASSES} au plus. Regroupez-les ou choisissez une autre colonne.",
+                fmt::int(n)
+            )),
+            n => Ok(Answer::Texts(n)),
+        };
+    }
+    let y = data.column(target).map_err(|_| format!("La colonne « {target} » n'est pas dans ce fichier."))?;
+    let (empty, lo, hi) = summary(&y);
+    no_empty(empty)?;
+    if lo == hi {
+        return Err(format!("« {target} » a la même valeur sur toutes les lignes : il n'y a rien à prédire."));
+    }
+    if y.iter().all(|v| *v == 0.0 || *v == 1.0) {
+        return Ok(Answer::YesNo);
+    }
+    // des décimales ou trop de valeurs : le moteur refuse d'en faire des catégories
+    Ok(match distinct_classes("Studio::guide", &y) {
+        Ok(values) if values.len() <= MAYBE_CATEGORIES && values.len() < data.n_row() => Answer::Few(values),
+        _ => Answer::Number,
+    })
+}
+
 /// Déduit le pipeline, ou explique pourquoi cette colonne ne peut pas être prédite.
+#[cfg(test)]
 pub fn plan(d: &DataInfo, excluded: &[String], target: &str) -> Result<Plan, String> {
+    plan_as(d, excluded, target, None)
+}
+
+/// Déduit le pipeline, ou explique pourquoi cette colonne ne peut pas être prédite.
+/// `category` : le choix de l'utilisateur quand la colonne peut être une catégorie ou un
+/// nombre ; ignoré sinon.
+pub fn plan_as(d: &DataInfo, excluded: &[String], target: &str, category: Option<bool>) -> Result<Plan, String> {
     let data = &d.dataset;
     if data.n_row() < MIN_ROWS {
         return Err(format!("Il faut au moins {MIN_ROWS} lignes pour entraîner et vérifier un modèle : ce fichier en a {}.", data.n_row()));
     }
-    let y = data.column(target).map_err(|_| format!("La colonne « {target} » n'est pas une colonne de nombres de ce fichier."))?;
-    let (empty, lo, hi) = summary(&y);
-    if empty > 0 {
-        let s = if empty > 1 { "s" } else { "" };
-        return Err(format!(
-            "« {target} » a {} case{s} vide{s} : complétez le fichier ou retirez ces lignes, le modèle ne peut pas apprendre sans la réponse.",
-            fmt::int(empty)
-        ));
-    }
-    if lo == hi {
-        return Err(format!("« {target} » a la même valeur sur toutes les lignes : il n'y a rien à prédire."));
-    }
-    let yes_no = y.iter().all(|v| *v == 0.0 || *v == 1.0);
+    let answer = read_answer(d, target)?;
 
     let used = |name: &str| name != target && !excluded.iter().any(|e| e == name);
     let (mut width, mut empty_cells) = (0, 0);
@@ -91,11 +149,33 @@ pub fn plan(d: &DataInfo, excluded: &[String], target: &str) -> Result<Plan, Str
     if width == 0 {
         return Err("Cochez au moins une colonne utilisable pour prédire.".into());
     }
-    let kind = if yes_no { BlockType::LogisticRegression } else { BlockType::MultipleRegression };
-    Ok(Plan { target: target.into(), kind, empty_cells, texts, ignored, width })
+    let classify = match &answer {
+        Answer::YesNo | Answer::Texts(_) => true,
+        Answer::Number => false,
+        Answer::Few(values) => category.unwrap_or(values.len() <= FEW_VALUES),
+    };
+    let kind = if classify { BlockType::LogisticRegression } else { BlockType::MultipleRegression };
+    Ok(Plan { target: target.into(), kind, answer, empty_cells, texts, ignored, width })
 }
 
 impl Plan {
+    /// La question à poser à l'utilisateur, si la colonne peut être une catégorie ou un
+    /// nombre. Le choix en cours se lit dans `kind`.
+    pub fn question(&self) -> Option<String> {
+        let Answer::Few(values) = &self.answer else { return None };
+        let (last, first) = values.split_last()?;
+        let list = if values.len() <= FEW_VALUES {
+            let first: Vec<String> = first.iter().map(|v| fmt::num(*v, 0)).collect();
+            format!("{} et {}", first.join(", "), fmt::num(*last, 0))
+        } else {
+            format!("{} nombres entiers de {} à {}", values.len(), fmt::num(values[0], 0), fmt::num(*last, 0))
+        };
+        Some(format!(
+            "« {} » ne contient que {list}. Catégorie : le modèle choisit l'une de ces valeurs. Nombre : il peut répondre entre deux, et sait que les valeurs proches se ressemblent.",
+            self.target
+        ))
+    }
+
     /// Ce qui va être fait, dans l'ordre des blocs, en mots simples.
     pub fn steps(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -111,11 +191,13 @@ impl Plan {
         out.push("Mettre toutes les colonnes à la même échelle.".into());
         out.push("Garder 20 % des lignes de côté pour vérifier le modèle.".into());
         let model = self.kind.title().to_lowercase();
-        out.push(if self.kind.is_classifier() {
-            format!("Entraîner une {model}, car « {} » vaut 0 ou 1 : non ou oui.", self.target)
-        } else {
-            format!("Entraîner une {model}, car « {} » est un nombre.", self.target)
-        });
+        let why = match &self.answer {
+            Answer::YesNo => "vaut 0 ou 1 : non ou oui".into(),
+            Answer::Texts(n) => format!("contient {n} réponses possibles, écrites en texte"),
+            Answer::Few(values) if self.kind.is_classifier() => format!("n'a que {} valeurs : chacune devient une réponse possible", values.len()),
+            Answer::Few(_) | Answer::Number => "est un nombre".into(),
+        };
+        out.push(format!("Entraîner une {model}, car « {} » {why}.", self.target));
         out
     }
 
@@ -139,7 +221,13 @@ impl Plan {
 
         let n = self.width as f32;
         let lr = if self.kind.is_classifier() {
-            step(&[0.1, 0.05, 0.01, 0.005], 4.0 / n)
+            // au-delà de deux réponses, la pente peut être deux fois plus forte
+            let two = match &self.answer {
+                Answer::Texts(classes) => *classes == 2,
+                Answer::Few(values) => values.len() == 2,
+                Answer::YesNo | Answer::Number => true,
+            };
+            step(&[0.1, 0.05, 0.01, 0.005], if two { 4.0 } else { 2.0 } / n)
         } else {
             step(&[0.05, 0.01, 0.005, 0.001], 0.5 / n)
         };
@@ -257,6 +345,43 @@ mod tests {
         // ni texte ni case vide : pas de bloc inutile
         assert_eq!(g.nodes.len(), 6);
         assert!(matches!(m, Metrics::Classification { accuracy, .. } if accuracy > 0.8), "{m:?}");
+        assert_eq!(plan(&d, &[], "achat").unwrap().question(), None);
+    }
+
+    #[test]
+    fn a_text_column_is_predicted_as_a_category() {
+        let line = |i: usize| format!("{},{},{}", i % 30, i % 7, ["Lyon", "Paris", "Nice"][(i % 30) / 10]);
+        let d = info("forge_guide_text.csv", &rows("a,b,ville", 120, line));
+        let p = plan(&d, &[], "ville").unwrap();
+        // la cible n'est pas une colonne à transformer
+        assert!(p.kind == BlockType::LogisticRegression && p.texts.is_empty() && p.question().is_none(), "{p:?}");
+        assert!(p.steps().last().unwrap().contains("« ville » contient 3 réponses possibles"), "{:?}", p.steps());
+        // un texte n'est jamais un nombre, même si on le demande
+        assert_eq!(plan_as(&d, &[], "ville", Some(false)).unwrap().kind, BlockType::LogisticRegression);
+        let (_, m) = train(&d, "ville");
+        assert!(matches!(m, Metrics::Classification { accuracy, averaged: true, .. } if accuracy > 0.8), "{m:?}");
+    }
+
+    #[test]
+    fn a_few_whole_values_are_a_category_unless_the_user_says_otherwise() {
+        // « note » : 3, 7 et 10 ; « pieces » : 12 valeurs ; « prix » : des décimales
+        let line = |i: usize| format!("{},{},{},{}", i % 30, [3, 7, 10][(i % 30) / 10], i % 12, i as f32 * 0.5 + 0.25);
+        let d = info("forge_guide_few.csv", &rows("a,note,pieces,prix", 120, line));
+        let p = plan(&d, &[], "note").unwrap();
+        assert_eq!(p.kind, BlockType::LogisticRegression);
+        assert!(p.question().unwrap().contains("ne contient que 3, 7 et 10."), "{:?}", p.question());
+        let number = plan_as(&d, &[], "note", Some(false)).unwrap();
+        assert!(number.kind == BlockType::MultipleRegression && number.question().is_some());
+        assert!(number.steps().last().unwrap().contains("est un nombre"));
+
+        let p = plan(&d, &[], "pieces").unwrap();
+        assert!(p.kind == BlockType::MultipleRegression && p.question().unwrap().contains("12 nombres entiers de 0 à 11"), "{p:?}");
+        assert_eq!(plan_as(&d, &[], "pieces", Some(true)).unwrap().kind, BlockType::LogisticRegression);
+
+        let p = plan_as(&d, &[], "prix", Some(true)).unwrap();
+        assert!(p.kind == BlockType::MultipleRegression && p.question().is_none(), "{p:?}");
+        let (_, m) = train(&d, "note");
+        assert!(matches!(m, Metrics::Classification { accuracy, .. } if accuracy > 0.8), "{m:?}");
     }
 
     #[test]
@@ -287,14 +412,24 @@ mod tests {
 
     #[test]
     fn a_target_that_cannot_be_learned_is_explained() {
-        let line = |i: usize| format!("{i},{},5,{}", if i == 3 { String::new() } else { i.to_string() }, ["Paris", "Lyon"][i % 2]);
-        let d = info("forge_guide_refused.csv", &rows("a,trou,fixe,ville", 20, line));
-        for (target, part) in [("trou", "1 case vide "), ("fixe", "même valeur"), ("ville", "colonne de nombres")] {
+        let line = |i: usize| format!("{i},{},5,{}", if i == 3 { String::new() } else { i.to_string() }, ["Paris", "", "Lyon"][i % 3]) + &format!(",France,client{i}");
+        let d = info("forge_guide_refused.csv", &rows("a,trou,fixe,ville,pays,nom", 20, line));
+        for (target, part) in [
+            ("trou", "1 case vide "),
+            ("fixe", "même valeur"),
+            ("ville", "7 cases vides "),
+            ("pays", "même texte"),
+            ("nom", "texte différent sur chaque ligne"),
+            ("absente", "pas dans ce fichier"),
+        ] {
             let e = plan(&d, &[], target).unwrap_err();
             assert!(e.contains(part), "{e}");
         }
-        let all: Vec<String> = ["trou", "fixe", "ville"].map(String::from).into();
+        let all: Vec<String> = ["trou", "fixe", "ville", "pays", "nom"].map(String::from).into();
         assert!(plan(&d, &all, "a").unwrap_err().contains("Cochez"));
+        let many = info("forge_guide_many.csv", &rows("a,code", 300, |i| format!("{i},c{}", i % 150)));
+        let e = plan(&many, &[], "code").unwrap_err();
+        assert!(e.contains("150 textes différents"), "{e}");
         let small = info("forge_guide_small.csv", "a,y\n1,2\n2,3\n");
         assert!(plan(&small, &[], "y").unwrap_err().contains("10 lignes"));
     }

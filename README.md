@@ -59,15 +59,15 @@ machine learning?**
 | Module | What's inside |
 |---|---|
 | 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
-| 🎯 **`classification`** | Binary classifiers on 0/1 targets: `LogisticRegression` (sigmoid + gradient descent on log loss, early stopping, loss history, 0.5 threshold) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
-| 🌳 **`tree`** | `DecisionTree` (CART) for regression or a 0/1 target: maximum depth, minimum rows to split, class probabilities, and the path a row follows from the root to its leaf |
-| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) · `ModelFile` saves a trained model with its preprocessing as JSON and loads it back to predict |
+| 🎯 **`classification`** | Two classes or more: `LogisticRegression` (gradient descent on log loss, early stopping, loss history; sigmoid with a 0.5 threshold for a 0/1 target, softmax otherwise) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
+| 🌳 **`tree`** | `DecisionTree` (CART) for regression or classification (two classes or more): maximum depth, minimum rows to split, class probabilities, and the path a row follows from the root to its leaf |
+| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `classes` / `predict_class_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) · `ModelFile` saves a trained model with its preprocessing as JSON and loads it back to predict |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
-| 🧪 **`preprocessing`** | `StandardScaler` (z-score) · `Imputer` (mean or median) · `OneHotEncoder` · `Prepared` (a model bundled with its preprocessing, refitted on each fold's training rows) |
-| 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target` · per-column statistics with `describe` |
+| 🧪 **`preprocessing`** | `StandardScaler` (z-score) · `Imputer` (mean or median) · `OneHotEncoder` · `LabelEncoder` (text target to class numbers, and back) · `Prepared` (a model bundled with its preprocessing, refitted on each fold's training rows) |
+| 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target`, or `select_labels` and `split_labels` for a text target · per-column statistics with `describe` |
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
-| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · Euclidean distance |
+| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · N × N confusion matrix with per-class and macro-averaged scores · Euclidean distance |
 | 📊 **`plot`** | Loss curve (log scale) and *true vs predicted* scatter plot, rendered with `plotters` |
 | ⏱️ **`bench`** | Per-phase timing, a tracking global allocator for heap peaks, RSS sampling, JSON export |
 | 🚨 **`error`** | A single `ForgeError` enum: no panics, every failure comes back as a `Result` |
@@ -86,7 +86,7 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | Page | What it does |
 |---|---|
 | 🧩 **Pipeline** | Infinite canvas with pan, zoom, fit-to-view and a minimap. Each block header has the colour of its family, and each wire the colour of the data it carries (dataset, features, target, model). A searchable block library on the left, and an inspector on the right for the selected block's settings. |
-| 📊 **Résultats** | The test metrics first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1, a confusion matrix, and the ROC curve with its AUC. For a decision tree you get the drawing and the score by depth. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint) and a prediction form. |
+| 📊 **Résultats** | The test metrics first, then the details. Regression shows R², MAE and RMSE, a *true vs predicted* plot and per-feature weights. Classification shows accuracy, precision, recall, F1 and a confusion matrix, plus the ROC curve with its AUC when there are two classes. Beyond a 0/1 target, every class keeps its own name, colour and marker shape, with its precision, recall and F1; past 10 classes, the matrix becomes a list of the most frequent confusions. For a decision tree you get the drawing and the score by depth. For kNN you also get a 2D view of the classes on two columns you pick, and an accuracy-vs-*k* curve that suggests a better *k*. The page also includes the loss curve, train vs test scores (with an overfitting hint) and a prediction form. |
 | 🧪 **Essais** | Every run of the session in one table: hyperparameters, test scores and how training ended, with the best run of each metric highlighted. |
 | 📂 **Données** | Preview of the loaded CSV: detected separator, per-column statistics (min, max, mean, std) and histograms. Pick the target and choose which features to use. |
 
@@ -100,12 +100,15 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 | **Normaliser** (standard scaler) | Preparation | `x_train`, `x_test` → scaled `x_train`, `x_test` |
 | **Régression simple** | Model | `x`, `y` → `model` |
 | **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping) |
-| **Régression logistique** | Model | `x`, `y` → `model` (0/1 target; learning rate, epochs, optional early stopping) |
-| **Plus proches voisins** | Model | `x`, `y` → `model` (0/1 target; number of neighbours *k*) |
-| **Arbre numérique** / **Arbre oui / non** (decision tree) | Model | `x`, `y` → `model` (a number / a 0/1 target; maximum depth or no limit, minimum rows to split) |
+| **Régression logistique** | Model | `x`, `y` → `model` (category target; learning rate, epochs, optional early stopping) |
+| **Plus proches voisins** | Model | `x`, `y` → `model` (category target; number of neighbours *k*) |
+| **Arbre numérique** / **Arbre de catégories** (decision tree) | Model | `x`, `y` → `model` (a number / a category target; maximum depth or no limit, minimum rows to split) |
 | **Optimiser les paramètres** (grid search) | Model | `x`, `y` → `model`, `search` (model to tune, values to try, folds, split, metric) |
 | **Validation croisée** (cross-validation) | Result | `x`, `y` → `validation` (one model with fixed settings, scored fold by fold; no model output) |
 | **Évaluer** | Result | `model`, `x`, `y` → `report` |
+
+A category target is a 0/1 column, a text column, or a column of whole numbers, with up to 100
+different values.
 
 Ports are read straight from the engine, so the GUI and the library can't drift apart. Wires are
 colour-coded by type. While you drag a link, inputs of the wrong type are greyed out, and links
@@ -141,7 +144,9 @@ The split is stratified for classifiers and plain k-fold for regression, unless 
    a file onto the window.
 2. Click the column you want to predict. Forge Lab lists what it will do: encode text, fill empty
    cells, scale, keep 20 % of the rows for checking, and train a multiple regression for a number or a
-   logistic regression for a 0/1 column. Columns that can't help (empty, constant, or with too many
+   logistic regression for a 0/1 column, a text column, or a whole-number column with at most 8
+   different values. Whole numbers can be either (a rating, a number of rooms), so up to 20 different
+   values Forge Lab asks and lets you switch. Columns that can't help (empty, constant, or with too many
    different texts) are set aside and named.
 3. **Construire et entraîner** adds the blocks, wires them and trains the model. Every block can then
    be changed, moved or replaced.
@@ -210,8 +215,8 @@ curl http://127.0.0.1:8080/predict -d '{"surface_m2": 70, "chambres": 3, "distan
 
 | Route | Answer |
 |---|---|
-| `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a classifier |
-| `GET /model` | the model, its target and the columns to send, with the known values of text columns |
+| `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a 0/1 classifier. With more classes, or a text target: the class (its name for a text target) and `probabilities`, one per class |
+| `GET /model` | the model, its target and the columns to send, with the known values of text columns, and the `classes` when there are more than two or they have names |
 | `GET /health` | `{"status":"ok"}` while the server runs |
 
 - Send the columns of the original CSV: encoding, filling and scaling are applied by the server. Extra
@@ -355,7 +360,9 @@ match outputs[&(eval, REPORT.to_string())].as_report()? {
 
 Use `execute(&p)` when you don't need the events. To train a classifier instead, swap the model
 block for `BlockKind::LogisticRegression { lr, epochs, tol }` or `BlockKind::KNearestNeighbors { k }`
-and point `SplitTarget` at a 0/1 column. A pipeline can hold several model blocks, each with its
+and point `SplitTarget` at a column of classes: whole numbers, or text. If other text columns go
+through `BlockKind::OneHotEncode { target }`, give it the name of a text target so that it isn't turned
+into features. A pipeline can hold several model blocks, each with its
 own `Evaluate` block, to compare them on the same split.
 
 ### As plain functions
@@ -421,7 +428,7 @@ for model in models.iter_mut() {
 }
 ```
 
-Classifiers work the same way on a 0/1 target. `evaluate` reads `model.task()` and returns
+Classifiers work the same way on a target of whole numbers. `evaluate` reads `model.task()` and returns
 classification metrics:
 
 ```rust
@@ -441,6 +448,67 @@ for model in models.iter_mut() {
     }
 }
 ```
+
+#### More than two classes
+
+When the training labels are anything other than 0 and 1 (`1, 2, 3`, or `3` to `8`), the same models
+learn one class per distinct label. Labels don't have to start at 0 or follow each other, and ties go to
+the smallest one. A target with more than 100 distinct values is refused: it looks like a number to predict.
+
+```rust
+use ml::{
+    input_treat::loader::load_csv,
+    model::{evaluate::{EvaluationReport, evaluate_with_names}, model::{Model, Task}, persist::ModelFile},
+    tree::decision_tree::DecisionTree,
+};
+
+let dataset = load_csv("iris.csv")?;
+let features = ["petal_length", "petal_width"];
+// the target may also be a text column: class `i` is then called `names[i]`
+let (x, y, names) = dataset.select_labels(&features, "species")?;
+let mut model = DecisionTree::new(Task::Classification);
+model.fit(&x, &y)?;
+
+let classes = model.classes();                        // [0.0, 1.0, 2.0]
+let shares = model.predict_class_proba(&x)?;          // one probability per class, for each row
+let report = evaluate_with_names(&model, &x, &y, &names)?;
+if let EvaluationReport::Classification { f1, matrix, .. } = &report {
+    println!("macro F1 {f1:.3}");
+    for c in matrix.per_class() {
+        // a numeric target has no names: show the number
+        let name = report.class_name(c.class).map_or(c.class.to_string(), str::to_string);
+        println!("{name} : recall {:.3}", c.recall);
+    }
+}
+let columns = features.map(String::from).to_vec();
+ModelFile::new(&model, columns)?.with_class_names(&names).save("model.json")?;
+```
+
+**Test rows in a separate file.** `select_labels` numbers the labels it finds in one file, so calling it
+on a test file that lacks a class would shift the numbers. Pass the training names instead:
+
+```rust
+let file = ModelFile::load("model.json")?;            // or keep `names` from the training file
+let test = load_csv("iris_test.csv")?;
+let (x_test, y_test) = test.select_labels_with(&features, "species", &file.class_names)?;
+let report = evaluate_with_names(&file.build()?, &x_test, &y_test, &file.class_names)?;
+```
+
+A label the model never learned is an error that names it. `split_labels` and `split_labels_with` do the
+same with every other numeric column as features, in file order. In a pipeline, the `Evaluate` block
+matches the names by itself.
+
+- Precision, recall and F1 are those of class 1 for a numeric 0/1 target, and the plain mean over the
+  classes (macro average) otherwise. This includes a target with exactly two class names, in
+  `evaluate_with_names`, cross-validation and grid search alike: neither name is "class 1" just
+  because it comes second alphabetically. Two named classes still get a ROC curve; there is none
+  beyond two classes.
+- `predict_proba` is the probability of class 1, so it is `None` for other classes.
+- A model with more than two classes, or with class names, is saved as a version 2 file, which older
+  versions of Forge refuse. Other models are still saved as version 1.
+
+Forge Lab, `forge run` and `forge serve` use the same models. A 0/1 column still reads as *oui / non* in
+Forge Lab; any other target shows its class names or numbers everywhere, in the explanations too.
 
 ### Save a model and load it back
 
@@ -540,7 +608,7 @@ Forge/
 │       ├── main.rs           demo: real estate pipeline built from blocks
 │       ├── linear/           simple & multiple linear regression
 │       ├── classification/   logistic regression, k-nearest neighbors
-│       ├── tree/             decision tree (regression & binary)
+│       ├── tree/             decision tree (regression & classification)
 │       ├── model/            Model trait, callbacks, evaluation
 │       ├── pipelines/        blocks, values, graph, validation, executor
 │       ├── model_selection/  k-fold, cross-validation, grid search, scoring
@@ -606,8 +674,14 @@ cd studio
 FORGE_SHOTS=../result/shots cargo run
 ```
 
-It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n*
-(`20` replays only grid search and cross-validation).
+To walk through your own file instead (guided start, results, prediction, explanation), also set
+`FORGE_SHOTS_CSV=<file>`, `FORGE_SHOTS_TARGET=<column>` and `FORGE_SHOTS_MODEL=<block key>`, such as
+`classification_tree`.
+
+Without them, it needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n*
+(`20` replays only grid search and cross-validation), and `FORGE_SHOTS_SIZE=800x700` to check a
+narrow window instead of the usual 1440 × 900. A narrow window makes the results page much longer:
+`FORGE_SHOTS_PAGES=<n>` (up to 8) adds *n* more captures of it before the bottom of the page.
 
 </details>
 
@@ -631,7 +705,8 @@ It needs `data/immobilier.csv`. Set `FORGE_SHOTS_FROM=<n>` to start from step *n
 - [x] Save a trained model with its preprocessing, and load it back from the library
 - [x] Train a `.forge` pipeline from the command line, and serve predictions over HTTP
 - [ ] Open an exported model in Forge Lab
-- [ ] Multi-class classification
+- [x] Multi-class classification in the library and the HTTP server, with numeric or text classes
+- [x] Multi-class classification in Forge Lab
 - [ ] Regularization (Ridge / Lasso)
 - [ ] k-Means clustering
 - [x] Decision trees

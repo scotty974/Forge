@@ -1,6 +1,11 @@
 //! Captures d'écran scriptées, pour vérifier l'interface sans la piloter à la main.
 //! Uniquement en build debug : `FORGE_SHOTS=<dossier> cargo run`.
+//! `FORGE_SHOTS_CSV=<fichier>`, `FORGE_SHOTS_TARGET=<colonne>` et `FORGE_SHOTS_MODEL=<bloc>` :
+//! parcours guidé, résultats, prédiction et explication sur ce fichier, avec ce modèle.
+//! Avec `FORGE_SHOTS_FOLDS=1`, une recherche des réglages de ce modèle et une validation croisée.
 //! `FORGE_SHOTS_FROM=20` : seulement « Optimiser les paramètres » et « Validation croisée ».
+//! `FORGE_SHOTS_SIZE=800x700` : une fenêtre de cette taille au lieu de 1440 × 900.
+//! `FORGE_SHOTS_PAGES=4` : 4 pages de résultats de plus avant le bas de la page (au plus 8).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,7 +13,7 @@ use std::time::Duration;
 use iced::{Point, Task, window};
 use ml::pipelines::block::{X, X_TRAIN, Y, Y_TRAIN};
 
-use crate::graph::{BlockType, Params};
+use crate::graph::{BlockType, Params, Preset, ScoreChoice, SearchModel};
 use crate::{App, Message, Page};
 
 #[derive(Debug, Clone)]
@@ -30,6 +35,14 @@ pub fn dir() -> Option<PathBuf> {
     std::env::var_os("FORGE_SHOTS").map(PathBuf::from)
 }
 
+/// Taille de la fenêtre : 1440 × 900, ou `FORGE_SHOTS_SIZE=800x700` pendant des captures
+/// (pour voir une fenêtre étroite).
+pub fn window_size() -> iced::Size {
+    let asked = std::env::var("FORGE_SHOTS_SIZE").ok().filter(|_| cfg!(debug_assertions) && dir().is_some());
+    let parsed = asked.as_deref().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    parsed.map_or(iced::Size::new(1440.0, 900.0), |(w, h)| iced::Size::new(w, h))
+}
+
 impl App {
     pub fn shot(&mut self, shot: Shot) -> Task<Message> {
         match shot {
@@ -45,6 +58,9 @@ impl App {
     }
 
     fn shot_step(&mut self, i: usize) -> Task<Message> {
+        if let Some(csv) = std::env::var_os("FORGE_SHOTS_CSV") {
+            return self.shot_file(i, csv.into());
+        }
         let id = |k: BlockType| self.graph.first(|b| b == k);
         let (reg, eval, norm) = (id(BlockType::MultipleRegression), id(BlockType::Evaluate), id(BlockType::Normalisation));
         let load = id(BlockType::LoadCsv);
@@ -112,6 +128,11 @@ impl App {
             // repère pour le chronométrage externe du sélecteur
             println!("CHOOSE {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()));
         }
+        self.play(i, messages, name, wait)
+    }
+
+    /// Envoie les messages, attend, photographie si l'étape a un nom, et passe à la suivante.
+    fn play(&mut self, i: usize, messages: Vec<Message>, name: Option<&'static str>, wait: u64) -> Task<Message> {
         let mut tasks: Vec<Task<Message>> = messages.into_iter().map(|m| self.update(m)).collect();
         let sleep = Task::perform(async move { std::thread::sleep(Duration::from_millis(wait)) }, |_| ());
         tasks.push(match name {
@@ -122,6 +143,87 @@ impl App {
             None => sleep.map(move |_| Message::Shot(Shot::Step(i + 1))),
         });
         Task::batch(tasks)
+    }
+}
+
+/// Noms des pages de résultats en plus (voir `FORGE_SHOTS_PAGES`).
+const PAGES: [&str; 8] = ["6a1_page", "6a2_page", "6a3_page", "6a4_page", "6a5_page", "6a6_page", "6a7_page", "6a8_page"];
+
+impl App {
+    /// Un fichier, une colonne et un modèle au choix.
+    fn shot_file(&mut self, i: usize, csv: PathBuf) -> Task<Message> {
+        if i > 2 && self.is_running() {
+            return Task::perform(async { std::thread::sleep(Duration::from_millis(50)) }, move |_| Message::Shot(Shot::Step(i)));
+        }
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let model = self.graph.first(BlockType::is_model);
+        let scroll = |y: f32| {
+            iced::widget::operation::scroll_to(crate::views::PAGE, iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(y) })
+        };
+        let pages = var("FORGE_SHOTS_PAGES").parse().unwrap_or(0_usize).min(PAGES.len());
+        let first_error = self.eval_out().and_then(|e| e.rows_to_show(true, 1).first().copied()).unwrap_or(0);
+        let mut offset = None;
+        let (messages, name, wait): (Vec<Message>, Option<&'static str>, u64) = match i {
+            0 => {
+                self.graph = Default::default();
+                (vec![Message::FileDropped(csv), Message::SetTarget(var("FORGE_SHOTS_TARGET"))], Some("1_guide"), 1500)
+            }
+            1 => (vec![Message::BuildGuide(false)], None, 300),
+            2 => {
+                let kind = BlockType::ALL.into_iter().find(|k| k.key() == var("FORGE_SHOTS_MODEL"));
+                if let (Some(kind), Some(n)) = (kind, model.and_then(|m| self.graph.node_mut(m))) {
+                    (n.kind, n.params) = (kind, if n.kind == kind { n.params.clone() } else { Params::for_kind(kind) });
+                    let search = SearchModel::ALL.into_iter().find(|s| s.kind() == kind);
+                    if let Some(search) = search.filter(|_| !var("FORGE_SHOTS_FOLDS").is_empty()) {
+                        n.kind = BlockType::GridSearch;
+                        n.params = Params { scoring: ScoreChoice::F1, ..Params::default() }.with_preset(search, Preset::Quick);
+                        let cv = self.graph.add(BlockType::CrossValidate, Point::new(900.0, 80.0));
+                        if let Some(n) = self.graph.node_mut(cv) {
+                            n.params.search_model = search;
+                        }
+                        if let Some(split) = self.graph.first(|k| k == BlockType::TrainTestSplit) {
+                            for (from, to) in [(X_TRAIN, X), (Y_TRAIN, Y)] {
+                                let _ = self.graph.connect(split, from, cv, to);
+                            }
+                        }
+                    }
+                }
+                (vec![Message::Select(None), Message::Launch], None, 100)
+            }
+            3 => (vec![Message::Select(model)], Some("2_bloc"), 700),
+            4 => (vec![Message::Nav(Page::Resultats), Message::Predict], Some("3_resultats"), 700),
+            // la page s'allonge d'abord : défiler avant s'arrêterait à l'ancienne fin
+            5 => (vec![Message::ExplainRow(first_error), Message::ToggleDetails], None, 300),
+            6 | 8 | 10 => {
+                offset = Some(620.0 * (i / 2 - 2) as f32);
+                (vec![], None, 300)
+            }
+            7 => (vec![], Some("4_resultats_suite"), 300),
+            9 => (vec![], Some("5_resultats_suite"), 300),
+            11 => (vec![], Some("6_resultats_suite"), 300),
+            // `FORGE_SHOTS_PAGES` pages de plus : une fenêtre étroite allonge beaucoup la page
+            i if i < 12 + 2 * pages => match (i - 12) % 2 {
+                0 => {
+                    offset = Some(620.0 * (3 + (i - 12) / 2) as f32);
+                    (vec![], None, 300)
+                }
+                _ => (vec![], Some(PAGES[(i - 12) / 2]), 300),
+            },
+            // le bas de la page (matrice, tableau par réponse), quelle que soit sa longueur
+            i if i == 12 + 2 * pages => {
+                offset = Some(f32::MAX);
+                (vec![], None, 300)
+            }
+            i if i == 13 + 2 * pages => (vec![], Some("6z_resultats_fin"), 300),
+            i if i == 14 + 2 * pages => (vec![Message::Nav(Page::Donnees)], Some("7_donnees"), 700),
+            i if i == 15 + 2 * pages => (vec![Message::Nav(Page::Essais)], Some("8_essais"), 700),
+            _ => return iced::exit(),
+        };
+        let play = self.play(i, messages, name, wait);
+        match offset {
+            Some(y) => Task::batch([scroll(y), play]),
+            None => play,
+        }
     }
 }
 

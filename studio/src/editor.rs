@@ -351,14 +351,6 @@ pub fn label_text(content: &str, position: Point, size: f32, color: Color) -> Te
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>().trim_end())
-    }
-}
-
 /// Le fil relie-t-il le bloc sélectionné ?
 fn touches_selected(app: &App, from: usize, to: usize) -> bool {
     app.selected.is_some_and(|s| s == from || s == to)
@@ -390,10 +382,10 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
                 let cols = d.dataset.n_cols() + d.dataset.text_columns().len();
                 format!("{} × {}", fmt::int(d.dataset.n_row()), cols.saturating_sub(excluded))
             });
-            vec![("fichier".into(), truncate(&name, 17)), ("taille".into(), size)]
+            vec![("fichier".into(), fmt::clip(&name, 17)), ("taille".into(), size)]
         }
         BlockType::SelectTarget => {
-            vec![("cible".into(), if p.target.is_empty() { "—".into() } else { truncate(&p.target, 16) })]
+            vec![("cible".into(), if p.target.is_empty() { "—".into() } else { fmt::clip(&p.target, 16) })]
         }
         BlockType::TrainTestSplit => vec![
             ("test size".into(), format!("{} %", (p.test_size * 100.0).round())),
@@ -473,7 +465,7 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
     let max_chars = if run == NodeRun::Pending { 9 } else { 16 };
     frame.fill_text(Text {
         font: style::BOLD,
-        ..label_text(&truncate(node.kind.title(), max_chars), p + Vector::new(39.0, 20.0), 14.0, on_band)
+        ..label_text(&fmt::clip(node.kind.title(), max_chars), p + Vector::new(39.0, 20.0), 14.0, on_band)
     });
     let right = p + Vector::new(NODE_W - 18.0, 20.0);
     match run {

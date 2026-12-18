@@ -15,13 +15,15 @@ use std::time::{Duration, Instant};
 use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
 use ml::{
-    classification::regression_logistic::LogisticRegression,
-    input_treat::{dataset::Dataset, loader::load_csv},
+    classification::{
+        knn::{Ballot, KNearestNeighbors, nearest},
+        regression_logistic::LogisticRegression,
+    },
+    input_treat::{dataset::{Dataset, TextColumn}, loader::load_csv},
     metrics::{
         classification::{
-            confusion_matrix::{BINARY_LABEL_EXPECTED, check_binary_labels},
-            labels::{CLASS_LABEL_EXPECTED, CLASS_LABEL_TOO_LARGE},
-            distance::euclidian_distance,
+            class_matrix::{ClassMatrix, ClassScore},
+            labels::{CLASS_LABEL_EXPECTED, CLASS_LABEL_TOO_LARGE, MAX_CLASSES, class_labels, distinct_classes, is_binary},
             roc::RocCurve,
         },
         error::r2::r2,
@@ -45,10 +47,11 @@ use ml::{
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
-    preprocessing::{imputer::Imputer, one_hot::OneHotEncoder, prepared::PrepStep, scaler::StandardScaler},
+    preprocessing::{imputer::Imputer, label::LabelEncoder, one_hot::{OneHotEncoder, distinct_categories}, prepared::PrepStep, scaler::StandardScaler},
     tree::decision_tree::{DecisionTree, Split},
 };
 
+use crate::classes::{Classes, averaged};
 use crate::graph::{BlockType, FoldPrep, Graph, Node, Params};
 
 /// Pause, arrêt de l'entraînement et annulation, partagés avec l'interface.
@@ -174,9 +177,24 @@ impl RunResult {
             "evaluation": self.eval_of(graph, id).map(|e| {
                 let mut v = match e.metrics {
                     Metrics::Regression { r2, mae, rmse } => serde_json::json!({ "r2": r2, "mae": mae, "rmse": rmse }),
-                    Metrics::Classification { accuracy, precision, recall, f1, auc } => serde_json::json!({
-                        "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1, "auc": auc,
-                    }),
+                    Metrics::Classification { accuracy, precision, recall, f1, auc, averaged } => {
+                        let mut v = serde_json::json!({
+                            "accuracy": accuracy, "precision": precision, "recall": recall, "f1": f1, "auc": auc,
+                        });
+                        if averaged {
+                            // précision, rappel et F1 ci-dessus : moyennes sur ces classes
+                            v["average"] = "macro".into();
+                            // comme `forge serve` : un nom en texte, un numéro en nombre
+                            let class = |c: f32| match e.classes.names().is_empty() {
+                                true => serde_json::json!(c as i64),
+                                false => serde_json::json!(e.classes.label(c)),
+                            };
+                            v["classes"] = e.scores().iter().map(|s| serde_json::json!({
+                                "class": class(s.class), "precision": s.precision, "recall": s.recall, "f1": s.f1, "n_test": s.support,
+                            })).collect();
+                        }
+                        v
+                    }
                 };
                 v["n_test"] = e.y_true.len().into();
                 v
@@ -214,14 +232,27 @@ pub struct ValidationOut {
     /// Ses réglages, en clair.
     pub settings: String,
     pub features: Vec<String>,
+    /// Les réponses possibles ; vide pour une régression.
+    pub classes: Classes,
     pub report: CrossValidationReport,
     pub duration: Duration,
 }
 
 impl ValidationOut {
+    /// Nom de la mesure : « Bonnes réponses », « F1 moyen »…
+    pub fn score_name(&self) -> String {
+        self.classes.scoring_label(self.report.scoring)
+    }
+
     /// « 86,2 % ± 1,3 »
     pub fn score(&self) -> String {
         score_pm(self.report.scoring, self.report.mean, self.report.std)
+    }
+
+    /// Titre de la part de la classe 1 dans chaque pli. `None` si le moteur ne la donne pas :
+    /// régression, ou autre chose qu'un oui / non (deux noms compris).
+    pub fn share_name(&self) -> Option<String> {
+        self.report.folds.iter().any(|f| f.positive_share.is_some()).then(|| "Part de 1".into())
     }
 
     /// La moyenne ne porte que sur une partie des plis prévus : ce qu'il faut en dire.
@@ -293,6 +324,11 @@ impl SearchOut {
             ranked.insert(0, best);
         }
         SearchOut { model, report, ranked }
+    }
+
+    /// Nom de la mesure qui départage les réglages.
+    pub fn score_name(&self) -> String {
+        self.model.classes.scoring_label(self.report.scoring)
     }
 
     /// Nombre d'entraînements de validation croisée prévus (combinaisons × plis).
@@ -455,8 +491,18 @@ pub struct ModelOut {
     pub features: Vec<String>,
     /// Poids dans l'espace d'entrée du modèle (normalisé si une normalisation précède).
     /// Pour un classifieur : poids du logit (avant la sigmoïde).
+    /// Vide pour une régression logistique à plus de deux classes : voir `class_weights`.
     pub weights: Vec<f32>,
     pub bias: f32,
+    /// Classifieurs : toutes les réponses de la cible, et comment les nommer.
+    pub classes: Classes,
+    /// Classifieurs : les classes que le modèle peut prédire, triées. Il en manque une si
+    /// aucune ligne d'apprentissage ne la portait. Toujours 0 et 1 pour deux classes 0 / 1.
+    pub learned: Vec<f32>,
+    /// Régression logistique à plus de deux classes (softmax) : les poids et le biais de
+    /// chaque classe de `learned`.
+    pub class_weights: Vec<Vec<f32>>,
+    pub class_biases: Vec<f32>,
     /// Moyenne et écart-type de chaque variable, si les données ont été normalisées.
     pub scaling: Option<(Vec<f32>, Vec<f32>)>,
     /// La ligne moyenne, dans l'espace d'entrée du modèle : point de départ des explications.
@@ -464,38 +510,30 @@ pub struct ModelOut {
     /// Score sur le train : R² pour une régression, accuracy pour une classification.
     pub train_score: f32,
     pub n_train: usize,
-    /// Plus proches voisins : les lignes mémorisées (pas de poids).
-    pub neighbors: Option<Neighbors>,
+    /// Plus proches voisins : le modèle du moteur, avec ses lignes mémorisées (pas de poids).
+    pub neighbors: Option<Arc<Neighbors>>,
     /// Arbre de décision : ses questions, dans l'espace d'entrée du modèle (pas de poids).
     pub tree: Option<DecisionTree>,
+    /// Classifieurs : le modèle entraîné du moteur, dans l'espace d'entrée du modèle. Ses
+    /// réponses et ses probabilités sont celles affichées : Forge Lab n'en refait pas le
+    /// calcul. `None` pour une régression, ou une régression logistique sans aucune epoch.
+    pub engine: Option<Engine>,
     /// Le modèle du moteur et toute sa préparation, prêts à enregistrer ; ou pourquoi
     /// ils ne peuvent pas l'être (l'entraînement, lui, est valable).
     pub file: Result<Arc<ModelFile>, String>,
 }
 
-/// Ce que mémorise un modèle des plus proches voisins.
-#[derive(Debug, Clone)]
-pub struct Neighbors {
-    pub k: usize,
-    /// Lignes d'apprentissage, dans l'espace d'entrée du modèle (normalisé si besoin).
-    pub x: Vec<Vec<f32>>,
-    pub y: Vec<f32>,
-}
+/// Les plus proches voisins du moteur : ses lignes mémorisées (`rows`, dans l'espace
+/// d'entrée du modèle), leur classe (`labels`) et le vote (`ballots`).
+pub type Neighbors = KNearestNeighbors;
 
-impl Neighbors {
-    /// Les k lignes les plus proches : leur numéro et leur distance, la plus proche d'abord.
-    fn nearest(&self, row: &[f32]) -> Vec<(usize, f32)> {
-        let mut d: Vec<(usize, f32)> = self.x.iter().map(|xi| euclidian_distance(row, xi)).enumerate().collect();
-        // tri stable, comme dans le moteur : à distance égale, la première ligne gagne
-        d.sort_by(|a, b| a.1.total_cmp(&b.1));
-        d.truncate(self.k.max(1));
-        d
-    }
+/// Un modèle entraîné du moteur, partagé entre l'exécution et l'affichage.
+#[derive(Clone)]
+pub struct Engine(pub Arc<dyn Model + Send + Sync>);
 
-    /// Part de « oui » parmi les k lignes les plus proches.
-    pub fn vote(&self, row: &[f32]) -> f32 {
-        let near = self.nearest(row);
-        near.iter().filter(|(i, _)| self.y[*i] >= 0.5).count() as f32 / near.len().max(1) as f32
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
     }
 }
 
@@ -504,22 +542,42 @@ impl Neighbors {
 pub enum Why {
     /// Régressions : une somme de contributions.
     Sum(Explanation),
-    /// Régression logistique : la même somme, mais avant la sigmoïde. Elle donne le sens
-    /// et la force relative de chaque colonne, pas des points de probabilité.
+    /// Régression logistique à deux classes : la même somme, mais avant la sigmoïde. Elle
+    /// donne le sens et la force relative de chaque colonne, pas des points de probabilité.
     Push(Explanation),
+    /// Régression logistique à plus de deux classes.
+    Lean(Lean),
     /// Plus proches voisins : les lignes qui ont voté, la plus proche d'abord.
-    Votes(Vec<Voter>),
+    Votes(Votes),
     /// Arbre de décision : les questions posées, de la racine à la feuille.
     Path(TreePath),
+}
+
+/// Ce qui a avantagé ou desservi la classe prédite, face à la moyenne des autres.
+///
+/// Un score softmax ne veut rien dire seul : ajouter la même chose à toutes les classes ne
+/// change aucune probabilité. On explique donc l'écart entre le score de la classe prédite
+/// et le score moyen des classes. Une contribution positive avantage la classe prédite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lean {
+    /// La classe prédite.
+    pub class: f32,
+    pub effect: Explanation,
+    /// Probabilités pour la ligne moyenne, puis pour cette ligne : la plus probable d'abord.
+    pub base: Vec<(f32, f32)>,
+    pub chances: Vec<(f32, f32)>,
 }
 
 /// Le trajet d'une ligne dans un arbre.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreePath {
     pub steps: Vec<TreeStep>,
-    /// Lignes d'apprentissage du groupe d'arrivée, et leur moyenne (part de « oui »).
+    /// Lignes d'apprentissage du groupe d'arrivée, et leur moyenne (part de « oui » ; la
+    /// classe la plus fréquente s'il y en a plus de deux).
     pub rows: usize,
     pub value: f32,
+    /// Classifieurs : la part de chaque classe dans ce groupe, la plus grande d'abord.
+    pub shares: Vec<(f32, f32)>,
 }
 
 /// Une question posée à la ligne. Valeur et seuil en unités du fichier.
@@ -534,10 +592,21 @@ pub struct TreeStep {
     pub rows: usize,
 }
 
+/// Le vote d'un k-NN pour une ligne.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Votes {
+    /// Les lignes qui ont voté, la plus proche d'abord.
+    pub voters: Vec<Voter>,
+    /// La part des voix de chaque classe apprise, selon le modèle : sa réponse d'abord, puis
+    /// la plus fréquente (voir `ModelOut::chances`).
+    pub chances: Vec<(f32, f32)>,
+}
+
 /// Une ligne d'apprentissage qui a voté.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Voter {
-    pub yes: bool,
+    /// Sa réponse.
+    pub class: f32,
     /// Distance, dans l'espace d'entrée du modèle (normalisé si besoin).
     pub distance: f32,
     /// Valeurs brutes, dans l'ordre des colonnes du modèle.
@@ -594,7 +663,7 @@ impl ModelOut {
     }
 
     /// Valeurs brutes ramenées dans l'espace d'entrée du modèle.
-    fn scaled(&self, raw: &[f32]) -> Vec<f32> {
+    pub fn scaled(&self, raw: &[f32]) -> Vec<f32> {
         raw.iter()
             .enumerate()
             .map(|(i, &v)| match &self.scaling {
@@ -610,6 +679,24 @@ impl ModelOut {
             Some((mean, std)) => row.iter().zip(mean).zip(std).map(|((v, m), s)| v * s + m).collect(),
             None => row.to_vec(),
         }
+    }
+
+    /// Le modèle sépare plus de deux classes, ou deux classes autres que 0 et 1.
+    pub fn is_multi(&self) -> bool {
+        !is_binary(&self.learned)
+    }
+
+    /// Les poids de `class` dans un softmax, par rapport à la moyenne des classes (voir
+    /// `Lean`), et son biais. `None` pour les autres modèles ou une classe jamais apprise.
+    pub fn leaning(&self, class: f32) -> Option<(Vec<f32>, f32)> {
+        if self.class_weights.is_empty() {
+            return None;
+        }
+        let c = self.learned.iter().position(|v| *v == class)?;
+        let n = self.class_weights.len() as f32;
+        let mean = |j: usize| self.class_weights.iter().map(|w| w[j]).sum::<f32>() / n;
+        let weights = self.class_weights[c].iter().enumerate().map(|(j, w)| w - mean(j)).collect();
+        Some((weights, self.class_biases[c] - self.class_biases.iter().sum::<f32>() / n))
     }
 
     /// Le modèle a un poids par colonne (ni voisins, ni arbre).
@@ -633,8 +720,9 @@ impl ModelOut {
     /// Comme `explain`, pour une ligne déjà dans l'espace d'entrée du modèle.
     pub fn explain_row(&self, row: &[f32]) -> Option<Why> {
         if let Some(n) = &self.neighbors {
-            let voter = |(i, distance): (usize, f32)| Voter { yes: n.y[i] >= 0.5, distance, values: self.unscaled(&n.x[i]) };
-            return Some(Why::Votes(n.nearest(row).into_iter().map(voter).collect()));
+            let voter = |(i, distance): (usize, f32)| Voter { class: n.labels()[i], distance, values: self.unscaled(&n.rows()[i]) };
+            let voters = n.nearest(row).ok()?.into_iter().map(voter).collect();
+            return Some(Why::Votes(Votes { voters, chances: self.chances_row(row) }));
         }
         if let Some(tree) = &self.tree {
             let path = tree.path(row).ok()?;
@@ -650,22 +738,67 @@ impl ModelOut {
                 })
             });
             let leaf = &tree.nodes()[*path.last()?];
-            return Some(Why::Path(TreePath { steps: steps.collect(), rows: leaf.n_samples, value: leaf.value }));
+            return Some(Why::Path(TreePath { steps: steps.collect(), rows: leaf.n_samples, value: leaf.value, shares: self.chances_row(row) }));
+        }
+        if !self.class_weights.is_empty() {
+            let chances = self.chances_row(row);
+            let class = chances.first()?.0;
+            let (weights, bias) = self.leaning(class)?;
+            let effect = explain_linear(&weights, bias, row, &self.center).ok()?;
+            return Some(Why::Lean(Lean { class, effect, base: self.chances_row(&self.center), chances }));
         }
         let sum = explain_linear(&self.weights, self.bias, row, &self.center).ok()?;
         Some(if self.is_classifier() { Why::Push(sum) } else { Why::Sum(sum) })
     }
 
+    /// Classifieurs : la probabilité de chaque classe apprise, selon le modèle du moteur. La
+    /// première est sa réponse, puis la plus probable ; à égalité, l'ordre des classes.
+    /// Vide pour une régression, ou si la ligne n'est pas lisible.
+    pub fn chances(&self, raw: &[f32]) -> Vec<(f32, f32)> {
+        self.chances_row(&self.scaled(raw))
+    }
+
+    /// Comme `chances`, pour une ligne déjà dans l'espace d'entrée du modèle.
+    pub fn chances_row(&self, row: &[f32]) -> Vec<(f32, f32)> {
+        if !self.is_classifier() {
+            return Vec::new();
+        }
+        let rows = [row.to_vec()];
+        let (shares, answer) = match &self.engine {
+            Some(Engine(model)) => match (model.predict_class_proba(&rows), model.predict(&rows)) {
+                (Ok(Some(mut p)), Ok(answer)) if p.len() == 1 && answer.len() == 1 => (p.remove(0), answer[0]),
+                _ => return Vec::new(),
+            },
+            // régression logistique sans aucune epoch : poids nuls, classes à égalité
+            None => (vec![1.0 / self.learned.len() as f32; self.learned.len()], self.learned.first().copied().unwrap_or(f32::NAN)),
+        };
+        if shares.len() != self.learned.len() || shares.iter().any(|s| s.is_nan()) || !self.learned.contains(&answer) {
+            return Vec::new();
+        }
+        let mut chances: Vec<(f32, f32)> = self.learned.iter().copied().zip(shares).collect();
+        // tri stable : à égalité, l'ordre des classes ; la réponse du modèle en tête
+        chances.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if let Some(i) = chances.iter().position(|c| c.0 == answer) {
+            chances[..=i].rotate_right(1);
+        }
+        chances
+    }
+
     /// Prédiction à partir de valeurs brutes (non normalisées).
-    /// Pour un classifieur : probabilité de la classe 1.
+    /// Pour un classifieur : probabilité de la classe 1 avec deux classes 0 / 1, sinon la
+    /// classe prédite (voir aussi `chances`).
     pub fn predict(&self, raw: &[f32]) -> f32 {
         self.predict_row(&self.scaled(raw))
     }
 
     /// Comme `predict`, pour une ligne déjà dans l'espace d'entrée du modèle.
     pub fn predict_row(&self, row: &[f32]) -> f32 {
-        if let Some(n) = &self.neighbors {
-            return n.vote(row);
+        if self.is_classifier() && self.is_multi() {
+            return self.chances_row(row).first().map_or(f32::NAN, |c| c.0);
+        }
+        if let (true, Some(Engine(model))) = (self.is_classifier(), &self.engine) {
+            // probabilité du « oui », celle du modèle ; NaN si la ligne n'est pas lisible
+            return model.predict_proba(&[row.to_vec()]).ok().flatten().and_then(|p| p.first().copied()).unwrap_or(f32::NAN);
         }
         if let Some(tree) = &self.tree {
             // part de « oui » ou moyenne du groupe d'arrivée ; NaN si la ligne n'est pas lisible
@@ -688,8 +821,10 @@ pub fn loss_name(kind: BlockType) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Metrics {
     Regression { r2: f32, mae: f32, rmse: f32 },
-    /// `auc` : absente si les lignes de vérification sont toutes de la même classe.
-    Classification { accuracy: f32, precision: f32, recall: f32, f1: f32, auc: Option<f32> },
+    /// `auc` : absente si les lignes de vérification sont toutes de la même classe, ou s'il
+    /// y a plus de deux classes. `averaged` : précision, rappel et F1 sont des moyennes sur
+    /// les classes, pas ceux du « oui ».
+    Classification { accuracy: f32, precision: f32, recall: f32, f1: f32, auc: Option<f32>, averaged: bool },
 }
 
 impl Metrics {
@@ -713,12 +848,13 @@ impl Metrics {
         use crate::fmt::num;
         match *self {
             Metrics::Regression { r2, mae, rmse } => vec![("R²", num(r2, 3)), ("MAE", num(mae, 2)), ("RMSE", num(rmse, 2))],
-            Metrics::Classification { accuracy, precision, recall, f1, auc } => {
+            Metrics::Classification { accuracy, precision, recall, f1, auc, averaged: mean } => {
+                let name = if mean { averaged } else { scoring_label };
                 let mut all = vec![
                     ("Accuracy", num(accuracy, 3)),
-                    ("Précision", num(precision, 3)),
-                    ("Rappel", num(recall, 3)),
-                    ("F1", num(f1, 3)),
+                    (name(Scoring::Precision), num(precision, 3)),
+                    (name(Scoring::Recall), num(recall, 3)),
+                    (name(Scoring::F1), num(f1, 3)),
                 ];
                 all.extend(auc.map(|a| ("AUC", num(a, 3))));
                 all
@@ -730,7 +866,9 @@ impl Metrics {
     pub fn second(&self) -> (&'static str, String) {
         match *self {
             Metrics::Regression { mae, .. } => ("MAE", crate::fmt::num(mae, 2)),
-            Metrics::Classification { f1, .. } => ("F1", crate::fmt::num(f1, 3)),
+            Metrics::Classification { f1, averaged: mean, .. } => {
+                (if mean { averaged(Scoring::F1) } else { "F1" }, crate::fmt::num(f1, 3))
+            }
         }
     }
 }
@@ -747,8 +885,12 @@ pub struct EvalOut {
     pub k_curve: Option<KCurve>,
     /// Arbres : score (bonnes réponses ou R²) selon la profondeur maximale.
     pub depth_curve: Option<KCurve>,
-    /// Classifieurs : la courbe ROC sur les lignes de vérification.
+    /// Deux classes : la courbe ROC sur les lignes de vérification.
     pub roc: Option<RocCurve>,
+    /// Classifieurs : toutes les réponses possibles, et comment les nommer.
+    pub classes: Classes,
+    /// Classifieurs : réel (lignes) et prédit (colonnes), pour toutes les classes.
+    pub matrix: Option<ClassMatrix>,
 }
 
 /// Score pour k = 1, 2, … voisins ou niveaux de questions (indice `i` ↔ `k = i + 1`).
@@ -764,24 +906,21 @@ pub struct KCurve {
 const K_CURVE_ROWS: usize = 400;
 
 /// Taux de bonnes réponses du vote des `k` plus proches (k = 1..=`k_max`) pour les
-/// lignes `(xq, yq)`, comparées aux lignes mémorisées `(xr, yr)`. Même règle que le
-/// moteur : « oui » seulement s'il a la majorité stricte.
+/// lignes `(xq, yq)`, comparées aux lignes mémorisées `(xr, yr)`. Les voisins et le vote
+/// sont ceux du moteur (`nearest`, `Ballot`) : la réponse pour un k est celle du modèle.
 fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max: usize) -> Vec<f32> {
+    let mut classes = yr.to_vec();
+    classes.sort_by(f32::total_cmp);
+    classes.dedup();
+    let numbers: Vec<usize> = yr.iter().map(|y| classes.partition_point(|c| c < y)).collect();
     let mut hits = vec![0usize; k_max];
     let step = (xq.len() / K_CURVE_ROWS).max(1);
     let mut n = 0;
     for (row, &truth) in xq.iter().zip(yq).step_by(step) {
-        let mut d: Vec<(f32, bool)> = xr
-            .iter()
-            .zip(yr)
-            .map(|(xi, &yi)| (xi.iter().zip(row).map(|(a, b)| (a - b).powi(2)).sum::<f32>(), yi == 1.0))
-            .collect();
-        d.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut ones = 0;
-        for (i, (_, yes)) in d.iter().take(k_max).enumerate() {
-            ones += *yes as usize;
-            let pred = ones * 2 > i + 1;
-            hits[i] += (pred == (truth >= 0.5)) as usize;
+        // voisin après voisin, la tête du vote est la réponse pour k = 1, 2, …
+        let mut ballot = Ballot::new(classes.len());
+        for (i, (r, _)) in nearest(xr, row, k_max).into_iter().enumerate() {
+            hits[i] += (classes[ballot.add(numbers[r])] == truth) as usize;
         }
         n += 1;
     }
@@ -812,12 +951,12 @@ fn depth_curve(kind: BlockType, params: &Params, train: (&[Vec<f32>], &[f32]), t
         return Ok(None);
     }
     let scores = |(x, y): (&[Vec<f32>], &[f32])| -> Option<Vec<f32>> {
-        let paths: Vec<Vec<usize>> = x.iter().map(|row| deep.path(row).ok()).collect::<Option<_>>()?;
         (1..=deep.depth())
             .map(|d| {
-                let pred: Vec<f32> = paths.iter().map(|p| deep.nodes()[p[d.min(p.len() - 1)]].value).collect();
+                // les réponses du moteur, l'arbre coupé à cette profondeur
+                let pred = deep.predict_at_depth(x, d).ok()?;
                 if kind.is_classifier() {
-                    let hits = pred.iter().zip(y).filter(|(p, y)| (**p > 0.5) == (**y >= 0.5)).count();
+                    let hits = pred.iter().zip(y).filter(|(p, y)| p == y).count();
                     Some(hits as f32 / y.len().max(1) as f32)
                 } else {
                     r2(y, &pred).ok()
@@ -831,13 +970,16 @@ fn depth_curve(kind: BlockType, params: &Params, train: (&[Vec<f32>], &[f32]), t
 
 impl EvalOut {
     /// Au plus `max` lignes de vérification à montrer : les premières, ou celles où le
-    /// modèle se trompe le plus. Un oui / non bien prédit n'est pas une erreur.
+    /// modèle se trompe le plus. Une classe bien prédite n'est pas une erreur ; deux classes
+    /// mal prédites se valent (leurs numéros n'ont pas d'ordre) : celles du début du fichier.
     pub fn rows_to_show(&self, errors: bool, max: usize) -> Vec<usize> {
         let mut rows: Vec<usize> = (0..self.y_true.len()).collect();
         if errors {
             let gap = |i: usize| (self.y_true[i] - self.y_pred[i]).abs();
             if matches!(self.metrics, Metrics::Classification { .. }) {
                 rows.retain(|&i| gap(i) > 0.0);
+                rows.truncate(max);
+                return rows;
             }
             rows.sort_by(|&a, &b| gap(b).total_cmp(&gap(a)));
         }
@@ -845,13 +987,27 @@ impl EvalOut {
         rows
     }
 
-    /// Matrice de confusion binaire : [[VN, FP], [FN, VP]] (ligne = réel, colonne = prédit).
-    pub fn confusion(&self) -> [[usize; 2]; 2] {
-        let mut m = [[0; 2]; 2];
-        for (t, p) in self.y_true.iter().zip(&self.y_pred) {
-            m[(*t >= 0.5) as usize][(*p >= 0.5) as usize] += 1;
+    /// Matrice de confusion à deux classes 0 / 1 : [[VN, FP], [FN, VP]] (ligne = réel,
+    /// colonne = prédit). `None` avec d'autres classes : voir `matrix`.
+    pub fn confusion(&self) -> Option<[[usize; 2]; 2]> {
+        let m = self.matrix.as_ref().filter(|m| m.classes == [0.0, 1.0])?;
+        Some([[m.counts[0][0], m.counts[0][1]], [m.counts[1][0], m.counts[1][1]]])
+    }
+
+    /// Précision, rappel et F1 de chaque classe, dans l'ordre des classes. Vide pour une régression.
+    pub fn scores(&self) -> Vec<ClassScore> {
+        self.matrix.as_ref().map(ClassMatrix::per_class).unwrap_or_default()
+    }
+
+    /// Les erreurs les plus fréquentes : (classe réelle, classe prédite, lignes).
+    pub fn confusions(&self) -> Vec<(f32, f32, usize)> {
+        let Some(m) = &self.matrix else { return Vec::new() };
+        let mut out = Vec::new();
+        for (i, row) in m.counts.iter().enumerate() {
+            out.extend(row.iter().enumerate().filter(|(j, n)| *j != i && **n > 0).map(|(j, n)| (m.classes[i], m.classes[j], *n)));
         }
-        m
+        out.sort_by_key(|c| std::cmp::Reverse(c.2));
+        out
     }
 }
 
@@ -897,11 +1053,13 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
     let mut headers = HashMap::new();
     let mut texts = HashMap::new();
     let mut rows = HashMap::new();
-    // valeurs des cibles numériques, par bloc « Charger CSV » et par colonne
-    let mut target_values: HashMap<(usize, String), Vec<f32>> = HashMap::new();
+    // le contenu des cibles, par bloc « Charger CSV » et par colonne
+    let mut targets_read: HashMap<(usize, String), TargetColumn> = HashMap::new();
     let mut temp_files = TempFiles::default();
 
-    for node in &graph.nodes {
+    // les fichiers d'abord : « Encoder le texte » a besoin de connaître leurs colonnes
+    let is_load = |n: &&Node| n.kind == BlockType::LoadCsv;
+    for node in graph.nodes.iter().filter(is_load).chain(graph.nodes.iter().filter(|n| !is_load(n))) {
         let mut params = node.params.clone();
         match node.kind {
             BlockType::LoadCsv => {
@@ -920,7 +1078,16 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                     .filter(|n| graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
                     .map(|n| n.params.target.clone())
                     .collect();
-                target_values.extend(targets.iter().filter_map(|t| Some(((node.id, t.clone()), dataset.column(t).ok()?))));
+                for t in &targets {
+                    let column = match dataset.text_column(t) {
+                        Ok(text) => TargetColumn::Text(text.clone()),
+                        Err(_) => match dataset.column(t) {
+                            Ok(values) => TargetColumn::Numbers(values),
+                            Err(_) => continue,
+                        },
+                    };
+                    targets_read.insert((node.id, t.clone()), column);
+                }
                 let excluded: Vec<&String> = params
                     .excluded
                     .iter()
@@ -945,6 +1112,9 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
             _ => {}
         }
         let mut kind = params.engine(node.kind);
+        if let BlockKind::OneHotEncode { target } = &mut kind {
+            *target = kept_target(graph, &texts, node.id)?;
+        }
         if let (BlockKind::GridSearch { fold_prep, .. } | BlockKind::CrossValidate { fold_prep, .. }, Some(prep)) =
             (&mut kind, graph.fold_prep(node.id))
         {
@@ -993,13 +1163,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         .filter(|n| n.kind == BlockType::SelectTarget)
     {
         if let Some(load) = graph.upstream(node.id, |k| k == BlockType::LoadCsv) {
-            if texts[&load].contains(&node.params.target) {
-                return Err(format!(
-                    "La colonne « {} » contient du texte : elle ne peut pas servir de cible.",
-                    node.params.target
-                ));
-            }
-            if !headers[&load].contains(&node.params.target) {
+            if !texts[&load].contains(&node.params.target) && !headers[&load].contains(&node.params.target) {
                 return Err(format!(
                     "Colonne cible « {} » introuvable.",
                     node.params.target
@@ -1008,21 +1172,22 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         }
     }
 
-    // le moteur accepte plus de deux classes, mais pas encore l'affichage des résultats
-    for node in graph.nodes.iter().filter(|n| n.model_kind().is_classifier()) {
-        // seuls les fils « y » comptent : les variables peuvent venir d'une autre cible
-        let mut link = graph.input_link(node.id, Y);
-        while let Some(l) = link.filter(|l| graph.kind(l.from) != Some(BlockType::SelectTarget)) {
-            link = graph.input_link(l.from, Y);
-        }
-        let Some(select) = link.and_then(|l| graph.node(l.from)) else { continue };
+    // les réponses elles-mêmes, avant tout entraînement : la colonne entière, pour que le
+    // message ne dépende pas des lignes tirées au sort par « Séparer »
+    for node in &graph.nodes {
+        // « Évaluer » peut lire les réponses d'un second fichier
+        let model = match node.kind {
+            BlockType::Evaluate => graph.input_link(node.id, MODEL).and_then(|l| graph.model_kind(l.from)),
+            _ if node.kind.trains() => Some(node.model_kind()),
+            _ => None,
+        };
+        let (Some(model), Some(select)) = (model, graph.target_of(node.id)) else { continue };
         let Some(load) = graph.upstream(select.id, |k| k == BlockType::LoadCsv) else { continue };
-        if let Some(y) = target_values.get(&(load, select.params.target.clone())) {
-            check_binary_labels("Studio::model", y).map_err(|e| match node.kind {
-                BlockType::GridSearch | BlockType::CrossValidate => folds_err(e, node.kind, node.model_kind()),
-                _ => err(e),
-            })?;
-        }
+        let Some(column) = targets_read.get(&(load, select.params.target.clone())) else { continue };
+        check_target(&select.params.target, column, model).map_err(|e| match node.kind {
+            BlockType::GridSearch | BlockType::CrossValidate => format!("« {} » : {e}", node.kind.title()),
+            _ => e,
+        })?;
     }
 
     Ok(Compiled {
@@ -1034,6 +1199,64 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         rows,
         _temp_files: temp_files,
     })
+}
+
+/// La colonne à prédire, telle que lue dans le fichier.
+enum TargetColumn {
+    Numbers(Vec<f32>),
+    Text(TextColumn),
+}
+
+/// Le modèle peut-il apprendre cette colonne ? Sinon, pourquoi, en français.
+fn check_target(name: &str, column: &TargetColumn, model: BlockType) -> Result<(), String> {
+    use ml::error::error::ForgeError;
+    let missing = |i: usize| err(ForgeError::MissingLabel { context: "Studio::target", column: name.to_string(), row: i + 1 });
+    match column {
+        TargetColumn::Text(_) if !model.is_classifier() => Err(format!(
+            "La colonne « {name} » contient du texte : « {} » ne prédit que des nombres. Choisissez « {} », « {} » ou « {} », qui prédisent une catégorie.",
+            model.title(),
+            BlockType::LogisticRegression.title(),
+            BlockType::KNearestNeighbors.title(),
+            BlockType::ClassificationTree.title(),
+        )),
+        TargetColumn::Text(text) => {
+            if let Some(i) = text.values().iter().position(|v| v.trim().is_empty()) {
+                return Err(missing(i));
+            }
+            match distinct_categories(text).len() {
+                0 | 1 => Err(format!("La colonne « {name} » a le même texte sur toutes les lignes : il n'y a rien à prédire.")),
+                n if n > MAX_CLASSES => Err(err(ForgeError::TooManyCategories {
+                    context: "LabelEncoder::fit",
+                    column: name.to_string(),
+                    count: n,
+                    max: MAX_CLASSES,
+                })),
+                _ => Ok(()),
+            }
+        }
+        TargetColumn::Numbers(y) if model.is_classifier() => {
+            if let Some(i) = y.iter().position(|v| v.is_nan()) {
+                return Err(missing(i));
+            }
+            distinct_classes("Studio::target", y).map(|_| ()).map_err(err)
+        }
+        TargetColumn::Numbers(_) => Ok(()),
+    }
+}
+
+/// La cible de texte qu'un bloc « Encoder le texte » doit laisser intacte. Il n'en garde
+/// qu'une : deux modèles qui prédisent deux textes ont besoin chacun du leur.
+fn kept_target(graph: &Graph, texts: &HashMap<usize, Vec<String>>, encoder: usize) -> Result<Option<String>, String> {
+    let names = graph.upstream(encoder, |k| k == BlockType::LoadCsv).and_then(|l| texts.get(&l));
+    let mut targets = graph.targets_after(encoder).into_iter().filter(|t| names.is_some_and(|n| n.contains(t)));
+    match (targets.next(), targets.next()) {
+        (Some(a), Some(b)) => Err(format!(
+            "« {} » est relié à deux cibles de texte, « {a} » et « {b} ». Ajoutez un bloc « {} » pour chacune.",
+            BlockType::OneHotEncode.title(),
+            BlockType::OneHotEncode.title(),
+        )),
+        (target, _) => Ok(target),
+    }
 }
 
 /// Relie un bloc à plis aux lignes non préparées. Les blocs « Séparer » traversés sont
@@ -1271,13 +1494,7 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                 let after = ctx.value(lib, DATASET)?.as_dataset().map_err(err)?;
                 // colonnes constantes : on refait le fit (même réglage que le bloc) et
                 // on demande à l'encodeur lui-même, seule source de la règle
-                let skipped = if before.text_columns().is_empty() {
-                    0
-                } else {
-                    let mut encoder = OneHotEncoder::new();
-                    encoder.fit(before.text_columns()).map_err(err)?;
-                    encoder.skipped_columns().len()
-                };
+                let skipped = ctx.encoder(node.id)?.map_or(0, |e| e.skipped_columns().len());
                 NodeOutput::OneHot {
                     columns: before.text_columns().len() - after.text_columns().len(),
                     added: after.n_cols() - before.n_cols(),
@@ -1328,32 +1545,41 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                     model: node.model_kind(),
                     settings: settings_label(node),
                     features: ctx.feature_names(node.id, n_features),
+                    classes: if node.model_kind().is_classifier() { ctx.classes(node.id)? } else { Classes::default() },
                     report: ctx.value(lib, VALIDATION)?.as_validation().map_err(err)?.clone(),
                     duration: durations.get(&lib).copied().unwrap_or_default(),
                 })
             }
             BlockType::Evaluate => {
                 let report = ctx.value(lib, REPORT)?.as_report().map_err(err)?;
-                // un second fichier peut avoir plus de classes que celui du modèle : pas
-                // encore affichable
-                if matches!(report, EvaluationReport::Classification { .. }) {
-                    check_binary_labels("Studio::evaluate", ctx.input(node.id, Y)?.as_target().map_err(err)?).map_err(err)?;
-                }
-                let (metrics, roc) = match report {
-                    &EvaluationReport::Regression { r2, mae, rmse, .. } => (Metrics::Regression { r2, mae, rmse }, None),
-                    &EvaluationReport::Classification { accuracy, precision, recall, f1, ref roc, .. } => {
+                let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
+                let mut classes = Classes::default();
+                let (metrics, roc, matrix) = match report {
+                    &EvaluationReport::Regression { r2, mae, rmse, .. } => (Metrics::Regression { r2, mae, rmse }, None, None),
+                    EvaluationReport::Classification { accuracy, precision, recall, f1, roc, matrix, .. } => {
+                        classes = ctx.classes(model.from)?;
+                        if classes.yes_no() && !matrix.is_binary() {
+                            let other = matrix.classes.iter().find(|c| !is_binary(&[**c])).copied().unwrap_or_default();
+                            return Err(format!(
+                                "Les lignes de vérification contiennent la classe {other}, alors que le modèle n'a appris que 0 et 1. Vérifiez que les deux fichiers ont la même colonne à prédire."
+                            ));
+                        }
+                        // un second fichier peut avoir des classes de plus : après celles du
+                        // modèle, qui gardent leur place et leur couleur
+                        classes = classes.with_extra(&matrix.classes);
                         let auc = roc.as_ref().map(RocCurve::auc);
-                        (Metrics::Classification { accuracy, precision, recall, f1, auc }, roc.clone())
+                        // hors oui / non (deux noms compris), le moteur donne la moyenne des classes
+                        let m = Metrics::Classification { accuracy: *accuracy, precision: *precision, recall: *recall, f1: *f1, auc, averaged: !classes.yes_no() };
+                        (m, roc.clone(), Some(matrix.clone()))
                     }
                 };
-                let model = graph.input_link(node.id, MODEL).ok_or("Aucun modèle relié")?;
-                let y_test = ctx.input(node.id, Y)?.as_target().map_err(err)?;
+                let y_test = &ctx.answers(node.id, model.from)?[..];
                 let x_test = ctx.input(node.id, X)?.as_features().map_err(err)?;
                 let k_curve = match graph.node(model.from) {
                     Some(m) if m.model_kind() == BlockType::KNearestNeighbors => {
                         let k = ctx.effective_params(m.id)?.k;
                         let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
-                        let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
+                        let y_train = &ctx.answers(m.id, m.id)?[..];
                         let k_max = k.max(25).min(y_train.len());
                         Some(KCurve {
                             k,
@@ -1366,7 +1592,7 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                 let depth_curve = match graph.node(model.from) {
                     Some(m) if m.model_kind().is_tree() => {
                         let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
-                        let y_train = ctx.input(m.id, Y)?.as_target().map_err(err)?;
+                        let y_train = &ctx.answers(m.id, m.id)?[..];
                         depth_curve(m.model_kind(), &ctx.effective_params(m.id)?, (x_train, y_train), (x_test, y_test))?
                     }
                     _ => None,
@@ -1380,6 +1606,8 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                     k_curve,
                     depth_curve,
                     roc,
+                    classes,
+                    matrix,
                 })
             }
         };
@@ -1392,18 +1620,50 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
 fn err(e: ml::error::error::ForgeError) -> String {
     use ml::error::error::ForgeError;
     match e {
+        ForgeError::TooManyCategories { context: "LabelEncoder::fit", column, count, max } => format!(
+            "La colonne « {column} » a {count} textes différents (max {max} classes) : elle ressemble à un identifiant, pas à une catégorie à prédire. Choisissez une autre colonne."
+        ),
         ForgeError::TooManyCategories { column, count, max, .. } => format!(
             "La colonne « {column} » a {count} valeurs différentes : trop pour l'encoder (max {max}). Excluez-la dans la page Données."
         ),
-        ForgeError::InvalidParameter { name: "class label", expected, .. } if expected == BINARY_LABEL_EXPECTED => {
-            "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge."
-                .to_string()
+        ForgeError::InvalidConfig { context: "BlockKind::target", .. } => {
+            "La cible contient du texte : ce modèle ne prédit que des nombres. Choisissez un modèle qui prédit une catégorie.".to_string()
+        }
+        ForgeError::ClassLabel { context: "BlockKind::evaluate", problem } => {
+            use ml::error::error::LabelProblem;
+            // l'étiquette vient telle quelle du moteur : citée sans relire son message anglais
+            let quoted = |names: &[String]| {
+                let mut shown: Vec<String> = names.iter().take(5).map(|n| format!("« {} »", crate::fmt::clip(n, 24))).collect();
+                if names.len() > 5 {
+                    shown.push("…".into());
+                }
+                shown.join(", ")
+            };
+            match problem {
+                LabelProblem::Unknown { label: l, .. } => format!(
+                    "Les lignes de vérification contiennent « {l} », une réponse que le modèle n'a jamais vue. Corrigez le fichier, ou ajoutez des exemples de « {l} » à l'apprentissage."
+                ),
+                LabelProblem::Named { label: l } => format!(
+                    "Le modèle a appris des nombres, mais la cible des lignes de vérification contient du texte (« {l} »). Les deux fichiers doivent avoir la même colonne à prédire."
+                ),
+                LabelProblem::Numbered { label, known } => format!(
+                    "Le modèle a appris des textes ({}), mais la cible des lignes de vérification contient des nombres ({label}). Les deux fichiers doivent avoir la même colonne à prédire.",
+                    quoted(&known)
+                ),
+                LabelProblem::Unnamed { class, .. } => format!(
+                    "La cible des lignes de vérification contient la classe {}, qui n'a aucun nom dans son fichier. Vérifiez que les deux fichiers ont la même colonne à prédire.",
+                    crate::fmt::num(class, 0)
+                ),
+            }
         }
         ForgeError::InvalidParameter { name: "class label", expected, value, .. } if expected == CLASS_LABEL_EXPECTED => format!(
-            "La cible contient {value} : une classe doit être un nombre entier. Utilisez une colonne de 0 et de 1, ou choisissez un modèle qui prédit une valeur numérique."
+            "La cible contient {} : une classe doit être un nombre entier. Choisissez une autre colonne, ou un modèle qui prédit une valeur numérique.",
+            // écrit à la française, sans arrondi : 2,0004 n'est pas un entier
+            if value.is_finite() { crate::fmt::exact(value) } else { "une valeur illisible".into() }
         ),
         ForgeError::InvalidParameter { name: "class label", expected, value, .. } if expected == CLASS_LABEL_TOO_LARGE => format!(
-            "La cible contient {value} : c'est trop grand pour un numéro de classe. Vérifiez que vous avez choisi la bonne colonne."
+            "La cible contient {} : c'est trop grand pour un numéro de classe. Vérifiez que vous avez choisi la bonne colonne.",
+            crate::fmt::num(value, 0)
         ),
         ForgeError::TooManyClasses { count, max, .. } => format!(
             "La cible a {count} valeurs différentes (max {max} classes) : elle ressemble à un nombre à prédire. Choisissez un modèle qui prédit une valeur numérique."
@@ -1423,13 +1683,13 @@ fn err(e: ml::error::error::ForgeError) -> String {
             "Nombre de plis invalide ({value}) : il en faut au moins 2, et pas plus que de lignes reçues par le bloc."
         ),
         ForgeError::InvalidConfig { context: "SplitKind::check_task", .. } => {
-            "Le découpage stratifié ne vaut que pour un oui / non : pour une valeur numérique, choisissez « Automatique » ou « K-fold ».".to_string()
+            "Le découpage stratifié ne vaut que pour une catégorie : pour une valeur numérique, choisissez « Automatique » ou « K-fold ».".to_string()
         }
         ForgeError::InvalidConfig { context: "ParamGrid::candidates", .. } => {
             "Chaque réglage à optimiser doit avoir au moins une valeur à essayer.".to_string()
         }
         ForgeError::InvalidConfig { context: "Scoring::check_task", .. } => {
-            "La mesure choisie ne correspond pas au modèle : une mesure d'écart pour une valeur numérique, précision, rappel ou F1 pour un oui / non.".to_string()
+            "La mesure choisie ne correspond pas au modèle : une mesure d'écart pour une valeur numérique, précision, rappel ou F1 pour une catégorie.".to_string()
         }
         ForgeError::ConstantTarget { .. } => "La cible est constante dans les données notées (jeu de test ou pli de validation croisée) : le R² est indéfini. Agrandissez le jeu de test, réduisez le nombre de plis ou choisissez MAE.".to_string(),
         e => e.to_string(),
@@ -1509,6 +1769,47 @@ impl Extract<'_> {
         self.value(self.c.gui_to_lib[&e.from], e.from_port)
     }
 
+    /// Les réponses possibles d'un bloc modèle : celles de toute la colonne à prédire, pas
+    /// seulement des lignes d'apprentissage.
+    fn classes(&self, gui: usize) -> Result<Classes, String> {
+        let y = self.input(gui, Y)?;
+        let whole = self.graph.target_of(gui).and_then(|s| self.value(self.c.gui_to_lib[&s.id], Y).ok()).unwrap_or(y);
+        let values = distinct_classes("Studio::classes", whole.as_target().map_err(err)?).map_err(err)?;
+        Ok(Classes::new(values, y.class_names()))
+    }
+
+    /// Les réponses que lit `gui`, avec les numéros de classe du modèle `model` : dans un
+    /// second fichier, le même texte peut avoir un autre numéro. Inchangées pour une régression.
+    fn answers(&self, gui: usize, model: usize) -> Result<Vec<f32>, String> {
+        let value = self.input(gui, Y)?;
+        let y = value.as_target().map_err(err)?;
+        if !self.graph.model_kind(model).is_some_and(BlockType::is_classifier) {
+            return Ok(y.to_vec());
+        }
+        let y = class_labels("Studio::answers", y).map_err(err)?;
+        let known = self.input(model, Y)?.class_names();
+        if value.class_names() == known {
+            return Ok(y);
+        }
+        let here = LabelEncoder::from_names(value.class_names()).map_err(err)?;
+        let there = LabelEncoder::from_names(known).map_err(err)?;
+        there.transform(&here.inverse_transform(&y).map_err(err)?).map_err(err)
+    }
+
+    /// L'encodeur d'un bloc « Encoder le texte », réappris à l'identique : le moteur ne le
+    /// rend pas. `None` s'il n'a rien à encoder. La cible de texte n'en fait jamais partie.
+    fn encoder(&self, gui: usize) -> Result<Option<OneHotEncoder>, String> {
+        let target = kept_target(self.graph, &self.c.texts, gui)?;
+        let columns = self.input(gui, DATASET)?.as_dataset().map_err(err)?.text_columns();
+        let columns: Vec<TextColumn> = columns.iter().filter(|c| target.as_deref() != Some(c.name())).cloned().collect();
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let mut encoder = OneHotEncoder::new();
+        encoder.fit(&columns).map_err(err)?;
+        Ok(Some(encoder))
+    }
+
     /// Noms des variables d'un bloc « Choisir la cible » : les colonnes numériques du
     /// dataset qu'il reçoit (colonnes 0 / 1 comprises après « Encoder le texte »), sauf la cible.
     fn features(&self, select: usize) -> Vec<String> {
@@ -1572,7 +1873,7 @@ impl Extract<'_> {
     /// Le fichier du modèle de `gui` : il reçoit des lignes telles que dans le CSV. Les
     /// étapes sont réapprises sur les mêmes lignes que leurs blocs, donc à l'identique.
     fn model_file(&self, gui: usize, model: &dyn Model, features: Vec<String>) -> Result<ModelFile, String> {
-        let mut file = ModelFile::new(model, features).map_err(err)?;
+        let mut file = ModelFile::new(model, features).map_err(err)?.with_class_names(self.input(gui, Y)?.class_names());
         for id in self.graph.fold_prep(gui).map(|p| p.steps).unwrap_or_default() {
             let node = self.graph.node(id).ok_or("Bloc introuvable")?;
             let x = self.input(id, X)?.as_features().map_err(err)?;
@@ -1593,10 +1894,7 @@ impl Extract<'_> {
         // les blocs « Encoder le texte » entre le CSV et la cible
         let mut link = self.graph.input_link(select, DATASET);
         while let Some(id) = link.map(|l| l.from).filter(|id| self.graph.kind(*id) == Some(BlockType::OneHotEncode)) {
-            let text = self.input(id, DATASET)?.as_dataset().map_err(err)?.text_columns();
-            if !text.is_empty() {
-                let mut encoder = OneHotEncoder::new();
-                encoder.fit(text).map_err(err)?;
+            if let Some(encoder) = self.encoder(id)? {
                 file = file.with_encoder(&encoder);
             }
             link = self.graph.input_link(id, DATASET);
@@ -1617,13 +1915,14 @@ impl Extract<'_> {
         let lib = self.c.gui_to_lib[&gui];
         let model = self.value(lib, MODEL)?.as_model().map_err(err)?;
         let x_train = self.input(gui, X)?.as_features().map_err(err)?;
-        let y_train = self.input(gui, Y)?.as_target().map_err(err)?;
+        let y_train = &self.answers(gui, gui)?[..];
         let n_features = x_train.first().map_or(0, Vec::len);
-        // classifieurs binaires : une cible multi-classe fausserait le score
-        // d'entraînement (seuil 0.5) même sans bloc « Évaluer »
-        if kind.is_classifier() {
-            check_binary_labels("Studio::model", y_train).map_err(err)?;
-        }
+        let (classes, learned) = match kind.is_classifier() {
+            true => (self.classes(gui)?, model.classes().to_vec()),
+            false => Default::default(),
+        };
+        let (mut class_weights, mut class_biases) = (Vec::new(), Vec::new());
+        let mut logistic = None;
 
         let tree = match kind.is_tree() {
             true => Some(fit_tree(kind, params.depth_limit(), params.min_split, x_train, y_train)?),
@@ -1633,16 +1932,25 @@ impl Extract<'_> {
             // pas de poids : des lignes mémorisées, ou des questions
             (Vec::new(), 0.0)
         } else if kind.is_classifier() {
-            // la sortie est seuillée (0 ou 1) : les sondes ne donnent pas les poids.
+            // la sortie est une classe : les sondes ne donnent pas les poids.
             // L'entraînement est déterministe (poids nuls au départ, gradient sur tout le
             // lot) : le rejouer sur le même nombre d'epochs redonne exactement le modèle,
             // y compris après un arrêt anticipé ou manuel.
+            let multi = !is_binary(&learned);
             if losses.is_empty() {
-                (vec![0.0; n_features], 0.0)
+                if multi {
+                    class_weights = vec![vec![0.0; n_features]; learned.len()];
+                    class_biases = vec![0.0; learned.len()];
+                }
+                (vec![0.0; if multi { 0 } else { n_features }], 0.0)
             } else {
                 let mut replay = LogisticRegression::new(params.lr, losses.len());
                 replay.fit(x_train, y_train).map_err(err)?;
-                (replay.weights().to_vec(), replay.bias())
+                class_weights = replay.class_weights().to_vec();
+                class_biases = replay.class_biases().to_vec();
+                let found = (replay.weights().to_vec(), replay.bias());
+                logistic = Some(replay);
+                found
             }
         } else {
             // modèle linéaire : on retrouve biais et poids en le sondant
@@ -1669,6 +1977,22 @@ impl Extract<'_> {
             None => mean_std(x_train).0,
         };
 
+        let neighbors = match kind == BlockType::KNearestNeighbors {
+            true => {
+                // `fit` ne fait que mémoriser : le même modèle que celui du bloc
+                let mut knn = KNearestNeighbors::new(params.k);
+                knn.fit(x_train, y_train).map_err(err)?;
+                Some(Arc::new(knn))
+            }
+            false => None,
+        };
+        let engine: Option<Arc<dyn Model + Send + Sync>> = match (&neighbors, &tree, logistic) {
+            (Some(n), _, _) => Some(n.clone()),
+            (_, Some(t), _) if kind.is_classifier() => Some(Arc::new(t.clone())),
+            (_, _, Some(l)) => Some(Arc::new(l)),
+            _ => None,
+        };
+
         let pred = model.predict(x_train).map_err(err)?;
         let features = self.feature_names(gui, n_features);
         let file = self.model_file(gui, model, features.clone()).map(Arc::new);
@@ -1687,21 +2011,22 @@ impl Extract<'_> {
             features,
             weights,
             bias,
+            classes,
+            learned,
+            class_weights,
+            class_biases,
             scaling,
             center,
             train_score: if kind.is_classifier() {
-                let hits = pred.iter().zip(y_train).filter(|(p, y)| (**p >= 0.5) == (**y >= 0.5)).count();
+                let hits = pred.iter().zip(y_train).filter(|(p, y)| p == y).count();
                 hits as f32 / y_train.len().max(1) as f32
             } else {
                 r2(y_train, &pred).map_err(err)?
             },
             n_train: y_train.len(),
-            neighbors: (kind == BlockType::KNearestNeighbors).then(|| Neighbors {
-                k: params.k,
-                x: x_train.to_vec(),
-                y: y_train.to_vec(),
-            }),
+            neighbors,
             tree,
+            engine: engine.map(Engine),
             file,
         })
     }
@@ -1831,16 +2156,16 @@ mod tests {
             let m = r.model(reg).unwrap();
             let file = load_csv(&path).unwrap();
             for raw in [[5.0, 1.0], [17.0, 3.0], [35.0, 6.0]] {
-                let Some(Why::Votes(voters)) = m.explain(&raw) else { panic!("k-NN s'explique par ses voisins") };
+                let Some(Why::Votes(Votes { voters, .. })) = m.explain(&raw) else { panic!("k-NN s'explique par ses voisins") };
                 assert_eq!(voters.len(), 4);
                 assert!(voters.is_sorted_by(|a, b| a.distance <= b.distance), "{voters:?}");
                 // les votants redonnent exactement la prédiction
-                assert_eq!(voters.iter().filter(|v| v.yes).count() as f32 / 4.0, m.predict(&raw));
+                assert_eq!(voters.iter().filter(|v| v.class == 1.0).count() as f32 / 4.0, m.predict(&raw));
                 // et ce sont de vraies lignes du fichier, avec leur vraie réponse
                 for v in &voters {
                     let same = |r: &&Vec<f32>| (r[0] - v.values[0]).abs() < 1e-2 && (r[1] - v.values[1]).abs() < 1e-2;
                     let row = file.rows().iter().find(same).unwrap_or_else(|| panic!("{v:?} absent du fichier"));
-                    assert_eq!(row[2] == 1.0, v.yes);
+                    assert_eq!(row[2], v.class);
                 }
             }
         }
@@ -1970,12 +2295,12 @@ mod tests {
         };
         assert!(accuracy > 0.9, "accuracy = {accuracy}");
         // la courbe ROC passe par le point donné par les réponses du modèle (seuil de 50 %)
-        let [[tn, fp], [fn_, tp]] = e.confusion();
+        let [[tn, fp], [fn_, tp]] = e.confusion().unwrap();
         let (fpr, tpr) = (fp as f32 / (fp + tn) as f32, tp as f32 / (tp + fn_) as f32);
         let roc = e.roc.as_ref().expect("courbe ROC attendue");
         assert!(roc.points.iter().any(|p| (p.fpr, p.tpr) == (fpr, tpr)), "({fpr}, {tpr})");
         assert!(e.metrics.all().iter().any(|(name, _)| *name == "AUC"));
-        let total: usize = e.confusion().iter().flatten().sum();
+        let total: usize = e.confusion().unwrap().iter().flatten().sum();
         assert_eq!(total, e.y_true.len());
 
         let m = r.model(reg).unwrap();
@@ -2109,7 +2434,7 @@ mod tests {
         assert!(m.is_classifier());
         assert_eq!(m.stop, StopReason::Direct);
         assert!(m.weights.is_empty());
-        assert_eq!(m.neighbors.as_ref().unwrap().k, 3);
+        assert_eq!(m.neighbors.as_ref().unwrap().k(), 3);
         // la courbe par nombre de voisins retrouve, pour k = 3, le score de l'évaluation
         let c = r.eval(eval).unwrap().k_curve.as_ref().expect("courbe des voisins attendue");
         assert_eq!(c.k, 3);
@@ -2268,7 +2593,8 @@ mod tests {
         let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
         g.node_mut(select).unwrap().params.target = "ville".into();
         let e = run_sync(g).unwrap_err();
-        assert_eq!(e, "La colonne « ville » contient du texte : elle ne peut pas servir de cible.");
+        assert!(e.starts_with("La colonne « ville » contient du texte : « Régression multiple » ne prédit que des nombres."), "{e}");
+        assert!(e.contains("« Arbre de catégories »"), "{e}");
     }
 
     #[test]
@@ -2525,40 +2851,422 @@ mod tests {
         assert_eq!(back.text_column("ville").unwrap().values(), &["Paris", "Lyon"]);
     }
 
-    // ---------- classification binaire uniquement ----------
+    // ---------- plus de deux classes ----------
 
-    const MULTICLASS_FR: &str =
-        "La cible doit contenir uniquement 0 et 1 : la classification multi-classe n'est pas encore prise en charge.";
+    /// Trois groupes bien séparés sur a et b ; `labels` : la réponse de chacun. Une ligne
+    /// sur quinze contredit la règle, pour avoir des erreurs à montrer.
+    fn groups_csv(name: &str, labels: &[&str]) -> String {
+        let n = labels.len();
+        let rows: String = (0..60 * n)
+            .map(|i| {
+                let g = i % n;
+                let (a, b) = (10 * g + (i / n) % 7, (g * g) % 5 * 6 + (i / 11) % 4);
+                format!("{a},{b},{}\n", labels[if i % 15 == 4 { (g + 1) % n } else { g }])
+            })
+            .collect();
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    const CLASSIFIERS: [BlockType; 3] = [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree];
+
+    fn groups_demo(path: String, kind: BlockType) -> (Graph, usize, usize) {
+        let mut g = Graph::demo(path, "y".into());
+        let model = g.first(BlockType::is_model).unwrap();
+        let n = g.node_mut(model).unwrap();
+        (n.kind, n.params) = (kind, Params { lr: 0.5, epochs: 400, k: 4, ..Params::for_kind(kind) });
+        let eval = g.first(|k| k == BlockType::Evaluate).unwrap();
+        (g, model, eval)
+    }
+
+    /// Les étiquettes, et si la cible n'a que deux classes (courbe ROC possible).
+    const TARGETS: [(&str, &[&str]); 5] = [
+        ("texte", &["tulipe", "lys", "rose"]),
+        ("nombres", &["3", "7", "10"]),
+        ("zero", &["0", "1", "2"]),
+        ("deux", &["Paris", "Lyon"]),
+        ("onze", &["20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30"]),
+    ];
 
     #[test]
-    fn err_explains_non_binary_labels_in_french() {
-        use ml::error::error::ForgeError;
-        for context in ["confusion_matrix", "cross_validate", "GridSearch::fit", "Studio::model"] {
-            let e = err(ForgeError::InvalidParameter { context, name: "class label", value: 2.0, expected: BINARY_LABEL_EXPECTED });
-            assert_eq!(e, MULTICLASS_FR);
+    fn every_classifier_answers_like_the_engine_with_any_classes() {
+        for (name, labels) in TARGETS {
+            for kind in CLASSIFIERS {
+                let path = groups_csv(&format!("forge_studio_groups_{name}_{}.csv", kind.key()), labels);
+                let (g, id, eval) = groups_demo(path, kind);
+                let r = run_sync(g.clone()).unwrap();
+                let (m, e) = (r.model(id).unwrap(), r.eval(eval).unwrap());
+                let what = format!("{} {name}", kind.title());
+                assert!(!m.classes.yes_no() && m.classes == e.classes && m.learned.len() == labels.len(), "{what}");
+                let mut shown: Vec<String> = m.classes.values().iter().map(|c| m.classes.label(*c)).collect();
+                let mut expected = labels.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+                shown.sort();
+                expected.sort();
+                assert_eq!(shown, expected, "{what}");
+
+                // Studio refait les calculs du moteur : mêmes réponses, mêmes probabilités
+                let engine = m.file.as_ref().unwrap().build().unwrap();
+                let raw: Vec<Vec<f32>> = e.x_test.iter().map(|x| m.unscaled(x)).collect();
+                let proba = engine.predict_class_proba(&raw).unwrap().unwrap();
+                for ((row, pred), p) in e.x_test.iter().zip(&e.y_pred).zip(&proba) {
+                    let chances = m.chances_row(row);
+                    assert_eq!(chances[0].0, *pred, "{what} {chances:?}");
+                    assert!(chances.is_sorted_by(|a, b| a.1 >= b.1));
+                    assert!((chances.iter().map(|c| c.1).sum::<f32>() - 1.0).abs() < 1e-5);
+                    for (class, share) in &chances {
+                        let i = m.learned.iter().position(|c| c == class).unwrap();
+                        assert!((share - p[i]).abs() < 1e-3, "{what} {share} {p:?}");
+                    }
+                    match m.explain_row(row).unwrap() {
+                        Why::Votes(Votes { voters: v, .. }) => {
+                            let votes = v.iter().filter(|v| v.class == *pred).count();
+                            assert_eq!((v.len(), votes as f32 / 4.0), (4, chances[0].1));
+                        }
+                        Why::Path(p) => assert_eq!(p.shares, chances),
+                        Why::Push(push) => assert_eq!((labels.len(), push.total() > 0.0), (2, *pred == 1.0)),
+                        Why::Lean(l) => {
+                            // l'écart expliqué est bien celui des probabilités : log(p / moyenne géométrique)
+                            let mean = chances.iter().map(|c| c.1.max(1e-30).ln()).sum::<f32>() / chances.len() as f32;
+                            assert_eq!((l.class, &l.chances), (*pred, &chances));
+                            assert!((l.effect.total() - (chances[0].1.ln() - mean)).abs() < 1e-2, "{what} {l:?}");
+                        }
+                        Why::Sum(_) => panic!("{what}"),
+                    }
+                }
+
+                // mesures
+                let Metrics::Classification { accuracy, precision, averaged, .. } = e.metrics else { panic!("{what}") };
+                assert!(averaged && accuracy > 0.7 && m.train_score > 0.7, "{what} {accuracy} {}", m.train_score);
+                let matrix = e.matrix.as_ref().unwrap();
+                assert_eq!(matrix.counts.iter().flatten().sum::<usize>(), e.y_true.len());
+                assert!((matrix.accuracy() - accuracy).abs() < 1e-6 && (matrix.macro_score().precision - precision).abs() < 1e-6);
+                assert_eq!((e.roc.is_some(), e.confusion().is_some()), (labels.len() == 2, labels.len() == 2), "{what}");
+                let wrong = e.confusions().iter().map(|c| c.2).sum::<usize>();
+                assert_eq!(wrong, e.y_true.iter().zip(&e.y_pred).filter(|(t, p)| t != p).count());
+                assert!(e.rows_to_show(true, 100).len() == wrong && e.confusions().is_sorted_by(|a, b| a.2 >= b.2));
+                for (curve, k) in [(&e.k_curve, 4), (&e.depth_curve, m.tree.as_ref().map_or(1, DecisionTree::depth))] {
+                    let Some(c) = curve else { continue };
+                    assert_eq!(c.k, k);
+                    assert!((c.test[k - 1] - accuracy).abs() < 1e-6 && (c.train[k - 1] - m.train_score).abs() < 1e-6, "{what}");
+                }
+
+                // le fichier enregistré garde les noms
+                let json = r.model_json(&g, id).unwrap();
+                let back = ModelFile::from_json(&json).unwrap();
+                assert_eq!(back.class_names, m.classes.names(), "{what}");
+                let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!((json["evaluation"]["average"].as_str(), json["evaluation"]["classes"].as_array().unwrap().len()), (Some("macro"), labels.len()));
+                // comme `forge serve` : un numéro de classe s'écrit en nombre, un nom en texte
+                let named = labels.iter().any(|l| l.parse::<i64>().is_err());
+                for c in json["evaluation"]["classes"].as_array().unwrap() {
+                    let class = &c["class"];
+                    assert!(if named { class.is_string() } else { class.is_i64() && labels.contains(&class.to_string().as_str()) }, "{what} {class}");
+                }
+            }
         }
-        // l'erreur produite par la bibliothèque est bien reconnue
-        let lib = ml::metrics::classification::confusion_matrix::confusion_matrix(&[0.0, 1.0], &[2.0, 1.0]).unwrap_err();
-        assert_eq!(err(lib), MULTICLASS_FR);
+    }
+
+    /// `groups_demo` sans « Normaliser » : les lignes demandées gardent l'échelle du fichier.
+    fn raw_demo(path: String, kind: BlockType) -> (Graph, usize, usize) {
+        let (mut g, id, eval) = groups_demo(path, kind);
+        let find = |g: &Graph, k| g.first(|b| b == k).unwrap();
+        let (norm, select, split) = (find(&g, BlockType::Normalisation), find(&g, BlockType::SelectTarget), find(&g, BlockType::TrainTestSplit));
+        g.remove(norm);
+        g.connect(select, X, split, X).unwrap();
+        (g, id, eval)
     }
 
     #[test]
-    fn more_than_two_classes_are_still_refused_before_training() {
-        let path = std::env::temp_dir().join("forge_studio_three_classes.csv");
-        let rows: String = (0..60).map(|i| format!("{},{},{}\n", i, i % 7, i / 20)).collect();
+    fn knn_ties_between_scattered_classes_answer_like_the_engine() {
+        // une ligne par abscisse, 10, 3, 7 à tour de rôle : à mi-chemin, k = 2 donne une égalité
+        let rows: String = (0..90).map(|i| format!("{i},0,{}\n", [10, 3, 7][i % 3])).collect();
+        let path = std::env::temp_dir().join("forge_studio_knn_ties.csv");
         std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
-        let path = path.to_string_lossy().to_string();
-        for kind in [BlockType::LogisticRegression, BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
-            let mut g = Graph::demo(path.clone(), "y".into());
-            let reg = g.first(BlockType::is_model).unwrap();
-            let node = g.node_mut(reg).unwrap();
-            (node.kind, node.params) = (kind, Params::for_kind(kind));
-            assert_eq!(run_sync(g).unwrap_err(), MULTICLASS_FR, "{}", kind.title());
+        for k in [2, 4] {
+            let (mut g, id, _) = raw_demo(path.to_string_lossy().to_string(), BlockType::KNearestNeighbors);
+            g.node_mut(id).unwrap().params.k = k;
+            let r = run_sync(g).unwrap();
+            let m = r.model(id).unwrap();
+            let engine = m.file.as_ref().unwrap().build().unwrap();
+            let queries: Vec<Vec<f32>> = (0..89).map(|i| vec![i as f32 + 0.5, 0.0]).collect();
+            let (pred, proba) = (engine.predict(&queries).unwrap(), engine.predict_class_proba(&queries).unwrap().unwrap());
+            let mut ties = 0;
+            for ((q, p), pp) in queries.iter().zip(&pred).zip(&proba) {
+                let chances = m.chances(q);
+                ties += usize::from(chances.len() > 1 && chances[0].1 == chances[1].1);
+                // à égalité, la plus petite classe, comme le moteur
+                assert_eq!((m.predict(q), chances[0].0), (*p, *p), "k = {k}, a = {} : {chances:?}", q[0]);
+                for (class, share) in &chances {
+                    assert_eq!(*share, pp[m.learned.iter().position(|c| c == class).unwrap()]);
+                }
+                let Some(Why::Votes(Votes { voters: v, .. })) = m.explain(q) else { panic!() };
+                assert_eq!(v.iter().filter(|v| v.class == *p).count() as f32 / k as f32, chances[0].1);
+            }
+            assert!(k == 4 || ties > 20, "{ties}");
         }
-        let (g, _, _) = search_demo(path.clone(), crate::graph::SearchModel::Knn);
-        assert!(run_sync(g).unwrap_err().ends_with(MULTICLASS_FR));
-        let (g, _) = validation_demo(path, crate::graph::SearchModel::Knn);
-        assert!(run_sync(g).unwrap_err().ends_with(MULTICLASS_FR));
+    }
+
+    #[test]
+    fn softmax_leanings_are_the_weights_minus_their_mean_times_the_gap_to_the_average_row() {
+        for (scaled, labels) in [(true, &["3", "-7", "10"][..]), (false, &["tulipe", "lys", "rose", "iris"])] {
+            let path = groups_csv(&format!("forge_studio_lean_{scaled}.csv"), labels);
+            let (g, id, eval) = if scaled { groups_demo(path, BlockType::LogisticRegression) } else { raw_demo(path, BlockType::LogisticRegression) };
+            let r = run_sync(g).unwrap();
+            let (m, e) = (r.model(id).unwrap(), r.eval(eval).unwrap());
+            let (w, b) = (&m.class_weights, &m.class_biases);
+            let n = w.len() as f32;
+            // refait à la main : score de chaque classe, écart à la moyenne des classes
+            let score = |c: usize, row: &[f32]| b[c] + w[c].iter().zip(row).map(|(w, x)| w * x).sum::<f32>();
+            for row in &e.x_test {
+                let Some(Why::Lean(l)) = m.explain_row(row) else { panic!() };
+                let c = m.learned.iter().position(|v| *v == l.class).unwrap();
+                for (j, got) in l.effect.contributions.iter().enumerate() {
+                    let mean = w.iter().map(|w| w[j]).sum::<f32>() / n;
+                    let by_hand = (w[c][j] - mean) * (row[j] - m.center[j]);
+                    assert!((got - by_hand).abs() <= 1e-4 * by_hand.abs().max(1.0), "{got} {by_hand}");
+                }
+                // le total (base comprise) : écart du score de la classe prédite à la moyenne des scores
+                let gap = |row: &[f32]| score(c, row) - (0..w.len()).map(|k| score(k, row)).sum::<f32>() / n;
+                assert!((l.effect.total() - gap(row)).abs() < 1e-3, "{l:?}");
+                assert!((l.effect.base - gap(&m.center)).abs() < 1e-3);
+                // la classe prédite a le plus grand écart : c'est elle que donne le moteur
+                assert!((0..w.len()).all(|k| score(k, row) <= score(c, row)));
+                let engine = m.file.as_ref().unwrap().build().unwrap();
+                assert_eq!(engine.predict(&[m.unscaled(row)]).unwrap()[0], l.class);
+                assert_eq!(l.base, m.chances_row(&m.center));
+            }
+        }
+    }
+
+    #[test]
+    fn two_named_classes_are_scored_by_their_average_everywhere() {
+        // « Zurich » vient d'abord dans le fichier, mais « Annecy » est la classe 0
+        let labels = ["Zurich", "Annecy"];
+        let path = groups_csv("forge_studio_two_names.csv", &labels);
+        for kind in CLASSIFIERS {
+            let (g, id, eval) = groups_demo(path.clone(), kind);
+            let r = run_sync(g).unwrap();
+            let (m, e) = (r.model(id).unwrap(), r.eval(eval).unwrap());
+            assert_eq!((m.classes.label(0.0), m.classes.label(1.0)), ("Annecy".to_string(), "Zurich".to_string()));
+            assert_eq!(m.classes.scoring_label(ml::model_selection::scoring::Scoring::F1), "F1 moyen");
+            // le moteur fait la moyenne des deux noms : c'est elle que montre Forge Lab
+            let engine = m.file.as_ref().unwrap().build().unwrap();
+            let raw: Vec<Vec<f32>> = e.x_test.iter().map(|x| m.unscaled(x)).collect();
+            let report = ml::model::evaluate::evaluate_with_names(&engine, &raw, &e.y_true, m.classes.names()).unwrap();
+            let ml::model::evaluate::EvaluationReport::Classification { f1, accuracy, .. } = report else { panic!() };
+            let Metrics::Classification { f1: shown, accuracy: shown_accuracy, averaged, .. } = e.metrics else { panic!() };
+            let mean = e.scores().iter().map(|s| s.f1).sum::<f32>() / 2.0;
+            assert!(averaged && (shown - mean).abs() < 1e-6 && (f1 - mean).abs() < 1e-6, "{kind:?} {f1} {mean}");
+            assert!((shown_accuracy - accuracy).abs() < 1e-6);
+            // la courbe ROC reste, à leurs noms
+            assert!(e.roc.is_some(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn search_and_cross_validation_accept_any_classes() {
+        for (name, labels) in TARGETS {
+            let path = groups_csv(&format!("forge_studio_folds_{name}.csv"), labels);
+            for model in [SearchModel::Logistic, SearchModel::Knn, SearchModel::ClassificationTree] {
+                let (mut g, id, eval) = search_demo(path.clone(), model);
+                let p = &mut g.node_mut(id).unwrap().params;
+                (p.grid_lr, p.grid_epochs, p.scoring) = (vec![0.5], vec![100], ScoreChoice::F1);
+                let r = run_sync(g).unwrap();
+                let s = r.search(id).unwrap();
+                assert!(s.report.best_score > 0.6 && r.eval(eval).unwrap().metrics.score() > 0.6, "{name} {model} {}", s.report.best_score);
+                // deux noms compris : aucun n'est le « oui »
+                assert_eq!(s.score_name(), "F1 moyen", "{name}");
+
+                let (mut g, id) = validation_demo(path.clone(), model);
+                let p = &mut g.node_mut(id).unwrap().params;
+                (p.lr, p.epochs) = (0.5, 100);
+                let r = run_sync(g).unwrap();
+                let v = r.validation(id).unwrap();
+                assert!(v.report.mean > 0.6 && v.report.folds.len() == 5, "{name} {model}");
+                // la part de la classe 1 n'existe que pour un oui / non, jamais pour deux noms
+                assert_eq!(v.share_name(), None, "{name}");
+                assert_eq!((v.classes.values().len(), v.score_name().as_str()), (labels.len(), "Bonnes réponses"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_target_is_never_encoded() {
+        // « ville » aide à prédire « y » ; l'encodeur reçoit les deux colonnes
+        for kind in CLASSIFIERS {
+            let rows: String = (0..90).map(|i| format!("{},{},{}\n", i % 10, ["Paris", "Lyon", "Nice"][i % 3], ["lys", "rose", "tulipe"][i % 3])).collect();
+            let path = std::env::temp_dir().join(format!("forge_studio_text_both_{}.csv", kind.key()));
+            std::fs::write(&path, format!("a,ville,y\n{rows}")).unwrap();
+            let (mut g, id, eval) = groups_demo(path.to_string_lossy().to_string(), kind);
+            let (load, select) = (g.first(|k| k == BlockType::LoadCsv).unwrap(), g.first(|k| k == BlockType::SelectTarget).unwrap());
+            let enc = g.add(BlockType::OneHotEncode, iced::Point::ORIGIN);
+            g.connect(load, DATASET, enc, DATASET).unwrap();
+            g.connect(enc, DATASET, select, DATASET).unwrap();
+            let r = run_sync(g.clone()).unwrap();
+            let m = r.model(id).unwrap();
+            assert_eq!(m.features, ["a", "ville_Lyon", "ville_Nice", "ville_Paris"]);
+            assert!(matches!(r.nodes[&enc], NodeOutput::OneHot { columns: 1, added: 3, skipped: 0 }), "{:?}", r.nodes[&enc]);
+            assert_eq!(r.eval(eval).unwrap().metrics.score(), 1.0);
+            let file = m.file.as_ref().unwrap();
+            assert_eq!((file.target.as_deref(), file.text_columns.len()), (Some("y"), 1));
+            let row = file.row(&HashMap::from([("a".to_string(), "4".to_string()), ("ville".to_string(), "Nice".to_string())])).unwrap();
+            assert_eq!(file.class_name(file.build().unwrap().predict(&[row]).unwrap()[0]), Some("tulipe"));
+
+            // deux cibles de texte derrière le même encodeur : il ne peut en garder qu'une
+            let other = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+            g.node_mut(other).unwrap().params.target = "ville".into();
+            g.connect(enc, DATASET, other, DATASET).unwrap();
+            assert!(run_sync(g).unwrap_err().contains("deux cibles de texte, « y » et « ville »"));
+        }
+    }
+
+    #[test]
+    fn a_class_seen_only_in_the_test_rows_keeps_its_name_out_of_yes_or_no() {
+        // sans mélange, la classe 2 n'est que dans les dernières lignes
+        let rows: String = (0..50).map(|i| format!("{i},{},{}\n", i % 7, if i >= 45 { 2 } else { i / 20 % 2 })).collect();
+        let path = std::env::temp_dir().join("forge_studio_late_class.csv");
+        std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+        for kind in CLASSIFIERS {
+            let (mut g, id, eval) = groups_demo(path.to_string_lossy().to_string(), kind);
+            let split = g.first(|k| k == BlockType::TrainTestSplit).unwrap();
+            g.node_mut(split).unwrap().params.shuffle = false;
+            let r = run_sync(g).unwrap();
+            let (m, e) = (r.model(id).unwrap(), r.eval(eval).unwrap());
+            assert_eq!((m.learned.as_slice(), m.classes.values()), (&[0.0, 1.0][..], &[0.0, 1.0, 2.0][..]));
+            assert_eq!((m.classes.label(0.0).as_str(), e.classes.label(2.0).as_str()), ("0", "2"));
+            assert_eq!(e.scores()[2].support, 5);
+        }
+    }
+
+    #[test]
+    fn each_unusable_training_target_has_its_own_french_message() {
+        let cases: [(&str, fn(usize) -> String, &str); 7] = [
+            ("fractions", |i| (i as f32 / 4.0).to_string(), "La cible contient 0,25 : une classe doit être un nombre entier"),
+            ("dates", |i| (20_240_101 + i % 2).to_string(), "trop grand pour un numéro de classe"),
+            ("prix", |i| i.to_string(), "La cible a 120 valeurs différentes (max 100 classes)"),
+            ("vide", |i| if i == 6 { String::new() } else { (i % 2).to_string() }, "La colonne cible « y » est vide à la ligne 7"),
+            ("texte_vide", |i| if i == 6 { String::new() } else { ["lys", "rose"][i % 2].into() }, "La colonne cible « y » est vide à la ligne 7"),
+            ("identifiants", |i| format!("client{i}"), "La colonne « y » a 120 textes différents (max 100 classes)"),
+            ("constante", |_| "lys".into(), "le même texte sur toutes les lignes"),
+        ];
+        for (name, target, says) in cases {
+            let rows: String = (0..120).map(|i| format!("{i},{},{}\n", i % 7, target(i))).collect();
+            let path = std::env::temp_dir().join(format!("forge_studio_bad_{name}.csv"));
+            std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+            let path = path.to_string_lossy().to_string();
+            let mut graphs: Vec<Graph> = CLASSIFIERS.iter().map(|k| groups_demo(path.clone(), *k).0).collect();
+            graphs.push(search_demo(path.clone(), SearchModel::Knn).0);
+            graphs.push(validation_demo(path, SearchModel::Knn).0);
+            for g in graphs {
+                let e = run_sync(g).unwrap_err();
+                assert!(e.contains(says) && !e.contains("multi"), "{name} : {e}");
+            }
+        }
+    }
+
+    /// Un modèle appris sur `train`, évalué sur les lignes de `test` (même échelle : pas de
+    /// normalisation). Renvoie le graphe, le modèle et l'évaluation.
+    fn second_file_demo(train: String, test: String, kind: BlockType) -> (Graph, usize, usize) {
+        let (mut g, model, eval) = groups_demo(train, kind);
+        let id = |g: &Graph, k| g.first(|b| b == k).unwrap();
+        let (norm, select, split) = (id(&g, BlockType::Normalisation), id(&g, BlockType::SelectTarget), id(&g, BlockType::TrainTestSplit));
+        g.remove(norm);
+        g.connect(select, X, split, X).unwrap();
+        let load = g.add(BlockType::LoadCsv, iced::Point::ORIGIN);
+        g.node_mut(load).unwrap().params.path = test;
+        let select = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+        g.node_mut(select).unwrap().params.target = "y".into();
+        g.connect(load, DATASET, select, DATASET).unwrap();
+        g.connect(select, X, eval, X).unwrap();
+        g.connect(select, Y, eval, Y).unwrap();
+        (g, model, eval)
+    }
+
+    #[test]
+    fn a_class_keeps_its_colour_when_the_test_file_has_one_more() {
+        let dir = std::env::temp_dir();
+        let write = |name: &str, labels: &[u8]| {
+            let rows: String = (0..60).map(|i| format!("{},{},{}\n", 10 * (i % labels.len()) + i % 4, i % 7, labels[i % labels.len()])).collect();
+            let path = dir.join(name);
+            std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        // 5 tombe entre 3 et 7 : trié avec les autres, il décalerait 7 et 10
+        let (train, test) = (write("forge_studio_colour_train.csv", &[3, 7, 10]), write("forge_studio_colour_test.csv", &[3, 5, 7, 10]));
+        for kind in CLASSIFIERS {
+            let (g, model, eval) = second_file_demo(train.clone(), test.clone(), kind);
+            let r = run_sync(g).unwrap();
+            let (m, e) = (r.model(model).unwrap(), r.eval(eval).unwrap());
+            assert_eq!((m.classes.values(), e.classes.values()), (&[3.0, 7.0, 10.0][..], &[3.0, 7.0, 10.0, 5.0][..]), "{kind:?}");
+            for c in m.classes.values() {
+                assert_eq!(e.classes.position(*c), m.classes.position(*c), "{kind:?} {c}");
+            }
+            assert_eq!(e.classes.label(5.0), "5");
+        }
+    }
+
+    #[test]
+    fn a_second_file_is_read_with_the_names_of_the_model() {
+        let dir = std::env::temp_dir();
+        let write = |name: &str, label: &dyn Fn(usize) -> &'static str| {
+            let rows: String = (0..60).map(|i| format!("{},{},{}\n", 10 * (i % 3) + i % 4, i % 7, label(i % 3))).collect();
+            let path = dir.join(name);
+            std::fs::write(&path, format!("a,b,y\n{rows}")).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let train = write("forge_studio_names_a.csv", &|g| ["lys", "rose", "tulipe"][g]);
+        let with_second = |test: String, kind| {
+            let (g, _, eval) = second_file_demo(train.clone(), test, kind);
+            run_sync(g).map(|r| r.eval(eval).unwrap().clone())
+        };
+        // sans « lys », rose et tulipe auraient d'autres numéros dans ce fichier
+        let rows: String = (0..60).map(|i| format!("{},{},{}\n", 10 * (1 + i % 2) + i % 4, i % 7, ["rose", "tulipe"][i % 2])).collect();
+        let two = dir.join("forge_studio_names_b.csv");
+        std::fs::write(&two, format!("a,b,y\n{rows}")).unwrap();
+        for kind in [BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+            let e = with_second(two.to_string_lossy().to_string(), kind).unwrap();
+            assert_eq!((e.metrics.score(), e.y_true == e.y_pred), (1.0, true));
+            assert_eq!(e.classes.label(e.y_true[1]), "tulipe");
+            let curve = e.k_curve.or(e.depth_curve).unwrap();
+            assert_eq!(curve.test[curve.k - 1], 1.0);
+        }
+        let tree = BlockType::ClassificationTree;
+        let e = with_second(write("forge_studio_names_c.csv", &|g| ["lys", "rose", "iris"][g]), tree).unwrap_err();
+        assert!(e.contains("contiennent « iris », une réponse que le modèle n'a jamais vue"), "{e}");
+        let e = with_second(write("forge_studio_names_d.csv", &|g| ["1", "2", "3"][g]), tree).unwrap_err();
+        assert!(e.contains("Le modèle a appris des textes"), "{e}");
+        // un nom avec des guillemets et des mots anglais : cité tel quel
+        let odd = with_second(write("forge_studio_names_e.csv", &|g| ["lys", "rose", "\"« rose » and | \"\"blanche\"\"\""][g]), tree).unwrap_err();
+        assert!(odd.starts_with("Les lignes de vérification contiennent « « rose » and | \"blanche\" », une réponse"), "{odd}");
+        assert!(odd.contains("ajoutez des exemples de « « rose » and | \"blanche\" »"), "{odd}");
+    }
+
+    #[test]
+    fn a_target_value_that_is_not_a_class_is_written_the_french_way() {
+        let say = |value, expected| err(ml::error::error::ForgeError::InvalidParameter { context: "Studio::classes", name: "class label", value, expected });
+        let half = say(2.5, CLASS_LABEL_EXPECTED);
+        assert!(half.starts_with("La cible contient 2,5 : une classe doit être un nombre entier."), "{half}");
+        // sans arrondi trompeur : 2,0004 n'est pas « 2,0 »
+        assert!(say(2.0004, CLASS_LABEL_EXPECTED).starts_with("La cible contient 2,0004 :"));
+        assert!(say(f32::NAN, CLASS_LABEL_EXPECTED).starts_with("La cible contient une valeur illisible :"));
+        let large = say(3e7, CLASS_LABEL_TOO_LARGE);
+        assert!(large.starts_with(&format!("La cible contient {} :", crate::fmt::num(3e7, 0))), "{large}");
+    }
+
+    #[test]
+    fn every_class_label_error_has_its_own_french_message() {
+        use ml::error::error::{ForgeError, LabelProblem};
+        let say = |problem| err(ForgeError::ClassLabel { context: "BlockKind::evaluate", problem });
+        let known = vec!["lys".to_string(), "rose".to_string()];
+        let named = say(LabelProblem::Named { label: "« x » and y".into() });
+        assert!(named.contains("contient du texte (« « x » and y »)"), "{named}");
+        let numbered = say(LabelProblem::Numbered { label: "4".into(), known: known.clone() });
+        assert!(numbered.starts_with("Le modèle a appris des textes") && numbered.contains("(« lys », « rose »)") && numbered.contains("4"), "{numbered}");
+        let unnamed = say(LabelProblem::Unnamed { class: 3.0, names: 2 });
+        assert!(unnamed.contains("classe 3") && unnamed.contains("aucun nom"), "{unnamed}");
+        let unknown = say(LabelProblem::Unknown { label: "iris".into(), known });
+        assert!(unknown.contains("« iris »") && unknown.contains("jamais vue"), "{unknown}");
     }
 
     #[test]
@@ -2582,8 +3290,8 @@ mod tests {
         g.connect(target, X, eval, X).unwrap();
         g.connect(target, Y, eval, Y).unwrap();
         match run_sync(g) {
-            Err(e) => assert!(e.ends_with(MULTICLASS_FR), "{e}"),
-            Ok(r) => panic!("{:?} {:?}", r.eval(eval).unwrap().metrics.score(), r.eval(eval).unwrap().confusion()),
+            Err(e) => assert!(e.contains("contiennent la classe 2, alors que le modèle n'a appris que 0 et 1"), "{e}"),
+            Ok(r) => panic!("{:?} {:?}", r.eval(eval).unwrap().metrics.score(), r.eval(eval).unwrap().matrix),
         }
     }
 
@@ -2597,7 +3305,7 @@ mod tests {
         };
         let train = write("forge_studio_first_file.csv", |i| (i / 60).to_string());
         let cases: [(&str, fn(usize) -> String, &str); 3] = [
-            ("forge_studio_second_quarters.csv", |i| (i as f32 / 4.0).to_string(), "La cible contient 0.25 : une classe doit être un nombre entier"),
+            ("forge_studio_second_quarters.csv", |i| (i as f32 / 4.0).to_string(), "La cible contient 0,25 : une classe doit être un nombre entier"),
             ("forge_studio_second_dates.csv", |i| (20_240_101 + i % 2).to_string(), "trop grand pour un numéro de classe"),
             ("forge_studio_second_prices.csv", |i| i.to_string(), "La cible a 120 valeurs différentes (max 100 classes)"),
         ];
@@ -2627,7 +3335,7 @@ mod tests {
         };
         // erreurs produites par la bibliothèque, pour suivre ses textes
         let text = |r: Result<Vec<f32>, ForgeError>| err(r.unwrap_err());
-        assert!(text(distinct_classes("t", &[0.0, 2.5])).contains("La cible contient 2.5 : une classe doit être un nombre entier"));
+        assert!(text(distinct_classes("t", &[0.0, 2.5])).contains("La cible contient 2,5 : une classe doit être un nombre entier"));
         assert!(text(distinct_classes("t", &[0.0, 16_777_216.0])).contains("trop grand pour un numéro de classe"));
         let many: Vec<f32> = (0..101).map(|i| i as f32).collect();
         assert!(text(distinct_classes("t", &many)).starts_with("La cible a 101 valeurs différentes (max 100 classes)"));
@@ -2696,9 +3404,8 @@ mod tests {
         };
         let expected = make().to_string();
         assert_eq!(err(make()), expected);
-        assert_ne!(err(make()), MULTICLASS_FR);
         // une autre erreur InvalidParameter n'est pas touchée non plus
-        let other = ForgeError::InvalidParameter { context: "x", name: "lr", value: -1.0, expected: BINARY_LABEL_EXPECTED };
+        let other = ForgeError::InvalidParameter { context: "x", name: "lr", value: -1.0, expected: CLASS_LABEL_EXPECTED };
         let text = other.to_string();
         assert_eq!(err(other), text);
     }
@@ -2743,14 +3450,15 @@ mod tests {
     }
 
     #[test]
-    fn three_class_target_fails_with_a_french_message() {
-        for kind in [BlockType::KNearestNeighbors, BlockType::LogisticRegression] {
+    fn three_classes_train_with_or_without_an_evaluation() {
+        for kind in CLASSIFIERS {
             for with_eval in [true, false] {
                 let name = format!("forge_studio_three_class_{}_{with_eval}.csv", kind.key());
                 let g = three_class_graph(&name, kind, with_eval);
-                assert!(g.unconnected_inputs().is_empty());
-                let e = run_sync(g).err().unwrap_or_else(|| panic!("{kind:?} eval={with_eval} : erreur attendue"));
-                assert_eq!(e, MULTICLASS_FR, "{kind:?} eval={with_eval}");
+                let id = g.first(BlockType::is_model).unwrap();
+                let r = run_sync(g).unwrap();
+                let m = r.model(id).unwrap();
+                assert!(m.is_multi() && m.train_score > 0.6, "{kind:?} {}", m.train_score);
             }
         }
     }
@@ -2805,7 +3513,7 @@ mod tests {
         let best_k = sr.report.best_params.get_usize(K).unwrap();
         let m = r.model(gs).unwrap();
         assert!(m.is_classifier());
-        assert_eq!(m.neighbors.as_ref().unwrap().k, best_k);
+        assert_eq!(m.neighbors.as_ref().unwrap().k(), best_k);
         assert_eq!(r.eval(eval).unwrap().k_curve.as_ref().unwrap().k, best_k);
     }
 
@@ -3025,11 +3733,16 @@ mod tests {
             features: vec![],
             weights: vec![],
             bias: 0.0,
+            classes: Classes::default(),
+            learned: vec![],
+            class_weights: vec![],
+            class_biases: vec![],
             scaling: None,
             center: vec![],
             train_score: 0.0,
             n_train: 0,
             neighbors: None,
+            engine: None,
             tree: None,
             file: Err(String::new()),
         };
@@ -3357,7 +4070,7 @@ mod tests {
             assert_eq!((a.epochs, a.max_epochs, a.stop), (b.epochs, b.max_epochs, b.stop), "{model:?}");
             assert_eq!(a.train_score, b.train_score, "{model:?}");
             assert_eq!(a.scaling, b.scaling, "{model:?}");
-            assert_eq!(a.neighbors.as_ref().map(|n| n.k), b.neighbors.as_ref().map(|n| n.k));
+            assert_eq!(a.neighbors.as_ref().map(|n| n.k()), b.neighbors.as_ref().map(|n| n.k()));
             let (ea, eb) = (s.eval(eval).unwrap(), n.eval(eval).unwrap());
             assert_eq!(ea.metrics, eb.metrics, "{model:?}");
             assert_eq!(ea.y_pred, eb.y_pred, "{model:?}");
@@ -3433,15 +4146,6 @@ mod tests {
                 assert!((0.0..=1.0).contains(&max));
                 assert!(matches!(r.eval(eval).unwrap().metrics, Metrics::Classification { .. }));
             }
-        }
-    }
-
-    #[test]
-    fn three_class_target_fails_the_search_with_a_french_message() {
-        for model in [SearchModel::Knn, SearchModel::Logistic] {
-            let (g, _, _) = search_demo(three_class_csv(&format!("forge_studio_search_3c_{}.csv", model.short())), model);
-            let e = run_sync(g).unwrap_err();
-            assert!(e.starts_with("« Optimiser les paramètres »") && e.ends_with(MULTICLASS_FR), "{e}");
         }
     }
 
@@ -3748,9 +4452,7 @@ mod tests {
         let e = fail(line(), SearchModel::Ridge, |p| p.scoring = ScoreChoice::F1);
         assert!(e.contains("La mesure choisie ne correspond pas au modèle"), "{e}");
         let e = fail(line(), SearchModel::Ridge, |p| p.split = SplitChoice::Stratified);
-        assert!(e.contains("Le découpage stratifié ne vaut que pour un oui / non"), "{e}");
-        let e = fail(line(), SearchModel::Knn, |_| {});
-        assert!(e.ends_with(MULTICLASS_FR), "{e}");
+        assert!(e.contains("Le découpage stratifié ne vaut que pour une catégorie"), "{e}");
         let e = fail(rare(), SearchModel::Knn, |p| p.k = 55);
         assert!(e.contains("55 voisins"), "{e}");
     }
