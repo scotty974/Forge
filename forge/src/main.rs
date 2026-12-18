@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use ml::{
-    error::error::ForgeError, input_treat::stats::describe, model::{callback::Control, evaluate::EvaluationReport}, pipelines::{
+    error::error::ForgeError, input_treat::stats::describe, model::{callback::Control, evaluate::EvaluationReport, penalty::Penalty}, pipelines::{
         block::{BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN}, executor::{ExecEvent, execute_with_events}, graph::{NodeId, Pipeline}, value::Value,
     }, plot::plotter::{plot_loss, plot_predictions},
 };
@@ -17,7 +17,7 @@ fn main() -> Result<(), ForgeError> {
         lr: 0.005,
         epochs: 100_000,
         tol: Some(1e-6),
-        alpha:0.0
+        penalty: Penalty::None
     });
     let eval = p.add_blocks(BlockKind::Evaluate);
 

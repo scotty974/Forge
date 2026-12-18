@@ -3,7 +3,9 @@ use crate::{
         classification::{
             accuracy::accuracy, class_matrix::{ClassMatrix, MacroScore, class_matrix}, confusion_matrix::{check_binary_labels, confusion_matrix}, f1::f1_score, labels::{class_labels, is_binary}, precision::precision, recall::recall, roc::{RocCurve, roc_curve},
         }, error::{mae::mae, mse::mean_squared_error, r2::r2, rmse::rmse},
+        clustering::{SILHOUETTE_MAX_ROWS, silhouette_sample},
     }, model::model::{Model, Task}, preprocessing::label::class_name,
+    cluster::Clusterer,
 };
 
 pub enum EvaluationReport {
@@ -31,6 +33,21 @@ pub enum EvaluationReport {
         class_names: Vec<String>,
         predictions: Vec<f32>,
     },
+}
+
+/// Bilan d'un regroupement (voir `evaluate_clusters`) : rien à comparer, pas de cible.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusteringReport {
+    /// Somme des carrés des distances de chaque ligne évaluée à son centre.
+    pub inertia: f32,
+    /// Silhouette moyenne (−1 à 1, voir `metrics::clustering::silhouette`), sur au plus
+    /// `SILHOUETTE_MAX_ROWS` lignes tirées avec la graine 0. `None` s'il n'y a pas entre
+    /// 2 et n − 1 groupes parmi les lignes évaluées.
+    pub silhouette: Option<f32>,
+    /// Nombre de lignes évaluées dans chaque groupe (un par centre, même vide).
+    pub sizes: Vec<usize>,
+    /// Numéro du groupe de chaque ligne.
+    pub clusters: Vec<usize>,
 }
 
 impl EvaluationReport {
@@ -143,6 +160,29 @@ pub fn evaluate_with_names(
             }
         }
     })
+}
+
+/// Inertie, silhouette et taille des groupes d'un regroupement sur les lignes `x`. Les
+/// groupes et les distances viennent d'un seul passage (`Clusterer::assign`). La silhouette
+/// est calculée sur ces mêmes lignes `x`, telles qu'elles sont données.
+pub fn evaluate_clusters(model: &dyn Clusterer, x: &[Vec<f32>]) -> Result<ClusteringReport, ForgeError> {
+    if x.is_empty() {
+        return Err(ForgeError::EmptyData { context: "evaluate_clusters" });
+    }
+    let (clusters, distances) = model.assign(x)?;
+    let mut sizes = vec![0; model.centers().len()];
+    let mut inertia = 0.0f64;
+    for (row, &group) in distances.iter().zip(&clusters) {
+        sizes[group] += 1;
+        inertia += f64::from(row[group]) * f64::from(row[group]);
+    }
+    let silhouette = match silhouette_sample(x, &clusters, SILHOUETTE_MAX_ROWS, 0) {
+        Ok(s) => Some(s),
+        // un seul groupe, ou une ligne par groupe : pas de silhouette, le reste si
+        Err(ForgeError::InvalidConfig { .. }) => None,
+        Err(e) => return Err(e),
+    };
+    Ok(ClusteringReport { inertia: inertia as f32, silhouette, sizes, clusters })
 }
 
 fn check_named(names: &[String], classes: [&[f32]; 3]) -> Result<(), ForgeError> {

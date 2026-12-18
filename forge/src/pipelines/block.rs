@@ -1,8 +1,9 @@
 use crate::{
-    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
+    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, cluster::{Clusterer, kmeans::KMeans}, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
         callback::{Control, EpochInfo},
-        evaluate::evaluate_with_names,
+        evaluate::{evaluate_clusters, evaluate_with_names},
         model::{Model, Task},
+        penalty::Penalty,
     }, model_selection::{cross_validation::cross_validate_with_names, grid_search::{GridSearch, SearchEvent}, kfold::SplitKind, scoring::Scoring, search_space::SearchSpace}, pipelines::value::{Value, ValueType}, preprocessing::{imputer::{Imputer, ImputerStrategy}, label::{class_numbers, mixed_labels}, one_hot::OneHotEncoder, prepared::{PrepStep, Prepared}, scaler::StandardScaler}, tree::decision_tree::DecisionTree, utils::split::train_test_split,
 };
 use std::{borrow::Cow, collections::HashMap};
@@ -20,6 +21,8 @@ pub const MODEL: &str = "model";
 pub const REPORT: &str = "report";
 pub const SEARCH: &str = "search";
 pub const VALIDATION: &str = "validation";
+// modèle de regroupement (KMeans → ClusterReport)
+pub const CLUSTERER: &str = "clusterer";
 
 pub enum BlockKind {
     LoadCsv {
@@ -42,10 +45,12 @@ pub enum BlockKind {
     KNearestNeighbors {
         k: usize,
     },
+    // pénalité sur les poids (voir `Penalty`), pour le oui / non comme pour chaque classe
     LogisticRegression {
         lr: f32,
         epochs: usize,
         tol: Option<f32>,
+        penalty: Penalty,
     },
     // Régression ou classification selon `task`. max_depth None : illimitée
     DecisionTree {
@@ -53,12 +58,24 @@ pub enum BlockKind {
         max_depth: Option<usize>,
         min_samples_split: usize,
     },
+    // `Penalty::L2 { alpha }` : Ridge, comme l'ancien réglage `alpha`
     MultipleLinearRegression {
         lr: f32,
         epochs: usize,
         tol: Option<f32>,
-        alpha:f32
+        penalty: Penalty,
     },
+    // Regroupement k-means : x seulement, pas de cible. Sort un `Clusterer` (port `clusterer`),
+    // qu'Evaluate ne peut pas recevoir : le graphe refuse le lien.
+    KMeans {
+        k: usize,
+        max_iter: usize,
+        n_init: usize,
+        seed: u64,
+    },
+    // Rapport d'un regroupement (inertie, silhouette, taille des groupes) sur les lignes `x`,
+    // sans cible : l'équivalent d'Evaluate pour KMeans. Sort un `ClusterReport`.
+    ClusterReport,
     // Recherche sur grille + validation croisée (plis mélangés ; `split` :
     // k-fold, stratifié, ou automatique selon la tâche). À brancher sur x_train / y_train : le test
     // reste pour l'évaluation finale. Sort le meilleur modèle ré-entraîné
@@ -128,6 +145,8 @@ impl BlockKind {
             BlockKind::LogisticRegression { .. } => "LogisticRegression",
             BlockKind::GridSearch { .. } => "GridSearch",
             BlockKind::CrossValidate { .. } => "CrossValidate",
+            BlockKind::KMeans { .. } => "KMeans",
+            BlockKind::ClusterReport => "ClusterReport",
             BlockKind::Evaluate => "Evaluate",
         }
     }
@@ -165,11 +184,21 @@ impl BlockKind {
                 },
             ],
 
-            BlockKind::StandardScale | BlockKind::Impute { .. } => vec![Port {
+            BlockKind::StandardScale | BlockKind::Impute { .. } | BlockKind::KMeans { .. } => vec![Port {
                 name: X,
                 value_type: ValueType::Features,
             }],
 
+            BlockKind::ClusterReport => vec![
+                Port {
+                    name: CLUSTERER,
+                    value_type: ValueType::Clusterer,
+                },
+                Port {
+                    name: X,
+                    value_type: ValueType::Features,
+                },
+            ],
 
             BlockKind::SimpleLinearRegression
             | BlockKind::MultipleLinearRegression { .. }
@@ -270,6 +299,14 @@ impl BlockKind {
             BlockKind::Evaluate => vec![Port {
                 name: REPORT,
                 value_type: ValueType::Report,
+            }],
+            BlockKind::KMeans { .. } => vec![Port {
+                name: CLUSTERER,
+                value_type: ValueType::Clusterer,
+            }],
+            BlockKind::ClusterReport => vec![Port {
+                name: REPORT,
+                value_type: ValueType::ClusterReport,
             }],
         }
     }
@@ -373,11 +410,11 @@ impl BlockKind {
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
 
-            BlockKind::MultipleLinearRegression { lr, epochs, tol , alpha} => {
+            BlockKind::MultipleLinearRegression { lr, epochs, tol, penalty } => {
                 let x = input(inputs, X)?.as_features()?;
                 let y = target_for(inputs, Task::Regression)?;
 
-                let mut model = MultipleLinearRegression::new(*lr, *epochs).with_alpha(*alpha);
+                let mut model = MultipleLinearRegression::new(*lr, *epochs).with_penalty(*penalty);
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t);
                 }
@@ -386,11 +423,11 @@ impl BlockKind {
                 Ok(HashMap::from([(MODEL, Value::Model(Box::new(model)))]))
             }
 
-            BlockKind::LogisticRegression { lr, epochs, tol } => {
+            BlockKind::LogisticRegression { lr, epochs, tol, penalty } => {
                 let x = input(inputs, X)?.as_features()?;
                 let y = input(inputs, Y)?.as_target()?;
 
-                let mut model = LogisticRegression::new(*lr, *epochs);
+                let mut model = LogisticRegression::new(*lr, *epochs).with_penalty(*penalty);
                 if let Some(t) = tol {
                     model = model.with_tolerance(*t)
                 }
@@ -470,6 +507,19 @@ impl BlockKind {
                 )?;
 
                 Ok(HashMap::from([(VALIDATION, Value::Validation(report))]))
+            }
+
+            BlockKind::KMeans { k, max_iter, n_init, seed } => {
+                let x = input(inputs, X)?.as_features()?;
+                let mut model = KMeans::new(*k).with_max_iter(*max_iter).with_n_init(*n_init).with_seed(*seed);
+                model.fit(x)?;
+                Ok(HashMap::from([(CLUSTERER, Value::Clusterer(Box::new(model)))]))
+            }
+
+            BlockKind::ClusterReport => {
+                let model = input(inputs, CLUSTERER)?.as_clusterer()?;
+                let x = input(inputs, X)?.as_features()?;
+                Ok(HashMap::from([(REPORT, Value::ClusterReport(evaluate_clusters(model, x)?))]))
             }
 
             BlockKind::Evaluate => {
@@ -557,7 +607,7 @@ mod tests {
     use super::*;
     use crate::input_treat::dataset::{Dataset, TextColumn};
     use crate::input_treat::loader::parse_csv;
-    use crate::model::evaluate::EvaluationReport;
+    use crate::model::evaluate::{ClusteringReport, EvaluationReport};
     use crate::model_selection::{cross_validation::{CrossValidationReport, cross_validate}, grid_search::{GridSearchReport, Params}};
 
     // Lance un bloc sans s'occuper des epochs
@@ -594,6 +644,12 @@ mod tests {
             ValueType::Features => Value::Features(xs()),
             ValueType::Target => Value::Target(ys()),
             ValueType::Model => Value::Model(trained_model()),
+            ValueType::Clusterer => {
+                let mut model = KMeans::new(2);
+                model.fit(&xs()).unwrap();
+                Value::Clusterer(Box::new(model))
+            }
+            ValueType::ClusterReport => Value::ClusterReport(ClusteringReport { inertia: 0.0, silhouette: None, sizes: vec![], clusters: vec![] }),
             ValueType::Report => Value::Report(EvaluationReport::Regression {
                 r2: 1.0,
                 mae: 0.0,
@@ -639,12 +695,13 @@ mod tests {
                 lr: 0.01,
                 epochs: 1_000,
                 tol: None,
-                alpha:0.0
+                penalty: Penalty::None
             },
             BlockKind::LogisticRegression {
                 lr: 0.1,
                 epochs: 1_000,
                 tol: None,
+                penalty: Penalty::None,
             },
             BlockKind::Impute { strategy: ImputerStrategy::Mean },
             BlockKind::OneHotEncode { target: None },
@@ -655,6 +712,7 @@ mod tests {
                     lr: vec![0.01],
                     epochs: vec![1_000],
                     alpha: vec![0.0, 0.1],
+                    l1_ratio: None,
                     tol: None,
                 },
                 split: SplitKind::Auto,
@@ -671,7 +729,7 @@ mod tests {
 
     fn cross_validate_ridge(split: SplitKind) -> BlockKind {
         BlockKind::CrossValidate { fold_prep: vec![],
-            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![500], alpha: vec![0.0], tol: None },
+            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![500], alpha: vec![0.0], l1_ratio: None, tol: None },
             split,
             n_splits: 3,
             scoring: Some(Scoring::Mae),
@@ -765,7 +823,7 @@ mod tests {
         // automatique = stratifié pour un classifieur, comme avant l'ajout du choix
         assert_eq!(report(SplitKind::Auto), report(SplitKind::Stratified));
 
-        let space = SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], tol: None };
+        let space = SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], l1_ratio: None, tol: None };
         let kind = BlockKind::GridSearch { fold_prep: vec![], space, split: SplitKind::Stratified, n_splits: 5, scoring: None, seed: 42 };
         assert!(matches!(run(&kind, &inputs), Err(ForgeError::InvalidConfig { .. })));
     }
@@ -914,7 +972,7 @@ mod tests {
                 lr: 0.01,
                 epochs: 10_000,
                 tol: None,
-                alpha:0.0
+                penalty: Penalty::None
             },
         ] {
             let model_out = run(&kind, &inputs).unwrap();
@@ -949,7 +1007,7 @@ mod tests {
             lr: 0.01,
             epochs: 50,
             tol: None,
-            alpha:0.0
+            penalty: Penalty::None
         };
 
         let mut count = 0;
@@ -971,7 +1029,7 @@ mod tests {
             lr: 0.01,
             epochs: 1_000,
             tol: None,
-            alpha:0.0
+            penalty: Penalty::None
         };
 
         let mut count = 0;
@@ -1068,6 +1126,7 @@ mod tests {
             lr: 0.1,
             epochs: 5_000,
             tol: None,
+            penalty: Penalty::None,
         };
 
         let model_out = run(&kind, &inputs).unwrap();
@@ -1097,6 +1156,7 @@ mod tests {
             lr: 0.1,
             epochs: 50,
             tol: None,
+            penalty: Penalty::None,
         };
 
         let mut count = 0;
@@ -1118,6 +1178,7 @@ mod tests {
             lr: 0.1,
             epochs: 5_000,
             tol: Some(1e-4),
+            penalty: Penalty::None,
         };
 
         let mut count = 0;
@@ -1500,6 +1561,7 @@ mod tests {
                 lr: vec![0.05],
                 epochs: vec![2_000],
                 alpha: vec![1.0, 0.0, 0.1],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -1530,6 +1592,7 @@ mod tests {
                 lr: vec![0.05],
                 epochs: vec![2_000],
                 alpha: vec![1.0, 0.0],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -1574,6 +1637,7 @@ mod tests {
                 lr: vec![0.05],
                 epochs: vec![100],
                 alpha: vec![0.0, 0.5],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -1596,6 +1660,7 @@ mod tests {
                 lr: vec![0.01, 0.02],
                 epochs: vec![30],
                 alpha: vec![0.0],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -1646,6 +1711,7 @@ mod tests {
                 lr: vec![0.01],
                 epochs: vec![10],
                 alpha: vec![0.0],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -1720,7 +1786,7 @@ mod tests {
         let y = Value::Target(binary_ys());
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch { fold_prep: vec![],
-            space: SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![20, 40], tol: None },
+            space: SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![20, 40], alpha: None, l1_ratio: None, tol: None },
             split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
@@ -1788,7 +1854,7 @@ mod tests {
         let data = prepared_species();
         let train = HashMap::from([(X, &data[X_TRAIN]), (Y, &data[Y_TRAIN])]);
         let tree = BlockKind::DecisionTree { task: Task::Classification, max_depth: None, min_samples_split: 2 };
-        for kind in [tree, BlockKind::KNearestNeighbors { k: 1 }, BlockKind::LogisticRegression { lr: 0.01, epochs: 50, tol: None }] {
+        for kind in [tree, BlockKind::KNearestNeighbors { k: 1 }, BlockKind::LogisticRegression { lr: 0.01, epochs: 50, tol: None, penalty: Penalty::None }] {
             let model = run(&kind, &train).unwrap();
             let eval = HashMap::from([(MODEL, &model[MODEL]), (X, &data[X_TEST]), (Y, &data[Y_TEST])]);
             let out = run(&BlockKind::Evaluate, &eval).unwrap();
@@ -1843,7 +1909,7 @@ mod tests {
         let names = ["lys", "rose", "tulipe"].map(String::from).to_vec();
         let y = Value::target((0..12).map(|i| (i / 4) as f32).collect(), names.clone());
         for kind in [
-            BlockKind::LogisticRegression { lr: 0.1, epochs: 5, tol: None },
+            BlockKind::LogisticRegression { lr: 0.1, epochs: 5, tol: None, penalty: Penalty::None },
             BlockKind::KNearestNeighbors { k: 1 },
             BlockKind::DecisionTree { task: Task::Classification, max_depth: None, min_samples_split: 2 },
             BlockKind::GridSearch {
@@ -1968,12 +2034,12 @@ mod tests {
         let train = HashMap::from([(X, &data[X_TRAIN]), (Y, &data[Y_TRAIN])]);
         for kind in [
             BlockKind::SimpleLinearRegression,
-            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 5, tol: None, alpha: 0.0 },
+            BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 5, tol: None, penalty: Penalty::None },
             BlockKind::DecisionTree { task: Task::Regression, max_depth: None, min_samples_split: 2 },
             cross_validate_ridge(SplitKind::Auto),
             BlockKind::GridSearch {
                 fold_prep: vec![],
-                space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], tol: None },
+                space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![5], alpha: vec![0.0], l1_ratio: None, tol: None },
                 split: SplitKind::Auto,
                 n_splits: 3,
                 scoring: None,
@@ -2007,7 +2073,7 @@ mod tests {
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         for space in [
             SearchSpace::KNearestNeighbors { k: vec![1, 3] },
-            SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![10], tol: None },
+            SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![10], alpha: None, l1_ratio: None, tol: None },
         ] {
             let kind = BlockKind::GridSearch { fold_prep: vec![], space, split: SplitKind::Auto, n_splits: 2, scoring: None, seed: 0 };
             let out = run(&kind, &inputs).unwrap();
@@ -2022,7 +2088,7 @@ mod tests {
         let y = sample(ValueType::Target);
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch { fold_prep: vec![],
-            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![200], alpha: vec![0.0], tol: Some(0.0) },
+            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![200], alpha: vec![0.0], l1_ratio: None, tol: Some(0.0) },
             split: SplitKind::Auto,
             n_splits: 2,
             scoring: Some(Scoring::Mae),
@@ -2037,7 +2103,7 @@ mod tests {
         let y = sample(ValueType::Target);
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
         let kind = BlockKind::GridSearch { fold_prep: vec![],
-            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![10], alpha: vec![0.0], tol: Some(-1.0) },
+            space: SearchSpace::MultipleLinearRegression { lr: vec![0.01], epochs: vec![10], alpha: vec![0.0], l1_ratio: None, tol: Some(-1.0) },
             split: SplitKind::Auto,
             n_splits: 2,
             scoring: None,
@@ -2056,6 +2122,7 @@ mod tests {
                 lr: vec![0.01, 0.02],
                 epochs: vec![30],
                 alpha: vec![0.0],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
@@ -2111,7 +2178,7 @@ mod tests {
         let x = sample(ValueType::Features);
         let y = sample(ValueType::Target);
         let inputs = HashMap::from([(X, &x), (Y, &y)]);
-        let kind = BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 10, tol: None, alpha: 0.0 };
+        let kind = BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 10, tol: None, penalty: Penalty::None };
         let mut progress = 0;
         kind.run_with_events(&inputs, &mut |e| {
             if let BlockEvent::Progress { .. } = e {
@@ -2145,7 +2212,7 @@ mod tests {
         let mut scaler = StandardScaler::new();
         scaler.fit(&raw).unwrap();
         let (x, raw) = (Value::Features(scaler.transform(&raw).unwrap()), Value::Features(raw));
-        let space = || SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![300], alpha: vec![0.0], tol: None };
+        let space = || SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![300], alpha: vec![0.0], l1_ratio: None, tol: None };
         let search = |fold_prep| BlockKind::GridSearch { space: space(), split: SplitKind::KFold, n_splits: 3, scoring: None, seed: 42, fold_prep };
 
         assert!(search(vec![]).inputs().iter().all(|p| p.name != X_RAW));
@@ -2157,9 +2224,50 @@ mod tests {
         assert_eq!(out[SEARCH].as_search().unwrap().best_score, cv[VALIDATION].as_validation().unwrap().mean);
 
         // même modèle final qu'un bloc modèle branché sur les lignes préparées
-        let plain = BlockKind::MultipleLinearRegression { lr: 0.1, epochs: 300, tol: None, alpha: 0.0 };
+        let plain = BlockKind::MultipleLinearRegression { lr: 0.1, epochs: 300, tol: None, penalty: Penalty::None };
         let plain = run(&plain, &HashMap::from([(X, &x), (Y, &y)])).unwrap();
         let predict = |v: &Value| v.as_model().unwrap().predict(x.as_features().unwrap()).unwrap();
         assert_eq!(predict(&out[MODEL]), predict(&plain[MODEL]));
+    }
+
+    // Deux groupes bien séparés, autour de 0 et de 10
+    fn two_groups() -> Vec<Vec<f32>> {
+        (0..12).map(|i| vec![if i < 6 { 0.0 } else { 10.0 } + (i % 6) as f32 * 0.3, (i % 3) as f32 * 0.2]).collect()
+    }
+
+    #[test]
+    fn kmeans_block_needs_only_x_and_cluster_report_describes_it() {
+        let kmeans = BlockKind::KMeans { k: 2, max_iter: 100, n_init: 3, seed: 1 };
+        assert_eq!(kmeans.inputs().iter().map(|p| p.name).collect::<Vec<_>>(), [X]);
+        assert_eq!(BlockKind::ClusterReport.inputs().iter().map(|p| p.name).collect::<Vec<_>>(), [CLUSTERER, X]);
+        let x = Value::Features(two_groups());
+        let out = run(&kmeans, &HashMap::from([(X, &x)])).unwrap();
+        let model = &out[CLUSTERER];
+        assert_eq!(model.as_clusterer().unwrap().centers().len(), 2);
+
+        let report = run(&BlockKind::ClusterReport, &HashMap::from([(CLUSTERER, model), (X, &x)])).unwrap();
+        let report = report[REPORT].as_cluster_report().unwrap();
+        assert_eq!(report.sizes, [6, 6]);
+        assert!(report.silhouette.unwrap() > 0.9, "{:?}", report.silhouette);
+        assert!(report.inertia > 0.0 && report.clusters.len() == 12);
+        // le mauvais genre de modèle : une erreur typée, à l'exécution comme dans le graphe
+        let y = Value::Target(vec![0.0; 12]);
+        let to_evaluate = run(&BlockKind::Evaluate, &HashMap::from([(MODEL, model), (X, &x), (Y, &y)]));
+        assert!(matches!(to_evaluate, Err(ForgeError::TypeMissMatch { .. })));
+        let linear = Value::Model(trained_model());
+        let xs = Value::Features(xs());
+        let to_report = run(&BlockKind::ClusterReport, &HashMap::from([(CLUSTERER, &linear), (X, &xs)]));
+        assert!(matches!(to_report, Err(ForgeError::TypeMissMatch { .. })));
+    }
+
+    #[test]
+    fn penalties_reach_the_models_of_the_blocks() {
+        let x = Value::Features(xs());
+        let y = Value::Target(ys());
+        let kind = BlockKind::MultipleLinearRegression { lr: 0.01, epochs: 50, tol: None, penalty: Penalty::L1 { alpha: -1.0 } };
+        assert!(matches!(run(&kind, &HashMap::from([(X, &x), (Y, &y)])), Err(ForgeError::InvalidParameter { .. })));
+        let labels = Value::Target((0..10).map(|i| f32::from(u8::from(i > 4))).collect());
+        let kind = BlockKind::LogisticRegression { lr: 0.1, epochs: 50, tol: None, penalty: Penalty::ElasticNet { alpha: 0.1, l1_ratio: 2.0 } };
+        assert!(matches!(run(&kind, &HashMap::from([(X, &x), (Y, &labels)])), Err(ForgeError::InvalidParameter { .. })));
     }
 }

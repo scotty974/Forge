@@ -1,6 +1,6 @@
 use crate::{
     error::error::ForgeError, model::{
-        callback::{Control, EpochInfo}, model::{Model, Task}, persist::SavedModel,
+        callback::{Control, EpochInfo}, model::{Model, Task}, penalty::Penalty, persist::SavedModel,
     },
 };
 
@@ -11,7 +11,8 @@ pub struct MultipleLinearRegression {
     epoch: usize,
     loss_history: Vec<f32>,
     tol: Option<f32>,
-    alpha: f32
+    // pénalité sur les poids (Ridge, Lasso, Elastic Net) ; le biais n'est jamais pénalisé
+    penalty: Penalty,
 }
 
 impl MultipleLinearRegression {
@@ -24,7 +25,7 @@ impl MultipleLinearRegression {
             lr: lr,
             loss_history: Vec::new(),
             tol: None,
-            alpha: 0.0,
+            penalty: Penalty::None,
         }
     }
 
@@ -46,10 +47,25 @@ impl MultipleLinearRegression {
         self.bias
     }
 
+    /// Régression Ridge : pénalité L2 `alpha · Σw²` (voir `Penalty`). Raccourci de
+    /// `with_penalty(Penalty::L2 { alpha })` : remplace la pénalité déjà choisie, et le
+    /// dernier appel de `with_alpha` ou `with_penalty` l'emporte.
     pub fn with_alpha(mut self, alpha:f32)-> Self {
-        self.alpha = alpha;
+        self.penalty = Penalty::L2 { alpha };
         self
     }
+
+    /// Pénalité sur les poids : Ridge (L2), Lasso (L1) ou Elastic Net (voir `Penalty`).
+    /// Remplace celle de `with_alpha` : le dernier appel des deux l'emporte.
+    pub fn with_penalty(mut self, penalty: Penalty) -> Self {
+        self.penalty = penalty;
+        self
+    }
+
+    pub fn penalty(&self) -> Penalty {
+        self.penalty
+    }
+
     pub fn loss_history(&self) -> &[f32] {
         &self.loss_history
     }
@@ -114,6 +130,7 @@ impl Model for MultipleLinearRegression {
             });
         }
 
+        self.penalty.check("MultipleLinearRegression::fit")?;
         self.loss_history.clear();
         let n_samples = x.len();
         let n_features = x[0].len();
@@ -131,6 +148,7 @@ impl Model for MultipleLinearRegression {
         self.bias = 0.0;
         let n = n_samples as f32;
         let mut grad = vec![0.0f32; n_features];
+        // `with_alpha(a)` donne L2 { alpha: a } : le pas explicite refait les calculs de Ridge
 
         for epoch in 1..=self.epoch {
             // Un seul passage ligne par ligne : prédiction, erreur, gradients et MSE.
@@ -148,13 +166,13 @@ impl Model for MultipleLinearRegression {
                 sum_sq += e * e;
             }
 
-            for (w, g) in self.weights.iter_mut().zip(&grad) {
-                *w -= self.lr * (2.0 * g / n + 2.0 * self.alpha * *w);
-            }
+            // gradient explicite de la part L2 (le calcul de Ridge, inchangé), puis seuil doux
+            // de la part L1 (des poids tombent exactement à 0)
+            self.penalty.explicit_step(&mut self.weights, grad.iter().map(|g| 2.0 * g / n), self.lr);
             self.bias -= self.lr * (2.0 * (sum_error / n));
 
             let mse = sum_sq / n;
-            let penalty = self.alpha * self.weights.iter().map(|w|w*w).sum::<f32>();
+            let penalty = self.penalty.value(&self.weights);
             let loss = mse + penalty;
             if !loss.is_finite() {
                 return Err(ForgeError::Diverged { epoch });
@@ -430,5 +448,80 @@ mod test {
 
         assert!((model.weights()[0] - w_expected).abs() < 1e-2, "w = {}, attendu {w_expected}", model.weights()[0]);
         assert!((model.bias() - b_expected).abs() < 1e-1, "b = {}, attendu {b_expected}", model.bias());
+    }
+
+    /// 8 lignes, 3 colonnes : y = 2·x0 − x1 + 0.5 + bruit ; x2 ne sert à rien.
+    fn sparse_data() -> (Vec<Vec<f32>>, Vec<f32>) {
+        let x = [[0.5, 1.0, -0.3], [1.5, -0.5, 0.2], [-1.0, 0.8, 0.1], [2.0, 0.3, -0.2], [-0.5, -1.2, 0.4], [1.0, 1.5, -0.1], [0.0, -0.7, 0.3], [-1.5, 0.2, -0.4]];
+        let noise = [0.1, -0.2, 0.05, 0.0, 0.15, -0.1, 0.2, -0.05];
+        let y = x.iter().zip(noise).map(|(r, e)| 2.0 * r[0] - r[1] + 0.5 + e).collect();
+        (x.map(|r| r.to_vec()).to_vec(), y)
+    }
+
+    // Gradient de la MSE au point trouvé, colonne par colonne
+    fn mse_gradient(m: &MultipleLinearRegression, x: &[Vec<f32>], y: &[f32]) -> Vec<f32> {
+        let pred = m.predict(x).unwrap();
+        (0..x[0].len()).map(|j| 2.0 * x.iter().zip(&pred).zip(y).map(|((r, p), t)| (p - t) * r[j]).sum::<f32>() / y.len() as f32).collect()
+    }
+
+    #[test]
+    fn lasso_and_elastic_net_match_sklearn_and_zero_the_useless_column() {
+        let (x, y) = sparse_data();
+        // scikit-learn 1.8 : Lasso(alpha = a / 2) ; ElasticNet(alpha = a·r/2 + a·(1 − r),
+        // l1_ratio = (a·r/2) / alpha) : sa perte vaut la moitié de la nôtre
+        let cases = [
+            (Penalty::L1 { alpha: 0.3 }, [1.8263368, -0.8140364, 0.0], 0.5296222),
+            (Penalty::ElasticNet { alpha: 0.3, l1_ratio: 0.5 }, [1.6841016, -0.7414887, 0.0], 0.5524851),
+        ];
+        for (penalty, weights, bias) in cases {
+            let mut m = MultipleLinearRegression::new(0.05, 50_000).with_penalty(penalty);
+            m.fit(&x, &y).unwrap();
+            for (w, e) in m.weights().iter().zip(weights) {
+                assert!((w - e).abs() < 1e-3, "{penalty:?} : {:?} != {weights:?}", m.weights());
+            }
+            assert!((m.bias() - bias).abs() < 1e-3, "{penalty:?} : {}", m.bias());
+            // un zéro exact, pas un tout petit nombre
+            assert_eq!(m.weights()[2], 0.0, "{penalty:?}");
+
+            // conditions d'optimalité : poids non nul, g + l1·signe(w) + 2·l2·w = 0 ;
+            // poids nul, |g| <= l1
+            let (l1, l2) = penalty.coefficients();
+            for (g, w) in mse_gradient(&m, &x, &y).iter().zip(m.weights()) {
+                if *w == 0.0 {
+                    assert!(g.abs() <= l1 + 1e-4, "{penalty:?} : |{g}| > {l1}");
+                } else {
+                    assert!((g + l1 * w.signum() + 2.0 * l2 * w).abs() < 1e-3, "{penalty:?} : {g}, {w}");
+                }
+            }
+            // la perte notée comprend la pénalité
+            let last = *m.loss_history().last().unwrap();
+            let mse = crate::metrics::error::mse::mean_squared_error(&y, &m.predict(&x).unwrap()).unwrap();
+            assert!((last - (mse + penalty.value(m.weights()))).abs() < 1e-4, "{last}");
+        }
+    }
+
+    #[test]
+    fn elastic_net_ends_are_exactly_ridge_and_lasso() {
+        let (x, y) = sparse_data();
+        let fit = |p| {
+            let mut m = MultipleLinearRegression::new(0.05, 300).with_penalty(p);
+            m.fit(&x, &y).unwrap();
+            (m.weights().iter().map(|w| w.to_bits()).collect::<Vec<_>>(), m.bias().to_bits(), m.loss_history().to_vec())
+        };
+        let ridge = MultipleLinearRegression::new(0.05, 300).with_alpha(0.3);
+        assert_eq!(ridge.penalty(), Penalty::L2 { alpha: 0.3 });
+        assert_eq!(fit(Penalty::ElasticNet { alpha: 0.3, l1_ratio: 0.0 }), fit(Penalty::L2 { alpha: 0.3 }));
+        assert_eq!(fit(Penalty::ElasticNet { alpha: 0.3, l1_ratio: 1.0 }), fit(Penalty::L1 { alpha: 0.3 }));
+        assert_eq!(fit(Penalty::L2 { alpha: 0.0 }), fit(Penalty::None));
+    }
+
+    #[test]
+    fn bad_penalties_are_refused_before_training() {
+        let (x, y) = sparse_data();
+        for p in [Penalty::L1 { alpha: -1.0 }, Penalty::L2 { alpha: f32::NAN }, Penalty::ElasticNet { alpha: 1.0, l1_ratio: 1.5 }] {
+            let mut m = MultipleLinearRegression::new(0.05, 10).with_penalty(p);
+            assert!(matches!(m.fit(&x, &y), Err(ForgeError::InvalidParameter { .. })), "{p:?}");
+            assert!(m.loss_history().is_empty());
+        }
     }
 }

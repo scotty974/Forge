@@ -2,7 +2,7 @@ use crate::{
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression},
     error::error::ForgeError,
     linear::multiple_linear::MultipleLinearRegression,
-    model::model::{Model, Task},
+    model::{model::{Model, Task}, penalty::Penalty},
     model_selection::grid_search::{ParamGrid, Params},
     tree::decision_tree::DecisionTree,
 };
@@ -10,6 +10,7 @@ use crate::{
 pub const LR: &str = "lr";
 pub const EPOCHS: &str = "epochs";
 pub const ALPHA: &str = "alpha";
+pub const L1_RATIO: &str = "l1_ratio";
 pub const K: &str = "k";
 pub const MAX_DEPTH: &str = "max_depth";
 pub const MIN_SAMPLES_SPLIT: &str = "min_samples_split";
@@ -19,16 +20,24 @@ pub const MIN_SAMPLES_SPLIT: &str = "min_samples_split";
 /// (La régression linéaire simple n'a pas d'hyperparamètre : rien à chercher.)
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchSpace {
-    /// Régression linéaire multiple ; `alpha` > 0 donne une régression Ridge.
+    /// Régression linéaire multiple ; `alpha` > 0 donne une pénalité (voir `Penalty`) :
+    /// Ridge sans `l1_ratio`, Elastic Net sinon (`l1_ratio` 1 : Lasso).
     MultipleLinearRegression {
         lr: Vec<f32>,
         epochs: Vec<usize>,
         alpha: Vec<f32>,
+        /// `None` : pas cherché, Ridge pur (part L1 nulle).
+        l1_ratio: Option<Vec<f32>>,
         tol: Option<f32>,
     },
+    /// Régression logistique ; `alpha` : pénalité sur les poids, comme la régression
+    /// linéaire. `None` : sans pénalité, pas cherché.
     LogisticRegression {
         lr: Vec<f32>,
         epochs: Vec<usize>,
+        alpha: Option<Vec<f32>>,
+        /// `None` : pas cherché, part L1 nulle (Ridge). Ignoré sans `alpha`.
+        l1_ratio: Option<Vec<f32>>,
         tol: Option<f32>,
     },
     KNearestNeighbors {
@@ -74,16 +83,26 @@ impl SearchSpace {
         Ok(candidates.remove(0))
     }
 
-    /// La grille correspondante (noms : `lr`, `epochs`, `alpha`, `k`,
+    /// La grille correspondante (noms : `lr`, `epochs`, `alpha`, `l1_ratio`, `k`,
     /// `max_depth`, `min_samples_split`).
     pub fn param_grid(&self) -> ParamGrid {
         match self {
-            SearchSpace::MultipleLinearRegression { lr, epochs, alpha, .. } => ParamGrid::new()
-                .add_f32(LR, lr)
-                .add_usize(EPOCHS, epochs)
-                .add_f32(ALPHA, alpha),
-            SearchSpace::LogisticRegression { lr, epochs, .. } => {
-                ParamGrid::new().add_f32(LR, lr).add_usize(EPOCHS, epochs)
+            SearchSpace::MultipleLinearRegression { lr, epochs, alpha, l1_ratio, .. } => {
+                let grid = ParamGrid::new().add_f32(LR, lr).add_usize(EPOCHS, epochs).add_f32(ALPHA, alpha);
+                match l1_ratio {
+                    Some(ratios) => grid.add_f32(L1_RATIO, ratios),
+                    None => grid,
+                }
+            }
+            SearchSpace::LogisticRegression { lr, epochs, alpha, l1_ratio, .. } => {
+                let mut grid = ParamGrid::new().add_f32(LR, lr).add_usize(EPOCHS, epochs);
+                if let Some(alphas) = alpha {
+                    grid = grid.add_f32(ALPHA, alphas);
+                    if let Some(ratios) = l1_ratio {
+                        grid = grid.add_f32(L1_RATIO, ratios);
+                    }
+                }
+                grid
             }
             SearchSpace::KNearestNeighbors { k } => ParamGrid::new().add_usize(K, k),
             SearchSpace::DecisionTree { max_depth, min_samples_split, .. } => {
@@ -97,20 +116,28 @@ impl SearchSpace {
     }
 
     /// Construit un modèle neuf pour un candidat de `param_grid`.
-    /// Refuse lr <= 0, epochs = 0, alpha < 0, tol < 0, k = 0, max_depth = 0 et
-    /// min_samples_split < 2 (valeurs non finies comprises).
+    /// Refuse lr <= 0, epochs = 0, alpha < 0, l1_ratio hors de [0, 1], tol < 0, k = 0,
+    /// max_depth = 0 et min_samples_split < 2 (valeurs non finies comprises).
     pub fn build(&self, params: &Params) -> Result<Box<dyn Model>, ForgeError> {
         Ok(match self {
-            SearchSpace::MultipleLinearRegression { tol, .. } => {
-                let mut m = MultipleLinearRegression::new(lr(params)?, epochs(params)?)
-                    .with_alpha(alpha(params)?);
+            SearchSpace::MultipleLinearRegression { tol, l1_ratio, .. } => {
+                let mut m = MultipleLinearRegression::new(lr(params)?, epochs(params)?);
+                // sans l1_ratio : `with_alpha`, la Ridge d'avant
+                m = match l1_ratio {
+                    None => m.with_alpha(alpha(params)?),
+                    Some(_) => m.with_penalty(Penalty::ElasticNet { alpha: alpha(params)?, l1_ratio: ratio(params)? }),
+                };
                 if let Some(t) = tol {
                     m = m.with_tolerance(tolerance(*t)?);
                 }
                 Box::new(m)
             }
-            SearchSpace::LogisticRegression { tol, .. } => {
+            SearchSpace::LogisticRegression { tol, alpha: alphas, l1_ratio, .. } => {
                 let mut m = LogisticRegression::new(lr(params)?, epochs(params)?);
+                if alphas.is_some() {
+                    let l1_ratio = if l1_ratio.is_some() { ratio(params)? } else { 0.0 };
+                    m = m.with_penalty(Penalty::ElasticNet { alpha: alpha(params)?, l1_ratio });
+                }
                 if let Some(t) = tol {
                     m = m.with_tolerance(tolerance(*t)?);
                 }
@@ -173,6 +200,14 @@ fn alpha(params: &Params) -> Result<f32, ForgeError> {
     Ok(v)
 }
 
+fn ratio(params: &Params) -> Result<f32, ForgeError> {
+    let v = params.get_f32(L1_RATIO)?;
+    if !(0.0..=1.0).contains(&v) {
+        return Err(invalid(L1_RATIO, v, "between 0 and 1"));
+    }
+    Ok(v)
+}
+
 fn tolerance(t: f32) -> Result<f32, ForgeError> {
     if !(t >= 0.0 && t.is_finite()) {
         return Err(invalid("tol", t, "a finite value >= 0"));
@@ -190,12 +225,13 @@ mod tests {
             lr: vec![0.1, 0.01],
             epochs: vec![50],
             alpha: vec![0.0, 0.5, 1.0],
+            l1_ratio: None,
             tol,
         }
     }
 
     fn logistic_space(tol: Option<f32>) -> SearchSpace {
-        SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![50, 100], tol }
+        SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![50, 100], alpha: None, l1_ratio: None, tol }
     }
 
     fn params(values: &[(&'static str, ParamValue)]) -> Params {
@@ -221,8 +257,8 @@ mod tests {
     #[test]
     fn task_matches_the_built_model() {
         let spaces = [
-            SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![5], alpha: vec![0.0], tol: None },
-            SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![5], tol: None },
+            SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![5], alpha: vec![0.0], l1_ratio: None, tol: None },
+            SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![5], alpha: None, l1_ratio: None, tol: None },
             SearchSpace::KNearestNeighbors { k: vec![3] },
         ];
         for s in spaces {
@@ -486,5 +522,23 @@ mod tests {
         let mut m = linear_space(Some(0.0)).build(&linear_params(0.1, 20, 0.0)).unwrap();
         m.fit(&x, &y).unwrap();
         assert!(m.loss_history().len() <= 20 && !m.loss_history().is_empty());
+    }
+
+
+    #[test]
+    fn l1_ratio_is_searched_only_when_given() {
+        let with_ratio = SearchSpace::MultipleLinearRegression { lr: vec![0.1], epochs: vec![5], alpha: vec![0.1, 1.0], l1_ratio: Some(vec![0.0, 0.5, 1.0]), tol: None };
+        assert_eq!(with_ratio.param_grid().candidates().unwrap().len(), 6);
+        assert_eq!(linear_space(None).param_grid().candidates().unwrap().len(), 6);
+        let logistic = SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![5], alpha: None, l1_ratio: Some(vec![0.5]), tol: None };
+        // sans alpha, pas de pénalité : l1_ratio est ignoré
+        assert_eq!(logistic.param_grid().candidates().unwrap().len(), 1);
+        let logistic = SearchSpace::LogisticRegression { lr: vec![0.1], epochs: vec![5], alpha: Some(vec![0.1, 0.2]), l1_ratio: Some(vec![0.5]), tol: None };
+        assert_eq!(logistic.param_grid().candidates().unwrap().len(), 2);
+        let bad = params(&[(LR, ParamValue::F32(0.1)), (EPOCHS, ParamValue::Usize(5)), (ALPHA, ParamValue::F32(0.1)), (L1_RATIO, ParamValue::F32(1.5))]);
+        assert!(matches!(with_ratio.build(&bad), Err(ForgeError::InvalidParameter { name: "l1_ratio", .. })));
+        assert!(matches!(logistic.build(&bad), Err(ForgeError::InvalidParameter { name: "l1_ratio", .. })));
+        let good = params(&[(LR, ParamValue::F32(0.1)), (EPOCHS, ParamValue::Usize(5)), (ALPHA, ParamValue::F32(0.1)), (L1_RATIO, ParamValue::F32(0.5))]);
+        assert!(with_ratio.build(&good).is_ok() && logistic.build(&good).is_ok());
     }
 }

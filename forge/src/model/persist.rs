@@ -17,7 +17,8 @@
 //! ```
 //!
 //! Un modèle à plus de deux classes, ou une cible texte (`class_names`), donne un fichier de
-//! version 2, qu'un programme plus ancien refuse. Les autres restent en version 1.
+//! version 2, et un regroupement k-means un fichier de version 3 : un programme plus ancien
+//! les refuse. Les autres restent en version 1.
 //!
 //! Les champs inconnus sont ignorés à la lecture : un programme peut y ajouter les siens.
 
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression},
+    cluster::{Clusterer, kmeans::KMeans},
     error::error::ForgeError,
     linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression},
     metrics::classification::{
@@ -43,7 +45,7 @@ use crate::{
 
 pub const FORMAT: &str = "forge/model";
 /// Version la plus récente que ce programme sait lire (voir `ModelFile::needed_version`).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 const CONTEXT: &str = "ModelFile";
 
@@ -204,6 +206,94 @@ impl SavedModel {
     }
 }
 
+/// Ce qu'un modèle de regroupement a appris (voir `Clusterer`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SavedClusterer {
+    /// K-means : un centre par groupe ; une ligne va au plus proche.
+    KMeans { centers: Vec<Vec<f32>> },
+}
+
+impl SavedClusterer {
+    // les valeurs de `type` de ces modèles dans le fichier
+    const TYPES: [&str; 1] = ["k_means"];
+
+    /// Nombre de colonnes attendues.
+    pub fn n_features(&self) -> usize {
+        match self {
+            SavedClusterer::KMeans { centers } => centers.first().map_or(0, Vec::len),
+        }
+    }
+
+    fn check(&self) -> Result<(), ForgeError> {
+        match self {
+            SavedClusterer::KMeans { centers } => {
+                let width = self.n_features();
+                if centers.is_empty() || width == 0 || centers.iter().any(|c| c.len() != width) {
+                    return Err(invalid("k-means needs at least one centre, all with the same number of columns"));
+                }
+                if centers.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(invalid("the model has a non-finite centre value"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn build(&self) -> Box<dyn Clusterer + Send + Sync> {
+        match self.clone() {
+            SavedClusterer::KMeans { centers } => Box::new(KMeans::from_centers(centers)),
+        }
+    }
+}
+
+/// Ce que tient un fichier : un modèle qui prédit une cible, ou un regroupement. Dans le
+/// JSON, rien ne les sépare : c'est le `type` du modèle qui le dit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SavedEstimator {
+    Model(SavedModel),
+    Clusterer(SavedClusterer),
+}
+
+impl SavedEstimator {
+    pub fn n_features(&self) -> usize {
+        match self {
+            SavedEstimator::Model(m) => m.n_features(),
+            SavedEstimator::Clusterer(c) => c.n_features(),
+        }
+    }
+
+    fn check(&self) -> Result<(), ForgeError> {
+        match self {
+            SavedEstimator::Model(m) => m.check(),
+            SavedEstimator::Clusterer(c) => c.check(),
+        }
+    }
+}
+
+impl Serialize for SavedEstimator {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            SavedEstimator::Model(m) => m.serialize(s),
+            SavedEstimator::Clusterer(c) => c.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedEstimator {
+    // d'après `type`, pour garder les messages d'erreur précis de chaque enum
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let clusterer = value.get("type").and_then(|t| t.as_str()).is_some_and(|t| SavedClusterer::TYPES.contains(&t));
+        let parsed = if clusterer {
+            SavedClusterer::deserialize(value).map(SavedEstimator::Clusterer)
+        } else {
+            SavedModel::deserialize(value).map(SavedEstimator::Model)
+        };
+        parsed.map_err(serde::de::Error::custom)
+    }
+}
+
 /// Une étape de préparation déjà apprise.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -272,13 +362,21 @@ pub struct ModelFile {
     /// Étapes à appliquer aux colonnes, dans l'ordre.
     #[serde(default)]
     pub prep: Vec<SavedStep>,
-    pub model: SavedModel,
+    pub model: SavedEstimator,
 }
 
 impl ModelFile {
     /// `features` : le nom de chaque colonne reçue par le modèle, dans l'ordre.
     pub fn new(model: &dyn Model, features: Vec<String>) -> Result<Self, ForgeError> {
-        let model = model.to_saved()?;
+        Self::from_saved(SavedEstimator::Model(model.to_saved()?), features)
+    }
+
+    /// Comme `new`, pour un modèle de regroupement (k-means : fichier de version 3).
+    pub fn new_clusterer(model: &dyn Clusterer, features: Vec<String>) -> Result<Self, ForgeError> {
+        Self::from_saved(SavedEstimator::Clusterer(model.to_saved()?), features)
+    }
+
+    fn from_saved(model: SavedEstimator, features: Vec<String>) -> Result<Self, ForgeError> {
         let mut file = ModelFile {
             format: FORMAT.into(),
             version: 1,
@@ -297,7 +395,11 @@ impl ModelFile {
     /// La plus petite version qui sait décrire ce modèle : un programme plus ancien doit
     /// continuer à lire ce qu'il comprend, et refuser le reste.
     fn needed_version(&self) -> u32 {
-        if self.model.is_multiclass() || !self.class_names.is_empty() { 2 } else { 1 }
+        match &self.model {
+            SavedEstimator::Clusterer(_) => 3,
+            SavedEstimator::Model(m) if m.is_multiclass() || !self.class_names.is_empty() => 2,
+            SavedEstimator::Model(_) => 1,
+        }
     }
 
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
@@ -337,7 +439,10 @@ impl ModelFile {
         self.model.check()?;
         // 0 : jamais écrit par Forge, mais toujours lu comme un fichier de version 1
         if self.version.max(1) < self.needed_version() {
-            return Err(invalid(format!("version {} can't hold more than two classes, or class names", self.version)));
+            return Err(invalid(format!(
+                "version {} can't hold this model (more than two classes and class names need version 2, k-means version 3)",
+                self.version
+            )));
         }
         self.check_class_names()?;
         let n = self.model.n_features();
@@ -356,7 +461,10 @@ impl ModelFile {
         if names.is_empty() {
             return Ok(());
         }
-        let classes = self.model.classes().ok_or_else(|| invalid("class names on a regression model"))?;
+        let classes = match &self.model {
+            SavedEstimator::Clusterer(_) => return Err(invalid("class names on a k-means model : a clustering model has no classes")),
+            SavedEstimator::Model(m) => m.classes().ok_or_else(|| invalid("class names on a regression model"))?,
+        };
         check_names(CONTEXT, names)?;
         match classes.iter().find(|c| class_name(names, **c).is_none()) {
             Some(c) => Err(invalid(format!("class {c} has no name"))),
@@ -397,9 +505,39 @@ impl ModelFile {
 
     /// Le modèle, qui reçoit des lignes brutes (dans l'ordre de `features`) et applique
     /// lui-même la préparation. Il prédit seulement : `fit` renvoie une erreur.
+    ///
+    /// Un fichier de regroupement est refusé (`InvalidConfig`) : voir `build_clusterer`, ou
+    /// `build_estimator` pour accepter les deux.
     pub fn build(&self) -> Result<LoadedModel, ForgeError> {
+        match self.build_estimator()? {
+            LoadedEstimator::Model(m) => Ok(m),
+            LoadedEstimator::Clusterer(c) => Err(invalid(format!(
+                "this file holds a clustering model ({}), which predicts no target : load it with build_clusterer",
+                c.name()
+            ))),
+        }
+    }
+
+    /// Le modèle de regroupement d'un fichier, qui applique lui-même la préparation. Un
+    /// modèle qui prédit une cible est refusé (`InvalidConfig`) : voir `build`.
+    pub fn build_clusterer(&self) -> Result<LoadedClusterer, ForgeError> {
+        match self.build_estimator()? {
+            LoadedEstimator::Clusterer(c) => Ok(c),
+            LoadedEstimator::Model(m) => Err(invalid(format!(
+                "this file holds {}, which predicts a target : load it with build",
+                m.name()
+            ))),
+        }
+    }
+
+    /// Le modèle du fichier, quel qu'il soit.
+    pub fn build_estimator(&self) -> Result<LoadedEstimator, ForgeError> {
         self.check()?;
-        Ok(LoadedModel { prep: self.prep.clone(), model: self.model.build() })
+        let prep = self.prep.clone();
+        Ok(match &self.model {
+            SavedEstimator::Model(m) => LoadedEstimator::Model(LoadedModel { prep, model: m.build() }),
+            SavedEstimator::Clusterer(c) => LoadedEstimator::Clusterer(LoadedClusterer { prep, model: c.build() }),
+        })
     }
 
     /// Une ligne pour `build`, à partir des valeurs du fichier d'origine : nom de colonne →
@@ -439,6 +577,59 @@ impl ModelFile {
     }
 }
 
+/// Le modèle d'un fichier : il prédit une cible, ou range les lignes en groupes.
+pub enum LoadedEstimator {
+    Model(LoadedModel),
+    Clusterer(LoadedClusterer),
+}
+
+/// Un modèle de regroupement relu : préparation déjà apprise, puis modèle. Il ne change
+/// plus, et peut répondre depuis plusieurs threads à la fois. `centers` sont ceux du
+/// modèle, donc après la préparation (normalisés, par exemple).
+pub struct LoadedClusterer {
+    prep: Vec<SavedStep>,
+    model: Box<dyn Clusterer + Send + Sync>,
+}
+
+impl Clusterer for LoadedClusterer {
+    fn fit(&mut self, _x: &[Vec<f32>]) -> Result<(), ForgeError> {
+        Err(ForgeError::InvalidConfig {
+            context: "LoadedClusterer::fit",
+            reason: "a loaded model only predicts : its training settings are not in the file".into(),
+        })
+    }
+
+    fn predict(&self, x: &[Vec<f32>]) -> Result<Vec<usize>, ForgeError> {
+        self.model.predict(&transform(&self.prep, x)?)
+    }
+
+    fn transform(&self, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ForgeError> {
+        self.model.transform(&transform(&self.prep, x)?)
+    }
+
+    // une seule préparation pour les groupes et les distances
+    fn assign(&self, x: &[Vec<f32>]) -> Result<(Vec<usize>, Vec<Vec<f32>>), ForgeError> {
+        self.model.assign(&transform(&self.prep, x)?)
+    }
+
+    fn centers(&self) -> &[Vec<f32>] {
+        self.model.centers()
+    }
+
+    fn name(&self) -> &'static str {
+        self.model.name()
+    }
+
+    fn to_saved(&self) -> Result<SavedClusterer, ForgeError> {
+        self.model.to_saved()
+    }
+}
+
+// Les étapes de préparation, dans l'ordre
+fn transform(prep: &[SavedStep], x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ForgeError> {
+    prep.iter().try_fold(x.to_vec(), |x, step| step.transform(&x))
+}
+
 /// Un modèle relu : préparation déjà apprise, puis modèle. Il ne change plus, et peut
 /// donc répondre depuis plusieurs threads à la fois.
 pub struct LoadedModel {
@@ -448,7 +639,7 @@ pub struct LoadedModel {
 
 impl LoadedModel {
     fn transform(&self, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, ForgeError> {
-        self.prep.iter().try_fold(x.to_vec(), |x, step| step.transform(&x))
+        transform(&self.prep, x)
     }
 }
 
@@ -493,6 +684,7 @@ mod tests {
         preprocessing::{imputer::ImputerStrategy, prepared::Prepared},
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use crate::cluster::{Clusterer, kmeans::KMeans};
 
     fn names(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("c{i}")).collect()
@@ -580,7 +772,7 @@ mod tests {
         let file = ModelFile::new(&m, names(n)).unwrap();
         let back = ModelFile::from_json(&file.to_json().unwrap()).unwrap();
         let bits = |f: &ModelFile| match &f.model {
-            SavedModel::MultipleLinearRegression { weights, .. } => weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            SavedEstimator::Model(SavedModel::MultipleLinearRegression { weights, .. }) => weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
             m => panic!("{m:?}"),
         };
         assert_eq!(bits(&back), bits(&file));
@@ -662,7 +854,7 @@ mod tests {
         for text in [r#"{"model":"ridge_regression","weights":[1.0]}"#, r#"{"format":"forge-studio/pipeline","version":1}"#, "[]", "3"] {
             assert!(ModelFile::from_json(text).unwrap_err().to_string().contains("not a model file"), "{text}");
         }
-        assert!(with("/version", 3.into()).unwrap_err().to_string().contains("version 3"));
+        assert!(with("/version", 4.into()).unwrap_err().to_string().contains("version 4"));
         // un champ ajouté par un autre programme ne gêne pas
         let mut extra = linear_file();
         extra["training"] = serde_json::json!({ "epochs": 3 });
@@ -872,5 +1064,89 @@ mod tests {
         let mut m = file.build().unwrap();
         assert!(m.fit(&[vec![1.0]], &[1.0]).is_err());
         assert_eq!(m.predict(&[vec![3.0]]).unwrap(), [7.0]);
+    }
+
+
+    #[test]
+    fn kmeans_behind_a_scaler_round_trips_with_its_distances() {
+        use crate::preprocessing::scaler::StandardScaler;
+        // colonnes d'échelles très différentes : sans la normalisation, b déciderait seul
+        let raw: Vec<Vec<f32>> = (0..30).map(|i| vec![(i % 3) as f32 + (i % 5) as f32 * 0.05, ((i * 7) % 11) as f32 * 1000.0]).collect();
+        let mut scaler = StandardScaler::new();
+        scaler.fit(&raw).unwrap();
+        let x = scaler.transform(&raw).unwrap();
+        let mut model = KMeans::new(3).with_seed(4);
+        model.fit(&x).unwrap();
+        let json = ModelFile::new_clusterer(&model, vec!["a".into(), "b".into()]).unwrap().with_step(&scaler).to_json().unwrap();
+        let loaded = ModelFile::from_json(&json).unwrap().build_clusterer().unwrap();
+        let rows: Vec<Vec<f32>> = vec![vec![0.5, 2500.0], vec![2.2, 9000.0], vec![1.0, 0.0]];
+        let scaled = scaler.transform(&rows).unwrap();
+        assert_eq!(loaded.predict(&rows).unwrap(), model.predict(&scaled).unwrap());
+        let d = loaded.transform(&rows).unwrap();
+        assert_eq!(d, model.transform(&scaled).unwrap());
+        assert_eq!(loaded.assign(&rows).unwrap(), (loaded.predict(&rows).unwrap(), d.clone()));
+        assert_eq!(loaded.centers(), model.centers());
+        // le groupe donné est celui du centre le plus proche
+        for (p, row) in loaded.predict(&rows).unwrap().iter().zip(&d) {
+            let best = row.iter().enumerate().fold((0, f32::INFINITY), |b, (j, v)| if *v < b.1 { (j, *v) } else { b }).0;
+            assert_eq!(*p, best);
+        }
+    }
+
+    #[test]
+    fn each_kind_of_file_is_loaded_by_its_own_builder() {
+        let x: Vec<Vec<f32>> = (0..6).map(|i| vec![i as f32]).collect();
+        let mut kmeans = KMeans::new(2);
+        kmeans.fit(&x).unwrap();
+        let clusters = ModelFile::new_clusterer(&kmeans, vec!["a".into()]).unwrap();
+        let linear = ModelFile::new(&LinearRegression::from_parts(2.0, 1.0), vec!["a".into()]).unwrap();
+        assert!(matches!(clusters.build(), Err(ForgeError::InvalidConfig { .. })));
+        assert!(matches!(linear.build_clusterer(), Err(ForgeError::InvalidConfig { .. })));
+        assert!(matches!(clusters.build_estimator().unwrap(), LoadedEstimator::Clusterer(_)));
+        assert!(matches!(linear.build_estimator().unwrap(), LoadedEstimator::Model(_)));
+        // relu, il ne se réentraîne pas en silence
+        assert!(clusters.build_clusterer().unwrap().fit(&x).is_err());
+        // le JSON garde la forme d'avant : `type` k_means et les centres
+        let json: serde_json::Value = serde_json::from_str(&clusters.to_json().unwrap()).unwrap();
+        assert_eq!(json["model"], serde_json::json!({ "type": "k_means", "centers": kmeans.centers() }));
+        // un modèle mal formé garde un message précis
+        let mut broken = json.clone();
+        broken["model"] = serde_json::json!({ "type": "k_means", "centres": [[1.0]] });
+        let err = ModelFile::from_json(&broken.to_string()).unwrap_err().to_string();
+        assert!(err.contains("centers"), "{err}");
+    }
+
+    #[test]
+    fn kmeans_files_are_version_3_and_checked() {
+        let x: Vec<Vec<f32>> = (0..12).map(|i| vec![(i / 6) as f32 * 10.0 + (i % 6) as f32 * 0.1, (i % 4) as f32]).collect();
+        let mut model = KMeans::new(2).with_seed(3);
+        model.fit(&x).unwrap();
+        let file = ModelFile::new_clusterer(&model, vec!["a".into(), "b".into()]).unwrap();
+        let json = file.to_json().unwrap();
+        assert!(json.contains("\"version\": 3") || json.contains("\"version\":3"), "{json}");
+        let loaded = ModelFile::from_json(&json).unwrap().build_clusterer().unwrap();
+        assert_eq!(loaded.predict(&x).unwrap(), model.predict(&x).unwrap());
+        assert_eq!(loaded.transform(&x).unwrap(), model.transform(&x).unwrap());
+
+        let with_centers = |centers: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            v["model"]["centers"] = centers;
+            ModelFile::from_json(&v.to_string())
+        };
+        for bad in [serde_json::json!([]), serde_json::json!([[1.0, 2.0], [1.0]]), serde_json::json!([[]])] {
+            assert!(with_centers(bad.clone()).is_err(), "{bad}");
+        }
+        // pas de NaN en JSON : un nombre trop grand pour un f32 devient l'infini
+        assert!(with_centers(serde_json::json!([[1.0, 1e300], [0.0, 0.0]])).is_err());
+    }
+
+    #[test]
+    fn class_names_on_a_kmeans_file_say_it_has_no_classes() {
+        let x: Vec<Vec<f32>> = (0..6).map(|i| vec![i as f32]).collect();
+        let mut model = KMeans::new(2);
+        model.fit(&x).unwrap();
+        let file = ModelFile::new_clusterer(&model, vec!["a".into()]).unwrap().with_class_names(&["x".into(), "y".into()]);
+        let err = file.to_json().unwrap_err().to_string();
+        assert!(err.contains("a clustering model has no classes"), "{err}");
     }
 }

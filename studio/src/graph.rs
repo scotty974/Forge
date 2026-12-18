@@ -4,7 +4,7 @@
 //! l'atelier montre exactement ce que le moteur exécute.
 
 use iced::{Point, Rectangle, Size};
-use ml::model::model::Task;
+use ml::model::{model::Task, penalty::Penalty};
 use ml::model_selection::{kfold::SplitKind, scoring::Scoring, search_space::SearchSpace};
 use ml::pipelines::{block::BlockKind, value::ValueType};
 use ml::preprocessing::imputer::ImputerStrategy;
@@ -647,11 +647,14 @@ impl Params {
                 lr: self.grid_lr.clone(),
                 epochs: self.grid_epochs.clone(),
                 alpha: self.grid_alpha.clone(),
+                l1_ratio: None,
                 tol: None,
             },
             SearchModel::Logistic => SearchSpace::LogisticRegression {
                 lr: self.grid_lr.clone(),
                 epochs: self.grid_epochs.clone(),
+                alpha: None,
+                l1_ratio: None,
                 tol: None,
             },
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: self.grid_k.clone() },
@@ -671,10 +674,11 @@ impl Params {
                 lr: vec![self.lr],
                 epochs: vec![self.epochs],
                 alpha: vec![self.alpha],
+                l1_ratio: None,
                 tol: self.tol(),
             },
             SearchModel::Logistic => {
-                SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], tol: self.tol() }
+                SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], alpha: None, l1_ratio: None, tol: self.tol() }
             }
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: vec![self.k] },
             m @ (SearchModel::RegressionTree | SearchModel::ClassificationTree) => SearchSpace::DecisionTree {
@@ -712,18 +716,19 @@ impl Params {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
-                alpha: 0.0,
+                penalty: Penalty::None,
             },
             BlockType::RidgeRegression => BlockKind::MultipleLinearRegression {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
-                alpha: self.alpha,
+                penalty: Penalty::L2 { alpha: self.alpha },
             },
             BlockType::LogisticRegression => BlockKind::LogisticRegression {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
+                penalty: Penalty::None,
             },
             BlockType::KNearestNeighbors => BlockKind::KNearestNeighbors { k: self.k },
             BlockType::RegressionTree | BlockType::ClassificationTree => BlockKind::DecisionTree {

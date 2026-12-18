@@ -86,8 +86,8 @@ pub fn value_type(t: ValueType) -> Color {
         ValueType::Dataset => CYAN,
         ValueType::Features => VIOLET,
         ValueType::Target => PINK,
-        ValueType::Model => AMBER,
-        ValueType::Report | ValueType::Search | ValueType::Validation => GREEN,
+        ValueType::Model | ValueType::Clusterer => AMBER,
+        ValueType::Report | ValueType::Search | ValueType::Validation | ValueType::ClusterReport => GREEN,
     }
 }
 

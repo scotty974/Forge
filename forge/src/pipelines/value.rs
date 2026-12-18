@@ -1,7 +1,8 @@
 use crate::{
+    cluster::Clusterer,
     error::error::ForgeError,
     input_treat::dataset::Dataset,
-    model::{evaluate::EvaluationReport, model::Model},
+    model::{evaluate::{ClusteringReport, EvaluationReport}, model::Model},
     model_selection::{cross_validation::CrossValidationReport, grid_search::GridSearchReport},
 };
 
@@ -17,6 +18,10 @@ pub enum Value {
     // noms. Même type de port que `Model`
     LabelledModel { model: Box<dyn Model>, class_names: Vec<String> },
     Report(EvaluationReport),
+    // modèle de regroupement (k-means) : pas un `Model`, il n'a pas de cible
+    Clusterer(Box<dyn Clusterer>),
+    // bilan d'un regroupement
+    ClusterReport(ClusteringReport),
     // bilan d'une recherche sur grille (candidats, meilleurs paramètres)
     Search(GridSearchReport),
     // détail d'une validation croisée, pli par pli
@@ -32,6 +37,8 @@ pub enum ValueType {
     Report,
     Search,
     Validation,
+    Clusterer,
+    ClusterReport,
 }
 
 impl ValueType {
@@ -44,6 +51,8 @@ impl ValueType {
             ValueType::Report => "Report",
             ValueType::Search => "Search",
             ValueType::Validation => "Validation",
+            ValueType::Clusterer => "Clusterer",
+            ValueType::ClusterReport => "ClusterReport",
         }
     }
 }
@@ -77,6 +86,8 @@ impl Value {
             Value::Report(_) => ValueType::Report,
             Value::Search(_) => ValueType::Search,
             Value::Validation(_) => ValueType::Validation,
+            Value::Clusterer(_) => ValueType::Clusterer,
+            Value::ClusterReport(_) => ValueType::ClusterReport,
         }
     }
 
@@ -136,6 +147,26 @@ impl Value {
             other => Err(ForgeError::TypeMissMatch {
                 context: "Value::as_search",
                 expected: "Search".to_string(),
+                found: other.value_type().name(),
+            }),
+        }
+    }
+    pub fn as_clusterer(&self) -> Result<&dyn Clusterer, ForgeError> {
+        match self {
+            Value::Clusterer(model) => Ok(model.as_ref()),
+            other => Err(ForgeError::TypeMissMatch {
+                context: "Value::as_clusterer",
+                expected: "Clusterer".to_string(),
+                found: other.value_type().name(),
+            }),
+        }
+    }
+    pub fn as_cluster_report(&self) -> Result<&ClusteringReport, ForgeError> {
+        match self {
+            Value::ClusterReport(r) => Ok(r),
+            other => Err(ForgeError::TypeMissMatch {
+                context: "Value::as_cluster_report",
+                expected: "ClusterReport".to_string(),
                 found: other.value_type().name(),
             }),
         }

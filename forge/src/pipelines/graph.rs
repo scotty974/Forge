@@ -129,6 +129,7 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::penalty::Penalty;
     use crate::pipelines::block::{DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
 
     fn load() -> BlockKind {
@@ -226,7 +227,7 @@ mod tests {
             lr: 0.005,
             epochs: 1_000,
             tol: None,
-            alpha:0.0
+            penalty: Penalty::None
         });
         let eval = p.add_blocks(BlockKind::Evaluate);
 
@@ -336,5 +337,18 @@ mod tests {
         let _ = p.connect(split, X, tts, Y);
 
         assert!(p.links().is_empty());
+    }
+
+    #[test]
+    fn a_clusterer_and_a_model_cannot_be_linked_to_each_others_blocks() {
+        use crate::pipelines::block::CLUSTERER;
+        let mut p = Pipeline::new();
+        let kmeans = p.add_blocks(BlockKind::KMeans { k: 2, max_iter: 10, n_init: 1, seed: 0 });
+        let evaluate = p.add_blocks(BlockKind::Evaluate);
+        let report = p.add_blocks(BlockKind::ClusterReport);
+        let linear = p.add_blocks(BlockKind::SimpleLinearRegression);
+        assert!(matches!(p.connect(kmeans, CLUSTERER, evaluate, MODEL), Err(ForgeError::TypeMissMatch { .. })));
+        assert!(matches!(p.connect(linear, MODEL, report, CLUSTERER), Err(ForgeError::TypeMissMatch { .. })));
+        assert!(p.connect(kmeans, CLUSTERER, report, CLUSTERER).is_ok());
     }
 }

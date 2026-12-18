@@ -4,6 +4,7 @@ use crate::{
     model::{
         callback::{Control, EpochInfo},
         model::{Model, Task},
+        penalty::Penalty,
         persist::SavedModel,
     },
     utils::sigmoid::sigmoid,
@@ -19,6 +20,8 @@ pub struct LogisticRegression {
     epoch: usize,
     loss_history: Vec<f32>,
     tol: Option<f32>,
+    // pénalité sur les poids (jamais sur les biais) ; sans elle, calculs inchangés
+    penalty: Penalty,
     // rempli à la place de `weights` et `bias` quand les classes ne sont pas 0 / 1
     softmax: Option<Softmax>,
     // faux avant `fit`, et après un entraînement en échec
@@ -81,6 +84,7 @@ impl LogisticRegression {
             epoch,
             loss_history: Vec::new(),
             tol: None,
+            penalty: Penalty::None,
             softmax: None,
             fitted: false,
         }
@@ -99,6 +103,17 @@ impl LogisticRegression {
     pub fn with_tolerance(mut self, tol: f32) -> Self {
         self.tol = Some(tol);
         self
+    }
+
+    /// Pénalité sur les poids, la même pour le oui / non et pour chaque classe
+    /// (voir `Penalty`). Les biais ne sont jamais pénalisés.
+    pub fn with_penalty(mut self, penalty: Penalty) -> Self {
+        self.penalty = penalty;
+        self
+    }
+
+    pub fn penalty(&self) -> Penalty {
+        self.penalty
     }
 
     /// Poids du oui / non. Vide pour d'autres classes que 0 et 1 : voir `class_weights`.
@@ -177,12 +192,16 @@ impl LogisticRegression {
                 sum_loss += loss_row;
             }
 
-            for (w, g) in self.weights.iter_mut().zip(&grad) {
-                *w -= self.lr * (g / n);
+            let mut loss = sum_loss / n;
+            // pénalité sous forme proximale : stable quels que soient lr et alpha
+            self.penalty.proximal_step(&mut self.weights, grad.iter().map(|g| g / n), self.lr);
+            if !self.penalty.is_none() {
+                // comme la régression linéaire : la pénalité des poids après ce pas
+                loss += self.penalty.value(&self.weights);
             }
             self.bias -= self.lr * (sum_error / n);
 
-            if self.end_epoch(epoch, sum_loss / n, callback)? {
+            if self.end_epoch(epoch, loss, callback)? {
                 break;
             }
         }
@@ -219,8 +238,12 @@ impl LogisticRegression {
                     *gb += e;
                 }
             }
-            for (w, g) in model.weights.iter_mut().flatten().zip(grad.iter().flatten()) {
-                *w -= self.lr * (g / n);
+            let mut loss = sum_loss / n;
+            for (w, g) in model.weights.iter_mut().zip(&grad) {
+                self.penalty.proximal_step(w, g.iter().map(|g| g / n), self.lr);
+            }
+            if !self.penalty.is_none() {
+                loss += model.weights.iter().map(|w| self.penalty.value(w)).sum::<f32>();
             }
             for (b, g) in model.biases.iter_mut().zip(&grad_bias) {
                 *b -= self.lr * (g / n);
@@ -229,7 +252,7 @@ impl LogisticRegression {
             if !model.weights.iter().flatten().chain(&model.biases).all(|w| w.is_finite()) {
                 return Err(ForgeError::Diverged { epoch });
             }
-            if self.end_epoch(epoch, sum_loss / n, callback)? {
+            if self.end_epoch(epoch, loss, callback)? {
                 break;
             }
         }
@@ -346,6 +369,7 @@ impl Model for LogisticRegression {
                 right: y.len(),
             });
         }
+        self.penalty.check("LogisticRegression::fit")?;
         self.loss_history.clear();
         let n_features = x[0].len();
 
@@ -687,5 +711,133 @@ mod tests {
         let model = trained(); // entraîné sur 1 colonne
         let result = model.predict(&[vec![1.0, 2.0]]);
         assert!(matches!(result, Err(ForgeError::LengthMismatch { .. })));
+    }
+
+    /// 8 lignes, 3 colonnes : y = 2·x0 − x1 + 0.5 + bruit ; x2 ne sert à rien.
+    fn sparse_data() -> (Vec<Vec<f32>>, Vec<f32>) {
+        let x = [[0.5, 1.0, -0.3], [1.5, -0.5, 0.2], [-1.0, 0.8, 0.1], [2.0, 0.3, -0.2], [-0.5, -1.2, 0.4], [1.0, 1.5, -0.1], [0.0, -0.7, 0.3], [-1.5, 0.2, -0.4]];
+        let noise = [0.1, -0.2, 0.05, 0.0, 0.15, -0.1, 0.2, -0.05];
+        let y = x.iter().zip(noise).map(|(r, e)| 2.0 * r[0] - r[1] + 0.5 + e).collect();
+        (x.map(|r| r.to_vec()).to_vec(), y)
+    }
+
+    #[test]
+    fn penalised_logistic_matches_sklearn() {
+        let (x, y) = sparse_data();
+        let y: Vec<f32> = y.iter().map(|v| f32::from(u8::from(*v > 0.5))).collect();
+        // scikit-learn 1.8, n = 8 lignes, a = 0.05 : sa perte est C × la somme des pertes
+        // + pénalité, la nôtre la moyenne + pénalité. L1 : C = 1 / (a·n), saga ;
+        // L2 : C = 1 / (2·a·n) (il pénalise ½‖w‖²), lbfgs
+        let cases = [
+            (Penalty::L1 { alpha: 0.05 }, [2.5649479, -0.6369055, 0.0], 1.9741150),
+            (Penalty::L2 { alpha: 0.05 }, [1.3324464, -0.4777270, 0.1786528], 1.3449852),
+        ];
+        for (penalty, weights, bias) in cases {
+            let mut m = LogisticRegression::new(0.5, 60_000).with_penalty(penalty);
+            m.fit(&x, &y).unwrap();
+            for (w, e) in m.weights().iter().zip(weights) {
+                assert!((w - e).abs() < 2e-3, "{penalty:?} : {:?} != {weights:?}", m.weights());
+            }
+            assert!((m.bias() - bias).abs() < 2e-3, "{penalty:?} : {}", m.bias());
+        }
+    }
+
+    #[test]
+    fn elastic_net_and_penalised_softmax_match_sklearn() {
+        // scikit-learn 1.8, solver saga : elasticnet avec C = 1 / (n·a·(2 − r)) et
+        // l1_ratio = r / (2 − r) ; L1 avec C = 1 / (n·a). Biais softmax centrés.
+        let (x, y) = sparse_data();
+        let close = |got: &[f32], want: &[f32], what: &str| {
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 2e-3), "{what} : {got:?} != {want:?}");
+        };
+        let yb: Vec<f32> = y.iter().map(|v| f32::from(u8::from(*v > 0.5))).collect();
+        let mut m = LogisticRegression::new(0.5, 60_000).with_penalty(Penalty::ElasticNet { alpha: 0.05, l1_ratio: 0.5 });
+        m.fit(&x, &yb).unwrap();
+        close(m.weights(), &[1.6189526, -0.5302587, 0.0], "binaire EN");
+        close(&[m.bias()], &[1.4702480], "biais EN");
+        assert_eq!(m.weights()[2], 0.0);
+
+        let y3: Vec<f32> = y.iter().map(|v| if *v < 0.0 { 0.0 } else if *v < 2.0 { 1.0 } else { 2.0 }).collect();
+        let cases = [
+            (Penalty::L1 { alpha: 0.05 }, [[-2.4779520, 0.6446728, 0.0], [0.0, 0.0, 0.0], [2.5206484, -0.5933789, 0.0]], [-0.2658844, 1.6155680, -1.3496836]),
+            (Penalty::ElasticNet { alpha: 0.05, l1_ratio: 0.5 }, [[-1.5193013, 0.5184699, 0.0], [0.0, 0.0, 0.0], [1.5334543, -0.4690308, 0.0]], [-0.2309545, 1.0663235, -0.8353691]),
+        ];
+        for (penalty, weights, biases) in cases {
+            let mut m = LogisticRegression::new(0.5, 60_000).with_penalty(penalty);
+            m.fit(&x, &y3).unwrap();
+            for (got, want) in m.class_weights().iter().zip(weights) {
+                close(got, &want, &format!("{penalty:?}"));
+            }
+            let mean = m.class_biases().iter().sum::<f32>() / 3.0;
+            close(&m.class_biases().iter().map(|b| b - mean).collect::<Vec<_>>(), &biases, &format!("{penalty:?} biais"));
+            // les zéros de scikit-learn sont des zéros exacts ici aussi
+            assert!(m.class_weights()[1].iter().all(|w| *w == 0.0) && m.class_weights().iter().all(|w| w[2] == 0.0), "{:?}", m.class_weights());
+        }
+    }
+
+    #[test]
+    fn a_strong_l1_leaves_only_the_unpenalised_bias() {
+        // tous les poids à 0 : le biais seul, au logit de la part de 1 (6 sur 8)
+        let (x, y) = sparse_data();
+        let yb: Vec<f32> = y.iter().map(|v| f32::from(u8::from(*v > 0.5))).collect();
+        for lr in [0.5, 5.0] {
+            let mut m = LogisticRegression::new(lr, 20_000).with_penalty(Penalty::L1 { alpha: 3.0 });
+            m.fit(&x, &yb).unwrap();
+            assert_eq!(m.weights(), &[0.0; 3]);
+            assert!((m.bias() - 3.0f32.ln()).abs() < 1e-4, "lr {lr} : {}", m.bias());
+            // la loss notée : log loss du biais seul, sans pénalité puisque les poids sont nuls
+            let p = 0.75f32;
+            let logloss = -(0.75 * p.ln() + 0.25 * (1.0 - p).ln());
+            assert!((m.loss_history().last().unwrap() - logloss).abs() < 1e-4);
+        }
+        // avec une tolérance, l'arrêt vient tôt, et les poids restent nuls
+        let mut early = LogisticRegression::new(0.5, 20_000).with_tolerance(1e-7).with_penalty(Penalty::L1 { alpha: 3.0 });
+        early.fit(&x, &yb).unwrap();
+        assert!(early.loss_history().len() < 20_000 && early.weights() == [0.0; 3], "{}", early.loss_history().len());
+    }
+
+    #[test]
+    fn each_softmax_class_is_penalised_and_l1_gives_exact_zeros() {
+        let (x, y) = sparse_data();
+        // trois classes selon y
+        let y: Vec<f32> = y.iter().map(|v| if *v < 0.0 { 0.0 } else if *v < 2.0 { 1.0 } else { 2.0 }).collect();
+        let fit = |p| {
+            let mut m = LogisticRegression::new(0.5, 5_000).with_penalty(p);
+            m.fit(&x, &y).unwrap();
+            m
+        };
+        let free = fit(Penalty::None);
+        let lasso = fit(Penalty::L1 { alpha: 0.1 });
+        let norm = |m: &LogisticRegression| m.class_weights().iter().flatten().map(|w| w.abs()).sum::<f32>();
+        assert!(norm(&lasso) < norm(&free), "{} >= {}", norm(&lasso), norm(&free));
+        assert!(lasso.class_weights().iter().flatten().any(|w| *w == 0.0), "{:?}", lasso.class_weights());
+        // la perte notée comprend la pénalité de chaque classe
+        let penalty: f32 = lasso.class_weights().iter().map(|w| Penalty::L1 { alpha: 0.1 }.value(w)).sum();
+        assert!(*lasso.loss_history().last().unwrap() > penalty);
+        let mut bad = LogisticRegression::new(0.5, 5).with_penalty(Penalty::L1 { alpha: f32::INFINITY });
+        assert!(matches!(bad.fit(&x, &y), Err(ForgeError::InvalidParameter { .. })));
+    }
+
+    #[test]
+    fn a_strong_l2_never_ends_worse_than_zero_weights() {
+        // 20 lignes. Un pas explicite multiplie les poids par (1 − 2·lr·l2) : vers −1, ils
+        // oscillent et grossissent sans jamais déborder, et `fit` réussit avec un modèle pire
+        // que rien. La loss (pénalité comprise) au point optimal ne dépasse jamais celle des
+        // poids nuls avec le meilleur biais, elle-même <= ln(nombre de classes).
+        let x: Vec<Vec<f32>> = (0..20).map(|i| vec![(i as f32 * 0.7).sin() * 2.0, (i as f32 * 0.3).cos()]).collect();
+        let yb: Vec<f32> = x.iter().map(|r| f32::from(u8::from(r[0] + 0.5 * r[1] > 0.2))).collect();
+        let y3: Vec<f32> = x.iter().map(|r| if r[0] < -0.7 { 0.0 } else if r[0] < 0.7 { 1.0 } else { 2.0 }).collect();
+        for (y, classes) in [(&yb, 2.0f32), (&y3, 3.0)] {
+            for (lr, alpha) in [(1.0, 0.9), (1.0, 0.99), (1.0, 1.0), (0.1, 10.0), (0.5, 2.0)] {
+                for penalty in [Penalty::L2 { alpha }, Penalty::ElasticNet { alpha, l1_ratio: 0.3 }] {
+                    let mut m = LogisticRegression::new(lr, 5_000).with_penalty(penalty);
+                    m.fit(&x, y).unwrap();
+                    let last = *m.loss_history().last().unwrap();
+                    assert!(last <= classes.ln() + 1e-4, "{classes} classes, lr {lr}, {penalty:?} : loss {last}");
+                    let weights: Vec<f32> = m.weights().iter().chain(m.class_weights().iter().flatten()).copied().collect();
+                    assert!(weights.iter().all(|w| w.abs() < 1.0), "{penalty:?} : {weights:?}");
+                }
+            }
+        }
     }
 }

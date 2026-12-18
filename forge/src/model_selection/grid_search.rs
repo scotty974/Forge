@@ -885,6 +885,7 @@ mod tests {
             lr: vec![0.1],
             epochs: vec![1_000],
             alpha: vec![1.0, 0.0, 0.5],
+            l1_ratio: None,
             tol: None,
         };
         for scoring in [Scoring::R2, Scoring::Mae, Scoring::Rmse] {
@@ -961,6 +962,7 @@ mod tests {
             lr: vec![0.1, 0.05],
             epochs: vec![7],
             alpha: vec![0.0],
+            l1_ratio: None,
             tol: None,
         };
         let mut count = 0;
@@ -1000,6 +1002,7 @@ mod tests {
             lr: vec![0.1],
             epochs: vec![50],
             alpha: vec![0.0, 0.3],
+            l1_ratio: None,
             tol: None,
         };
         let run = |seed| {
@@ -1090,6 +1093,7 @@ mod tests {
             lr: vec![0.1],
             epochs: vec![500],
             alpha: vec![2.0, 0.5, 0.0],
+            l1_ratio: None,
             tol: None,
         };
         let result = GridSearch::new(space.param_grid(), |p| space.build(p))

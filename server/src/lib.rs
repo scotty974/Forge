@@ -4,7 +4,8 @@
 //! - `GET /health` : le serveur répond ;
 //! - `GET /model` : le modèle et les colonnes attendues ;
 //! - `POST /predict` : une ligne `{"surface": 70, "ville": "Lyon"}`, avec les colonnes du
-//!   fichier d'origine.
+//!   fichier d'origine. Un regroupement (k-means) répond par le numéro du groupe et la
+//!   distance de la ligne à chaque centre.
 //!
 //! Les réponses sont en JSON, erreurs comprises : `{"error": "…"}`. Elles sont en anglais,
 //! comme celles du moteur : elles s'adressent à un programme.
@@ -24,14 +25,16 @@ use axum::routing::{get, post};
 use ml::error::error::ForgeError;
 use ml::metrics::classification::labels::is_binary;
 use ml::model::model::{Model, Task};
-use ml::model::persist::{LoadedModel, ModelFile, SavedStep};
+use ml::cluster::Clusterer;
+use ml::model::persist::{LoadedEstimator, ModelFile, SavedStep};
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 /// Un modèle chargé, prêt à répondre.
 pub struct Served {
     file: ModelFile,
-    model: LoadedModel,
+    // un modèle qui prédit une cible, ou un regroupement (k-means)
+    model: LoadedEstimator,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +48,9 @@ struct Prediction<'a> {
     /// Plus de deux classes, ou classes nommées : probabilité de chacune.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_object")]
     probabilities: Option<Vec<(String, f32)>>,
+    /// Regroupement : distance au centre de chaque groupe (le groupe `j` en position `j`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distances: Option<Vec<f32>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -54,7 +60,7 @@ struct Prediction<'a> {
 enum Predicted<'a> {
     /// La valeur prédite, ou la classe d'un oui / non (0 ou 1).
     Number(f32),
-    /// La classe, d'une liste de nombres entiers.
+    /// La classe, d'une liste de nombres entiers ; ou le numéro du groupe d'un regroupement.
     Class(i64),
     /// La classe, d'une cible texte.
     Name(&'a str),
@@ -78,12 +84,15 @@ impl Served {
     }
 
     pub fn new(file: ModelFile) -> Result<Served, ForgeError> {
-        let model = file.build()?;
+        let model = file.build_estimator()?;
         Ok(Served { file, model })
     }
 
     pub fn name(&self) -> &'static str {
-        self.model.name()
+        match &self.model {
+            LoadedEstimator::Model(m) => m.name(),
+            LoadedEstimator::Clusterer(c) => c.name(),
+        }
     }
 
     /// Réponse à `POST /predict`.
@@ -132,23 +141,36 @@ impl Served {
         })?;
         let rows = [row];
         let failed = |e: ForgeError| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        let predicted = self.model.predict(&rows).map_err(failed)?.first().copied();
-        let (mut probability, mut probabilities) = (None, None);
-        if self.lists_classes() {
-            let shares = self.model.predict_class_proba(&rows).map_err(failed)?.and_then(|p| p.into_iter().next());
-            probabilities = shares.map(|p| self.class_texts().into_iter().zip(p).collect::<Vec<_>>());
-        } else {
-            probability = self.model.predict_proba(&rows).map_err(failed)?.and_then(|p| p.first().copied());
-        }
-        // JSON n'a ni infini ni NaN : ils partiraient en `null`, sans erreur
-        let finite = probability.is_none_or(f32::is_finite) && probabilities.iter().flatten().all(|(_, p)| p.is_finite());
-        let Some(predicted) = predicted.filter(|p| p.is_finite() && finite) else {
-            return Err(unusable("the prediction is not a finite number : check the values sent".into()));
-        };
-        let prediction = match self.file.class_name(predicted) {
-            Some(name) => Predicted::Name(name),
-            None if self.lists_classes() => Predicted::Class(predicted as i64),
-            None => Predicted::Number(predicted),
+        let (mut probability, mut probabilities, mut distances) = (None, None, None);
+        let prediction = match &self.model {
+            // le groupe et les distances d'un seul passage
+            LoadedEstimator::Clusterer(c) => {
+                let (groups, d) = c.assign(&rows).map_err(failed)?;
+                distances = d.into_iter().next();
+                if !distances.iter().flatten().all(|d| d.is_finite()) {
+                    return Err(unusable("the distances are not finite numbers : check the values sent".into()));
+                }
+                Predicted::Class(groups.first().copied().unwrap_or_default() as i64)
+            }
+            LoadedEstimator::Model(model) => {
+                let predicted = model.predict(&rows).map_err(failed)?.first().copied();
+                if self.lists_classes() {
+                    let shares = model.predict_class_proba(&rows).map_err(failed)?.and_then(|p| p.into_iter().next());
+                    probabilities = shares.map(|p| self.class_texts().into_iter().zip(p).collect::<Vec<_>>());
+                } else {
+                    probability = model.predict_proba(&rows).map_err(failed)?.and_then(|p| p.first().copied());
+                }
+                // JSON n'a ni infini ni NaN : ils partiraient en `null`, sans erreur
+                let finite = probability.is_none_or(f32::is_finite) && probabilities.iter().flatten().all(|(_, p)| p.is_finite());
+                let Some(predicted) = predicted.filter(|p| p.is_finite() && finite) else {
+                    return Err(unusable("the prediction is not a finite number : check the values sent".into()));
+                };
+                match self.file.class_name(predicted) {
+                    Some(name) => Predicted::Name(name),
+                    None if self.lists_classes() => Predicted::Class(predicted as i64),
+                    None => Predicted::Number(predicted),
+                }
+            }
         };
 
         // une catégorie inconnue compte comme une case vide : la prédiction reste possible,
@@ -163,18 +185,26 @@ impl Served {
                 unknown.then(|| format!("column « {} » : « {value} » was never seen in training, treated as empty", c.name))
             })
             .collect();
-        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, probabilities, warnings })
+        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, probabilities, distances, warnings })
+    }
+
+    // les classes d'un modèle qui prédit une cible ; aucune pour un regroupement
+    fn classes(&self) -> &[f32] {
+        match &self.model {
+            LoadedEstimator::Model(m) => m.classes(),
+            LoadedEstimator::Clusterer(_) => &[],
+        }
     }
 
     /// Classes à nommer dans les réponses. Non pour un oui / non numérique : 0 et 1, et une
-    /// seule probabilité, suffisent.
+    /// seule probabilité, suffisent ; ni pour un regroupement, qui n'a pas de classes.
     fn lists_classes(&self) -> bool {
-        !self.file.class_names.is_empty() || !is_binary(self.model.classes())
+        matches!(self.model, LoadedEstimator::Model(_)) && (!self.file.class_names.is_empty() || !is_binary(self.classes()))
     }
 
     /// Les classes du modèle, par leur nom ou leur numéro.
     fn class_texts(&self) -> Vec<String> {
-        self.model.classes().iter().map(|&c| self.file.class_name(c).map_or_else(|| c.to_string(), str::to_string)).collect()
+        self.classes().iter().map(|&c| self.file.class_name(c).map_or_else(|| c.to_string(), str::to_string)).collect()
     }
 
     /// Les colonnes à envoyer, et leurs catégories pour une colonne de texte.
@@ -195,15 +225,18 @@ impl Served {
                 Some(c) => json!({ "name": name, "type": "text", "can_be_empty": true, "values": c }),
             })
             .collect();
-        let task = match self.model.task() {
-            Task::Regression => "regression",
-            Task::Classification => "classification",
+        let task = match &self.model {
+            LoadedEstimator::Model(m) if m.task() == Task::Regression => "regression",
+            LoadedEstimator::Model(_) => "classification",
+            LoadedEstimator::Clusterer(_) => "clustering",
         };
         let mut about = json!({ "model": self.name(), "task": task, "target": self.file.target, "columns": columns });
+        if let LoadedEstimator::Clusterer(c) = &self.model {
+            about["k"] = json!(c.centers().len());
+        }
         if self.lists_classes() {
             let named = !self.file.class_names.is_empty();
             about["classes"] = self
-                .model
                 .classes()
                 .iter()
                 .zip(self.class_texts())
@@ -371,6 +404,24 @@ mod tests {
         let tree = file(json!({ "type": "decision_tree", "task": "classification", "n_features": 1, "classes": [3.0, 7.0, 10.0],
             "nodes": [{ "value": 7.0, "n_samples": 4, "shares": [0.25, 0.5, 0.25] }] }));
         assert_eq!(tree.answer(br#"{"x": 0}"#).1, r#"{"prediction":7,"probabilities":{"3":0.25,"7":0.5,"10":0.25}}"#);
+    }
+
+    #[test]
+    fn a_clustering_model_gives_the_group_and_the_distances() {
+        let s = served(json!({
+            "format": "forge/model", "version": 3, "features": ["x", "y"],
+            "model": { "type": "k_means", "centers": [[0.0, 0.0], [3.0, 4.0]] }
+        }));
+        assert_eq!(ask(&s, r#"{"x": 3, "y": 0}"#), (200, json!({ "prediction": 0, "distances": [3.0, 4.0] })));
+        assert_eq!(ask(&s, r#"{"x": 3, "y": 4}"#).1["prediction"], 1);
+        let about = s.describe();
+        assert_eq!((&about["task"], &about["k"], about.get("classes")), (&json!("clustering"), &json!(2), None));
+        // un programme d'avant le k-means ne le lirait pas : version 3 obligatoire
+        let old = json!({
+            "format": "forge/model", "version": 2, "features": ["x"],
+            "model": { "type": "k_means", "centers": [[0.0]] }
+        });
+        assert!(ModelFile::from_json(&old.to_string()).unwrap_err().to_string().contains("k-means version 3"));
     }
 
     #[test]

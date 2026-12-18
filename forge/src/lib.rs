@@ -10,4 +10,5 @@ pub mod input_treat;
 pub mod pipelines;
 pub mod classification;
 pub mod tree;
+pub mod cluster;
 pub mod model_selection;

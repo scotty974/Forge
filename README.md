@@ -58,16 +58,17 @@ machine learning?**
 
 | Module | What's inside |
 |---|---|
-| 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history) |
-| 🎯 **`classification`** | Two classes or more: `LogisticRegression` (gradient descent on log loss, early stopping, loss history; sigmoid with a 0.5 threshold for a 0/1 target, softmax otherwise) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
+| 📈 **`linear`** | `LinearRegression` (closed-form least squares) · `MultipleLinearRegression` (batch gradient descent in a single allocation-free pass per epoch, early stopping, divergence detection, loss history, optional L1 / L2 / Elastic Net penalty) |
+| 🎯 **`classification`** | Two classes or more: `LogisticRegression` (gradient descent on log loss, early stopping, loss history, optional L1 / L2 / Elastic Net penalty; sigmoid with a 0.5 threshold for a 0/1 target, softmax otherwise) · `KNearestNeighbors` (Euclidean distance, majority vote among the *k* closest training rows) |
+| 🫧 **`cluster`** | The `Clusterer` trait (`fit` / `predict` / `transform` / `assign` / `centers`) · `KMeans` (k-means++ start, Lloyd iterations, several seeded restarts keeping the lowest inertia, distances to each centre) · `elbow` (inertia for each *k*) |
 | 🌳 **`tree`** | `DecisionTree` (CART) for regression or classification (two classes or more): maximum depth, minimum rows to split, class probabilities, and the path a row follows from the root to its leaf |
-| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `classes` / `predict_class_proba` / `name` / `task`) · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification) · `ModelFile` saves a trained model with its preprocessing as JSON and loads it back to predict |
+| 🧠 **`model`** | A shared `Model` trait (`fit` / `predict` / `predict_proba` / `classes` / `predict_class_proba` / `name` / `task`) · `Penalty` for the linear and logistic models · training callbacks with `Control::Stop` · `evaluate` / `train_evaluate` return an `EvaluationReport` that matches the model's task (regression or classification), `evaluate_clusters` a `ClusteringReport` · `ModelFile` saves a trained model with its preprocessing as JSON and loads it back to predict |
 | 🔗 **`pipelines`** | Typed block graph (`Pipeline`, `BlockKind`, ports and `ValueType`s) · link checking · validation and topological ordering · an executor that streams progress events and can be stopped or cancelled |
 | 🔁 **`model_selection`** | `cross_validate` (k-fold or stratified, seeded shuffle, per-fold detail) · `GridSearch` over a `ParamGrid` (every candidate is scored on the same folds, the best one is refitted on all the rows) · 8 scoring metrics · progress events and early stop |
 | 🧪 **`preprocessing`** | `StandardScaler` (z-score) · `Imputer` (mean or median) · `OneHotEncoder` · `LabelEncoder` (text target to class numbers, and back) · `Prepared` (a model bundled with its preprocessing, refitted on each fold's training rows) |
 | 📂 **`input_treat`** | CSV loader with separator auto-detection (`,` `;` `\t`), BOM stripping, line/column error reporting · `Dataset` with `select_features` and `split_target`, or `select_labels` and `split_labels` for a text target · per-column statistics with `describe` |
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
-| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · N × N confusion matrix with per-class and macro-averaged scores · Euclidean distance |
+| 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · N × N confusion matrix with per-class and macro-averaged scores · Clustering: inertia · silhouette · Euclidean distance |
 | 📊 **`plot`** | Loss curve (log scale) and *true vs predicted* scatter plot, rendered with `plotters` |
 | ⏱️ **`bench`** | Per-phase timing, a tracking global allocator for heap peaks, RSS sampling, JSON export |
 | 🚨 **`error`** | A single `ForgeError` enum: no panics, every failure comes back as a `Result` |
@@ -215,8 +216,8 @@ curl http://127.0.0.1:8080/predict -d '{"surface_m2": 70, "chambres": 3, "distan
 
 | Route | Answer |
 |---|---|
-| `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a 0/1 classifier. With more classes, or a text target: the class (its name for a text target) and `probabilities`, one per class |
-| `GET /model` | the model, its target and the columns to send, with the known values of text columns, and the `classes` when there are more than two or they have names |
+| `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a 0/1 classifier. With more classes, or a text target: the class (its name for a text target) and `probabilities`, one per class. For k-means: the cluster number and `distances`, from the row to each centre |
+| `GET /model` | the model, its `task` (`regression`, `classification` or `clustering`), its target and the columns to send, with the known values of text columns, the `classes` when there are more than two or they have names, and `k` for k-means |
 | `GET /health` | `{"status":"ok"}` while the server runs |
 
 - Send the columns of the original CSV: encoding, filling and scaling are applied by the server. Extra
@@ -510,6 +511,94 @@ matches the names by itself.
 Forge Lab, `forge run` and `forge serve` use the same models. A 0/1 column still reads as *oui / non* in
 Forge Lab; any other target shows its class names or numbers everywhere, in the explanations too.
 
+### Penalties: Ridge, Lasso, Elastic Net
+
+`MultipleLinearRegression` and `LogisticRegression` take one `Penalty` on their weights. The bias is
+never penalised. With `a` the strength and `r` the L1 share (`l1_ratio`), the loss is:
+
+```
+loss = data loss + a · ( r · Σ|w| + (1 − r) · Σ w² )
+```
+
+where the data loss is the MSE for the linear model and the mean log loss for the logistic one, for
+the 0/1 weights or for each class's weights with softmax.
+
+| `Penalty` | Penalty term | Effect |
+|---|---|---|
+| `None` (default) | 0 | unchanged results |
+| `L2 { alpha }` | `a · Σ w²` | Ridge: shrinks every weight. `with_alpha(a)` is the same, and the last of `with_alpha` / `with_penalty` wins |
+| `L1 { alpha }` | `a · Σ\|w\|` | Lasso: sets the weights of unhelpful columns to exactly 0 |
+| `ElasticNet { alpha, l1_ratio }` | both, mixed by `r` | `r = 0` is exactly L2, `r = 1` exactly L1 |
+
+```rust
+use ml::{linear::multiple_linear::MultipleLinearRegression, model::{model::Model, penalty::Penalty}};
+
+let mut model = MultipleLinearRegression::new(0.05, 5_000).with_penalty(Penalty::L1 { alpha: 0.3 });
+model.fit(&x_train, &y_train)?;
+println!("{:?}", model.weights());                    // e.g. [1.83, -0.81, 0.0]
+```
+
+- The L1 part uses a soft threshold after each gradient step (proximal gradient, ISTA), so weights
+  become exactly 0 rather than very small. The loss history includes the penalty.
+- Logistic regression applies the whole penalty in proximal form,
+  `w ← threshold(w − lr·g, lr·l1) / (1 + 2·lr·l2)`, so it stays stable for any `alpha`. Linear
+  regression keeps the explicit L2 gradient `2·l2·w` that Ridge always used (unchanged results), which
+  needs `lr · a · (1 − r)` well below 1.
+- A negative or non-finite strength, or `l1_ratio` outside [0, 1], is an `InvalidParameter` error
+  before any training.
+- To compare with scikit-learn, whose losses are scaled differently: `Lasso(alpha = a / 2)`;
+  `ElasticNet(alpha = a·r/2 + a·(1 − r), l1_ratio = (a·r/2) / alpha)`; `LogisticRegression` with
+  `C = 1 / (a·n)` for L1, `C = 1 / (2·a·n)` for L2, and `C = 1 / (n·a·(2 − r))` with
+  `l1_ratio = r / (2 − r)` for Elastic Net, `n` being the number of rows.
+- In grid search, `SearchSpace::MultipleLinearRegression` tries every `alpha` as Ridge, or as Elastic
+  Net once `l1_ratio: Some(vec![…])` is given. `SearchSpace::LogisticRegression` takes the same two
+  lists as options; `None` means no penalty.
+
+### Clustering with k-means
+
+`KMeans` groups rows that look alike, with no target. It is not a `Model` but a `Clusterer`, a model
+kind of its own: `fit` takes only the rows, and `predict` returns the cluster of each row as a
+`usize`, from `0` to `k − 1`. A clustering model can't be cross-validated, grid-searched or passed to
+`evaluate`: the types don't allow it.
+
+```rust
+use ml::{cluster::{Clusterer, kmeans::{KMeans, elbow}}, model::evaluate::evaluate_clusters};
+
+let mut model = KMeans::new(3).with_seed(42);         // 10 restarts, 300 iterations at most
+model.fit(&x)?;
+let clusters = model.predict(&x)?;                    // [0, 2, 1, …]
+let distances = model.transform(&x)?;                 // distance from each row to each centre
+let (clusters, distances) = model.assign(&x)?;        // both in one pass
+println!("{:?} · inertia {}", model.centers(), model.inertia());
+
+let report = evaluate_clusters(&model, &x)?;          // ClusteringReport
+println!("inertia {:.1} · silhouette {:?} · sizes {:?}", report.inertia, report.silhouette, report.sizes);
+let curve = elbow(&KMeans::new(1).with_seed(42), &x, &[1, 2, 3, 4, 5, 6])?;  // pick k where it flattens
+```
+
+- It starts with k-means++ and refines with Lloyd's algorithm, like scikit-learn's
+  `KMeans(algorithm="lloyd")`, whose rules it follows. It stops when no row changes cluster or when
+  the centres move less than `with_tolerance` (1e-4) times the mean variance of the columns. An empty
+  cluster takes the row farthest from its centre. `with_n_init` (10) restarts keep the run with the
+  lowest inertia, and the same seed gives the same result. `with_init(centres)` starts from given
+  centres, with a single run.
+- Scale the columns first (`StandardScaler`): distances are Euclidean, so a column in thousands would
+  outweigh one in units.
+- `k = 0`, `k` above the number of rows or of *different* rows, empty data, rows of unequal width and
+  non-finite values are `ForgeError`s.
+- The silhouette, from −1 to 1, compares each row's distance to its own cluster with its distance to
+  the next one. It compares every pair of rows, so `evaluate` computes it on at most 2,000 rows
+  (`SILHOUETTE_MAX_ROWS`) drawn with a fixed seed; `metrics::clustering::silhouette` is always exact.
+  It is `None` with one cluster, or one row per cluster.
+- `elbow` checks every `k` before fitting any: an impossible one is an error that gives it.
+- In a pipeline, the `KMeans` block takes only `x` and gives a `clusterer`, and `ClusterReport`
+  (`clusterer` and `x`) gives a `ClusteringReport`. These have their own port types: linking k-means
+  to `Evaluate`, or a supervised model to `ClusterReport`, is refused when the graph is built.
+- Saved k-means models hold the centres and the preprocessing, in a version 3 file that older
+  versions of Forge refuse: `ModelFile::new_clusterer` writes one, `build_clusterer` reads it back
+  (`build` is for models that predict a target, `build_estimator` accepts both). `forge serve`
+  answers with the cluster and the distances.
+
 ### Save a model and load it back
 
 A `ModelFile` holds everything needed to predict from a raw row: column order, text categories,
@@ -608,15 +697,17 @@ Forge/
 │       ├── main.rs           demo: real estate pipeline built from blocks
 │       ├── linear/           simple & multiple linear regression
 │       ├── classification/   logistic regression, k-nearest neighbors
+│       ├── cluster/          k-means
 │       ├── tree/             decision tree (regression & classification)
-│       ├── model/            Model trait, callbacks, evaluation
+│       ├── model/            Model trait, penalties, callbacks, evaluation, saved models
 │       ├── pipelines/        blocks, values, graph, validation, executor
 │       ├── model_selection/  k-fold, cross-validation, grid search, scoring
 │       ├── preprocessing/    StandardScaler
 │       ├── input_treat/      CSV loader, Dataset, column statistics
 │       ├── utils/            split, shuffle, statistics, sigmoid
 │       ├── metrics/          MSE, RMSE, MAE, R² · confusion matrix, accuracy,
-│       │                     precision, recall, F1, ROC & AUC, distance
+│       │                     precision, recall, F1, ROC & AUC, inertia,
+│       │                     silhouette, distance
 │       ├── plot/             loss & prediction charts
 │       ├── bench/            timer, tracking allocator, JSON report
 │       └── error/            ForgeError
@@ -707,8 +798,9 @@ narrow window instead of the usual 1440 × 900. A narrow window makes the result
 - [ ] Open an exported model in Forge Lab
 - [x] Multi-class classification in the library and the HTTP server, with numeric or text classes
 - [x] Multi-class classification in Forge Lab
-- [ ] Regularization (Ridge / Lasso)
-- [ ] k-Means clustering
+- [x] Regularization (Ridge / Lasso / Elastic Net) in the library and the HTTP server
+- [x] k-Means clustering in the library and the HTTP server
+- [ ] Penalties and k-means in Forge Lab
 - [x] Decision trees
 - [ ] Parallel training with `rayon`
 

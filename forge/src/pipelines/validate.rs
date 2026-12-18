@@ -84,6 +84,7 @@ pub fn topological_order(pipeline: &Pipeline) -> Result<Vec<NodeId>, ForgeError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::penalty::Penalty;
     use crate::pipelines::{
         block::{BlockKind, DATASET, MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN},
         graph::Link,
@@ -96,7 +97,7 @@ mod tests {
         let split = p.add_blocks(BlockKind::SplitTarget { target: "prix".to_string() });
         let tts = p.add_blocks(BlockKind::TrainTestSplit { test_size: 0.2, seed: Some(42) });
         let scaler = p.add_blocks(BlockKind::StandardScale);
-        let reg = p.add_blocks(BlockKind::MultipleLinearRegression { lr: 0.005, epochs: 1_000, tol: None, alpha:0.0 });
+        let reg = p.add_blocks(BlockKind::MultipleLinearRegression { lr: 0.005, epochs: 1_000, tol: None, penalty: Penalty::None });
         let eval = p.add_blocks(BlockKind::Evaluate);
 
         p.connect(load, DATASET, split, DATASET).unwrap();

@@ -98,6 +98,7 @@ pub fn execute_with_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::penalty::Penalty;
     use crate::{
         input_treat::loader::load_csv, linear::multiple_linear::MultipleLinearRegression, model::{evaluate::{EvaluationReport, evaluate}, model::Model}, pipelines::block::{
             BlockKind, DATASET, MODEL, REPORT, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN,
@@ -122,7 +123,7 @@ mod tests {
             lr: 0.05,
             epochs: 5_000,
             tol: None,
-            alpha:0.0
+            penalty: Penalty::None
         }
     }
 
@@ -253,7 +254,7 @@ mod tests {
             lr: 0.001,
             epochs: 1_000,
             tol: None,
-            alpha:0.0
+            penalty: Penalty::None
         });
 
         p.connect(load, DATASET, split, DATASET).unwrap();
@@ -313,7 +314,7 @@ mod tests {
                 lr: 0.05,
                 epochs: 50,
                 tol: None,
-                alpha:0.0
+                penalty: Penalty::None
             },
         );
 
@@ -443,6 +444,7 @@ mod tests {
                 lr: vec![0.01, 0.05],
                 epochs: vec![50],
                 alpha: vec![0.0],
+                l1_ratio: None,
                 tol: None,
             },
             split: SplitKind::Auto,
