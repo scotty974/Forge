@@ -1,4 +1,5 @@
 use crate::{
+    parallel::Parallelism,
     classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, cluster::{Clusterer, kmeans::KMeans}, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
         callback::{Control, EpochInfo},
         evaluate::{evaluate_clusters, evaluate_with_names},
@@ -324,10 +325,22 @@ impl BlockKind {
         })
     }
 
-    /// Exécute le bloc en racontant ses epochs et sa progression.
+    /// Exécute le bloc en racontant ses epochs et sa progression, sur tous les cœurs.
     pub fn run_with_events(
         &self,
         inputs: &HashMap<&'static str, &Value>,
+        on_event: &mut dyn FnMut(BlockEvent) -> Control,
+    ) -> Result<HashMap<&'static str, Value>, ForgeError> {
+        self.run_with_parallelism(inputs, Parallelism::default(), on_event)
+    }
+
+    /// Comme `run_with_events` ; `parallelism` borne les threads des blocs qui enchaînent
+    /// des entraînements indépendants (GridSearch, CrossValidate, les essais de KMeans).
+    /// Les sorties n'en dépendent pas ; les événements restent envoyés sur le thread appelant.
+    pub fn run_with_parallelism(
+        &self,
+        inputs: &HashMap<&'static str, &Value>,
+        parallelism: Parallelism,
         on_event: &mut dyn FnMut(BlockEvent) -> Control,
     ) -> Result<HashMap<&'static str, Value>, ForgeError> {
         match self {
@@ -471,7 +484,8 @@ impl BlockKind {
                 let mut search = GridSearch::new(space.param_grid(), |p| prepared(fold_prep, space.build(p)?))
                     .with_cv(split.cv(*n_splits, *seed))
                     .with_class_names(&names)
-                    .with_refit(false);
+                    .with_refit(false)
+                    .with_parallelism(parallelism);
                 if let Some(s) = scoring {
                     search = search.with_scoring(*s);
                 }
@@ -504,6 +518,7 @@ impl BlockKind {
                     *scoring,
                     input(inputs, Y)?.class_names(),
                     &mut |done, total| on_event(BlockEvent::Progress { done, total }),
+                    parallelism,
                 )?;
 
                 Ok(HashMap::from([(VALIDATION, Value::Validation(report))]))
@@ -511,7 +526,7 @@ impl BlockKind {
 
             BlockKind::KMeans { k, max_iter, n_init, seed } => {
                 let x = input(inputs, X)?.as_features()?;
-                let mut model = KMeans::new(*k).with_max_iter(*max_iter).with_n_init(*n_init).with_seed(*seed);
+                let mut model = KMeans::new(*k).with_max_iter(*max_iter).with_n_init(*n_init).with_seed(*seed).with_parallelism(parallelism);
                 model.fit(x)?;
                 Ok(HashMap::from([(CLUSTERER, Value::Clusterer(Box::new(model)))]))
             }

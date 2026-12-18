@@ -42,6 +42,9 @@ pub fn lr_index(lr: f32) -> usize {
 pub const SEARCH_ID: &str = "block-search";
 
 fn main() -> iced::Result {
+    // les threads des entraînements démarrent pendant l'ouverture de la fenêtre, pas au
+    // premier « Lancer » (un cœur reste à la fenêtre, comme pendant les entraînements)
+    std::thread::spawn(|| ml::parallel::Parallelism::leave_one_core().start_threads());
     iced::application(App::new, App::update, views::view)
         .title(App::title)
         .theme(|_: &App| style::theme())
@@ -1123,7 +1126,8 @@ impl App {
             measure: String::new(),
         }).collect();
 
-        let controls = Arc::new(Controls::default());
+        // un cœur reste à la fenêtre : elle répond pendant les entraînements parallèles
+        let controls = Arc::new(Controls { parallelism: ml::parallel::Parallelism::leave_one_core(), ..Controls::default() });
         self.controls = Some(controls.clone());
         let (tx, rx) = mpsc::unbounded();
         let graph = self.graph.clone();

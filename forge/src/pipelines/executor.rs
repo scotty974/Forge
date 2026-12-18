@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     error::error::ForgeError,
+    parallel::Parallelism,
     model::callback::{Control, EpochInfo},
     pipelines::{
         block::BlockEvent,
@@ -37,6 +38,18 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
 // plis terminés s'il y en a au moins 2, sinon : Cancelled.
 pub fn execute_with_events(
     pipeline: &Pipeline,
+    on_event: &mut dyn FnMut(ExecEvent) -> Control,
+) -> Result<HashMap<(NodeId, String), Value>, ForgeError> {
+    execute_with(pipeline, Parallelism::default(), on_event)
+}
+
+// Comme `execute_with_events`, avec au plus `parallelism` threads pour les entraînements
+// indépendants d'un bloc (plis, candidats, essais de KMeans). Les blocs, eux, s'exécutent
+// l'un après l'autre, et les événements arrivent tous sur le thread appelant, dans l'ordre.
+// Les sorties ne dépendent pas du nombre de threads.
+pub fn execute_with(
+    pipeline: &Pipeline,
+    parallelism: Parallelism,
     on_event: &mut dyn FnMut(ExecEvent) -> Control,
 ) -> Result<HashMap<(NodeId, String), Value>, ForgeError> {
     validate(pipeline)?;
@@ -78,7 +91,7 @@ pub fn execute_with_events(
             }
 
             // chaque epoch / progression du bloc devient un événement, avec le numéro du bloc
-            bloc.kind.run_with_events(&inputs, &mut |event| match event {
+            bloc.kind.run_with_parallelism(&inputs, parallelism.clone(), &mut |event| match event {
                 BlockEvent::Epoch(info) => on_event(ExecEvent::Epoch { node: id, info }),
                 BlockEvent::Progress { done, total } => on_event(ExecEvent::Progress { node: id, done, total }),
             })?

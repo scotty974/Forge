@@ -4,6 +4,7 @@ pub mod metrics;
 pub mod preprocessing;
 pub mod plot;
 pub mod bench;
+pub mod parallel;
 pub mod error;
 pub mod model;
 pub mod input_treat;

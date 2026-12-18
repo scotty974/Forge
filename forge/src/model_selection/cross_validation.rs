@@ -1,4 +1,5 @@
 use crate::{
+    parallel::{Parallelism, Step, StopSignal, run_ordered},
     error::error::ForgeError,
     metrics::classification::labels::{class_labels, distinct_classes, is_binary, sorted_unique},
     model::{
@@ -25,7 +26,7 @@ pub struct CvReport {
 }
 
 impl CvReport {
-    fn from_scores(scoring: Scoring, fold_scores: Vec<f32>) -> Self {
+    pub(crate) fn from_scores(scoring: Scoring, fold_scores: Vec<f32>) -> Self {
         let n = fold_scores.len() as f32;
         let mean = fold_scores.iter().sum::<f32>() / n;
         let var = fold_scores.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
@@ -86,10 +87,11 @@ pub fn cross_validate<F>(
     scoring: Option<Scoring>,
 ) -> Result<CvReport, ForgeError>
 where
-    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn() -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
     let (target, scoring, folds) = prepare(&factory, x, y, cv, scoring, &[])?;
-    cross_validate_folds(factory, x, &target, &folds, scoring, &mut || Control::Continue)
+    let (scores, _) = score_folds(&factory, x, &target, &folds, scoring, Parallelism::default(), &mut |_| Control::Continue)?;
+    Ok(CvReport::from_scores(scoring, scores))
 }
 
 /// Comme `cross_validate`, avec le détail de chaque pli et la possibilité de
@@ -107,14 +109,22 @@ pub fn cross_validate_detailed<F>(
     before_fold: &mut dyn FnMut(usize, usize) -> Control,
 ) -> Result<CrossValidationReport, ForgeError>
 where
-    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn() -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
-    cross_validate_with_names(factory, x, y, cv, scoring, &[], before_fold)
+    cross_validate_with_names(factory, x, y, cv, scoring, &[], before_fold, Parallelism::default())
 }
 
 /// Comme `cross_validate_detailed`, pour une cible texte : `class_names[i]` est le nom de la
 /// classe `i`. Une classe nommée compte même si `y` (les seules lignes d'entraînement,
 /// souvent) n'en contient aucune : avec trois noms, on ne note jamais comme un oui / non.
+///
+/// `parallelism` : combien de plis peuvent s'entraîner en même temps (`cross_validate` et
+/// `cross_validate_detailed` prennent tous les cœurs). Le rapport ne dépend pas de ce
+/// réglage. `before_fold(done, total)` est toujours appelé sur le thread appelant, dans
+/// l'ordre des plis, une fois les `done` premiers plis terminés : mêmes appels, mêmes
+/// valeurs que sur un seul thread. Les plis suivants peuvent déjà tourner : après
+/// `Control::Stop`, ils sont coupés et oubliés, et le rapport est celui d'un seul thread.
+#[allow(clippy::too_many_arguments)]
 pub fn cross_validate_with_names<F>(
     factory: F,
     x: &[Vec<f32>],
@@ -123,17 +133,14 @@ pub fn cross_validate_with_names<F>(
     scoring: Option<Scoring>,
     class_names: &[String],
     before_fold: &mut dyn FnMut(usize, usize) -> Control,
+    parallelism: Parallelism,
 ) -> Result<CrossValidationReport, ForgeError>
 where
-    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn() -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
     let (target, scoring, folds) = prepare(&factory, x, y, cv, scoring, class_names)?;
-    let mut done = 0;
-    let (scores, stopped_early) = score_folds(factory, x, &target, &folds, scoring, &mut || {
-        let answer = before_fold(done, folds.len());
-        done += 1;
-        answer
-    })?;
+    let (scores, stopped_early) =
+        score_folds(&factory, x, &target, &folds, scoring, parallelism, &mut |done| before_fold(done, folds.len()))?;
     if stopped_early && scores.len() < 2 {
         return Err(ForgeError::Cancelled { context: CONTEXT });
     }
@@ -164,7 +171,7 @@ fn prepare<F>(
     class_names: &[String],
 ) -> Result<(Target, Scoring, Vec<Fold>), ForgeError>
 where
-    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn() -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
     if x.is_empty() {
         return Err(ForgeError::EmptyData { context: CONTEXT });
@@ -212,66 +219,83 @@ pub(crate) fn check_setup(
     })
 }
 
-/// Validation croisée sur des plis déjà calculés (voir `score_folds`).
-/// `Control::Stop` interrompt la validation : `Cancelled`, rien n'est gardé.
-pub(crate) fn cross_validate_folds<F>(
-    factory: F,
-    x: &[Vec<f32>],
-    target: &Target,
-    folds: &[Fold],
-    scoring: Scoring,
-    before_fold: &mut dyn FnMut() -> Control,
-) -> Result<CvReport, ForgeError>
+/// Un pli : un modèle neuf entraîné sur la partie train, noté sur la partie test. Les
+/// lignes du pli sont copiées ici, le temps de ce pli : avec `n` threads, au plus `n`
+/// copies existent à la fois.
+///
+/// L'entraînement s'arrête dès que `stop` est levé (entre deux epochs, pour un modèle
+/// qui en a) ; son résultat n'a alors pas de sens et doit être jeté par l'appelant.
+pub(crate) fn score_fold<F>(factory: &F, x: &[Vec<f32>], target: &Target, fold: &Fold, scoring: Scoring, stop: &StopSignal) -> Result<f32, ForgeError>
 where
     F: Fn() -> Result<Box<dyn Model>, ForgeError>,
 {
-    let (scores, stopped) = score_folds(factory, x, target, folds, scoring, before_fold)?;
-    if stopped {
-        return Err(ForgeError::Cancelled { context: CONTEXT });
-    }
-    Ok(CvReport::from_scores(scoring, scores))
+    let (train_idx, test_idx) = fold;
+    let x_train = take_rows(x, train_idx);
+    let y_train = take_rows(&target.y, train_idx);
+    let x_test = take_rows(x, test_idx);
+    let y_test = take_rows(&target.y, test_idx);
+
+    let mut model = factory()?;
+    // sans arrêt demandé, exactement `fit` (chaque `fit` est `fit_with_callback` sans arrêt) ;
+    // pendant une pause, l'entraînement attend à l'epoch suivante
+    model.fit_with_callback(&x_train, &y_train, &mut |_| if stop.hold() { Control::Stop } else { Control::Continue })?;
+    let y_pred = model.predict(&x_test)?;
+    // les classes de la cible entière : ce pli peut ne pas toutes les contenir
+    scoring.score_with_names(&y_test, &y_pred, &target.classes, target.named)
 }
 
 /// Cœur de la validation croisée, sur des plis déjà calculés (et une
-/// métrique déjà vérifiée) : un modèle neuf par pli. Les entrées sont
-/// supposées valides (`prepare` / `GridSearch` les vérifient).
-/// `before_fold` est appelé avant chaque pli. Renvoie les scores des plis
-/// terminés, et `true` si `Control::Stop` a interrompu la suite.
+/// métrique déjà vérifiée) : un modèle neuf par pli, jusqu'à `parallelism`
+/// plis à la fois. Les entrées sont supposées valides (`prepare` les vérifie).
+///
+/// `before_fold(i)` est appelé sur le thread appelant, dans l'ordre, une fois les plis
+/// d'avant terminés : comme dans une boucle (voir `run_ordered`). Renvoie les scores des plis terminés, dans l'ordre, et `true` si
+/// `Control::Stop` a interrompu la suite. L'erreur est celle du premier pli en échec,
+/// comme pour une boucle.
 fn score_folds<F>(
-    factory: F,
+    factory: &F,
     x: &[Vec<f32>],
     target: &Target,
     folds: &[Fold],
     scoring: Scoring,
-    before_fold: &mut dyn FnMut() -> Control,
+    parallelism: Parallelism,
+    before_fold: &mut dyn FnMut(usize) -> Control,
 ) -> Result<(Vec<f32>, bool), ForgeError>
 where
-    F: Fn() -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn() -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
+    let mut stopped = false;
+    let results = run_ordered(
+        &parallelism,
+        folds.len(),
+        &mut |i, results: &[Option<Result<f32, ForgeError>>]| {
+            // un pli d'avant a échoué : c'est son erreur qui sera renvoyée
+            if results[..i].iter().any(|r| matches!(r, Some(Err(_)))) {
+                return Step::StopFrom(i);
+            }
+            if matches!(before_fold(i), Control::Stop) {
+                stopped = true;
+                return Step::StopFrom(i);
+            }
+            Step::Run
+        },
+        &|i, stop| score_fold(factory, x, target, &folds[i], scoring, &stop),
+    );
+    // dans l'ordre des plis : le premier qui manque est celui où tout s'est arrêté
     let mut scores = Vec::with_capacity(folds.len());
-    for (train_idx, test_idx) in folds {
-        if matches!(before_fold(), Control::Stop) {
-            return Ok((scores, true));
+    for result in results {
+        match result {
+            Some(r) => scores.push(r?),
+            None => break,
         }
-        let x_train = take_rows(x, train_idx);
-        let y_train = take_rows(&target.y, train_idx);
-        let x_test = take_rows(x, test_idx);
-        let y_test = take_rows(&target.y, test_idx);
-
-        let mut model = factory()?;
-        model.fit(&x_train, &y_train)?;
-        let y_pred = model.predict(&x_test)?;
-        // les classes de la cible entière : ce pli peut ne pas toutes les contenir
-        scores.push(scoring.score_with_names(&y_test, &y_pred, &target.classes, target.named)?);
     }
-
-    Ok((scores, false))
+    Ok((scores, stopped))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     use crate::{
         linear::multiple_linear::MultipleLinearRegression,
@@ -520,11 +544,10 @@ mod tests {
     fn factory_error_after_probe_is_propagated() {
         // la sonde réussit, le 2e appel (1er pli) échoue
         let (x, y) = four_rows();
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let r = cross_validate(
             || {
-                calls.set(calls.get() + 1);
-                if calls.get() >= 2 {
+                if calls.fetch_add(1, SeqCst) + 1 >= 2 {
                     Err(ForgeError::NotFitted)
                 } else {
                     constant(0.0, Task::Regression)
@@ -567,10 +590,10 @@ mod tests {
         let x: Vec<Vec<f32>> = (0..10).map(|i| vec![i as f32]).collect();
         let y: Vec<f32> = (0..10).map(|i| i as f32).collect();
         for k in [2, 5] {
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             cross_validate(
                 || {
-                    calls.set(calls.get() + 1);
+                    calls.fetch_add(1, SeqCst);
                     constant(0.0, Task::Regression)
                 },
                 &x,
@@ -580,7 +603,7 @@ mod tests {
             )
             .unwrap();
             // une sonde (tâche) + un modèle par pli
-            assert_eq!(calls.get(), k + 1);
+            assert_eq!(calls.load(SeqCst), k + 1);
         }
     }
 
@@ -589,8 +612,8 @@ mod tests {
     use crate::metrics::classification::labels::CLASS_LABEL_EXPECTED;
 
     // compte les appels à la factory
-    fn counting(calls: &Cell<usize>, value: f32, task: Task) -> Result<Box<dyn Model>, ForgeError> {
-        calls.set(calls.get() + 1);
+    fn counting(calls: &AtomicUsize, value: f32, task: Task) -> Result<Box<dyn Model>, ForgeError> {
+        calls.fetch_add(1, SeqCst);
         constant(value, task)
     }
 
@@ -600,7 +623,7 @@ mod tests {
         let y: Vec<f32> = (0..9).map(|i| (i % 3) as f32 * 1.25).collect();
         for cv in [Cv::Stratified(StratifiedKFold::new(3)), two_folds(), Cv::default()] {
             for scoring in [None, Some(Scoring::Accuracy), Some(Scoring::F1)] {
-                let calls = Cell::new(0);
+                let calls = AtomicUsize::new(0);
                 let r = cross_validate(|| counting(&calls, 0.0, Task::Classification), &x, &y, &cv, scoring);
                 assert!(
                     matches!(
@@ -611,7 +634,7 @@ mod tests {
                     "{r:?}"
                 );
                 // seule la sonde a été construite
-                assert_eq!(calls.get(), 1);
+                assert_eq!(calls.load(SeqCst), 1);
             }
         }
     }

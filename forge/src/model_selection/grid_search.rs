@@ -6,8 +6,9 @@ use crate::{
         callback::{Control, EpochInfo},
         model::Model,
     },
+    parallel::{Parallelism, Step, run_ordered},
     model_selection::{
-        cross_validation::{CvReport, check_setup, cross_validate_folds},
+        cross_validation::{CvReport, check_setup, score_fold},
         kfold::{Cv, SplitKind},
         scoring::{Scoring, task_name},
     },
@@ -256,7 +257,7 @@ pub struct GridSearchResult {
 /// d'origine du premier en échec est renvoyée.
 pub struct GridSearch<F>
 where
-    F: Fn(&Params) -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
     grid: ParamGrid,
     factory: F,
@@ -264,16 +265,24 @@ where
     scoring: Option<Scoring>,
     refit: bool,
     class_names: Vec<String>,
+    parallelism: Parallelism,
 }
 
 impl<F> GridSearch<F>
 where
-    F: Fn(&Params) -> Result<Box<dyn Model>, ForgeError>,
+    F: Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + Sync,
 {
     /// Par défaut : `Cv::default()` (5 plis mélangés, stratifiés si
     /// classification), métrique par défaut de la tâche, refit activé.
     pub fn new(grid: ParamGrid, factory: F) -> Self {
-        GridSearch { grid, factory, cv: Cv::default(), scoring: None, refit: true, class_names: Vec::new() }
+        GridSearch { grid, factory, cv: Cv::default(), scoring: None, refit: true, class_names: Vec::new(), parallelism: Parallelism::default() }
+    }
+
+    /// Combien d'entraînements (un pli d'un candidat) peuvent tourner en même temps : tous
+    /// les cœurs par défaut. Le rapport et le modèle final n'en dépendent pas.
+    pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
     }
 
     pub fn with_cv(mut self, cv: Cv) -> Self {
@@ -367,47 +376,75 @@ where
         let folds = self.cv.split(&target.y, task)?;
 
         let n_candidates = candidates.len();
-        let total = n_candidates * folds.len();
-        let mut done = 0;
-        let mut stopped_early = false;
+        let n_folds = folds.len();
+        let total = n_candidates * n_folds;
+        // le candidat pendant lequel la recherche a été arrêtée
+        let mut stopped_at: Option<usize> = None;
+
+        // un modèle du candidat `c`, de la tâche de la recherche
+        let build = |c: usize| {
+            let model = (self.factory)(&candidates[c])?;
+            // une factory maison pourrait mélanger les tâches
+            if model.task() != task {
+                return Err(ForgeError::InvalidConfig {
+                    context: CONTEXT,
+                    reason: format!(
+                        "candidate builds a {} model but the search does {}",
+                        task_name(model.task()),
+                        task_name(task)
+                    ),
+                });
+            }
+            Ok(model)
+        };
+
+        // un travail par pli de chaque candidat : le travail `j` est le pli `j % n_folds`
+        // du candidat `j / n_folds`. Les décisions (et donc les événements) arrivent ici,
+        // dans l'ordre, une fois tous les travaux d'avant finis : exactement comme une
+        // boucle, avec `done = j`, quel que soit le nombre de threads.
+        let mut scores = run_ordered(
+            &self.parallelism,
+            total,
+            &mut |j, results: &[Option<Result<f32, ForgeError>>]| {
+                let first = j - j % n_folds;
+                // un pli d'avant du même candidat a échoué : ses plis restants sont sautés
+                if results[first..j].iter().any(|r| matches!(r, Some(Err(_)))) {
+                    return Step::Skip;
+                }
+                if matches!(on_event(SearchEvent::Training { done: j, total }), Control::Stop) {
+                    stopped_at = Some(j / n_folds);
+                    // le candidat interrompu n'est pas gardé ; les candidats d'avant le sont
+                    return Step::StopFrom(first);
+                }
+                Step::Run
+            },
+            &|j, stop| score_fold(&|| build(j / n_folds), x, &target, &folds[j % n_folds], scoring, &stop),
+        )
+        .into_iter();
 
         let mut results = Vec::with_capacity(n_candidates);
         let mut best: Option<(usize, f32)> = None;
         // erreur du premier candidat en échec, renvoyée si aucun ne réussit
         let mut first_error: Option<ForgeError> = None;
         for (i, params) in candidates.into_iter().enumerate() {
-            let build = || {
-                let model = (self.factory)(&params)?;
-                // une factory maison pourrait mélanger les tâches
-                if model.task() != task {
-                    return Err(ForgeError::InvalidConfig {
-                        context: CONTEXT,
-                        reason: format!(
-                            "candidate builds a {} model but the search does {}",
-                            task_name(model.task()),
-                            task_name(task)
-                        ),
-                    });
-                }
-                Ok(model)
-            };
-            // un événement avant chaque pli ; Stop arrête la recherche
-            let cv = cross_validate_folds(build, x, &target, &folds, scoring, &mut || {
-                let answer = on_event(SearchEvent::Training { done, total });
-                done += 1;
-                if matches!(answer, Control::Stop) {
-                    stopped_early = true;
-                }
-                answer
-            });
-            // un candidat en échec saute ses plis restants : ils comptent comme faits
-            done = (i + 1) * folds.len();
-            if stopped_early {
-                // candidat interrompu en cours de route : il n'est pas gardé
+            // candidat interrompu en cours de route : il n'est pas gardé, ni ceux d'après
+            if stopped_at == Some(i) {
                 break;
             }
-            let result = match cv {
-                Ok(report) => {
+            // ses plis, dans l'ordre : le premier en échec donne l'erreur du candidat, et
+            // ceux d'après ont été sautés
+            let mut fold_scores = Vec::with_capacity(n_folds);
+            let mut outcome = Ok(());
+            for _ in 0..n_folds {
+                match scores.next().flatten() {
+                    Some(Ok(score)) if outcome.is_ok() => fold_scores.push(score),
+                    Some(Err(e)) if outcome.is_ok() => outcome = Err(e),
+                    _ => debug_assert!(outcome.is_err(), "a fold of a finished candidate is missing"),
+                }
+            }
+            let result = match outcome {
+                Ok(()) => {
+                    let report = CvReport::from_scores(scoring, fold_scores);
                     let error = report.mean.is_nan().then(|| "mean score is NaN".to_string());
                     CandidateResult { params, report: Some(report), error }
                 }
@@ -428,7 +465,7 @@ where
 
         let Some((best_index, best_score)) = best else {
             // arrêtée avant qu'un candidat soit allé au bout : rien à garder
-            if stopped_early && first_error.is_none() {
+            if stopped_at.is_some() && first_error.is_none() {
                 return Err(ForgeError::Cancelled { context: CONTEXT });
             }
             // tous en échec : l'erreur d'origine du premier ; s'il n'y en a
@@ -458,7 +495,7 @@ where
                 n_splits: self.cv.n_splits(),
                 candidates: results,
                 n_candidates,
-                stopped_early,
+                stopped_early: stopped_at.is_some(),
                 best_index,
                 best_params,
                 best_score,
@@ -535,7 +572,7 @@ mod tests {
         model::model::Task,
         model_selection::kfold::{KFold, StratifiedKFold},
     };
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     // ---------- faux modèle ----------
 
@@ -1071,9 +1108,9 @@ mod tests {
     fn factory_calls_per_candidate() {
         // 1 sonde (tâche) + n_candidats * n_splits + refit
         let (x, y) = identity();
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let factory = |p: &Params| {
-            calls.set(calls.get() + 1);
+            calls.fetch_add(1, SeqCst);
             shifted(p)
         };
         GridSearch::new(offsets(&[0.0, 1.0, 2.0]), factory)
@@ -1081,7 +1118,7 @@ mod tests {
             .with_scoring(Scoring::Mae)
             .fit(&x, &y)
             .unwrap();
-        assert_eq!(calls.get(), 1 + 3 * 3 + 1);
+        assert_eq!(calls.load(SeqCst), 1 + 3 * 3 + 1);
     }
 
     #[test]
@@ -1111,17 +1148,17 @@ mod tests {
     use crate::metrics::classification::labels::CLASS_LABEL_EXPECTED;
 
     // factory Shifted qui compte ses appels
-    fn counted<'a>(calls: &'a Cell<usize>) -> impl Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + 'a {
+    fn counted<'a>(calls: &'a AtomicUsize) -> impl Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + 'a {
         move |p| {
-            calls.set(calls.get() + 1);
+            calls.fetch_add(1, SeqCst);
             shifted(p)
         }
     }
 
     // factory KNN qui compte ses appels
-    fn counted_knn<'a>(calls: &'a Cell<usize>) -> impl Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + 'a {
+    fn counted_knn<'a>(calls: &'a AtomicUsize) -> impl Fn(&Params) -> Result<Box<dyn Model>, ForgeError> + 'a {
         move |p| {
-            calls.set(calls.get() + 1);
+            calls.fetch_add(1, SeqCst);
             Ok(Box::new(KNearestNeighbors::new(p.get_usize("k")?)) as Box<dyn Model>)
         }
     }
@@ -1131,7 +1168,7 @@ mod tests {
         let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
         let y: Vec<f32> = (0..30).map(|i| (i / 10) as f32).collect();
         for scoring in [Scoring::Accuracy, Scoring::Precision, Scoring::Recall, Scoring::F1] {
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             // k = toutes les lignes d'entraînement d'un pli : toujours la même réponse
             let r = GridSearch::new(ParamGrid::new().add_usize("k", &[20, 1]), counted_knn(&calls))
                 .with_cv(Cv::Auto(KFold::new(3).with_shuffle(2)))
@@ -1151,7 +1188,7 @@ mod tests {
         let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
         let y: Vec<f32> = (0..30).map(|i| (i / 10) as f32 * 1.25).collect();
         for scoring in [None, Some(Scoring::Accuracy), Some(Scoring::Precision), Some(Scoring::Recall), Some(Scoring::F1)] {
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             let mut search = GridSearch::new(ParamGrid::new().add_usize("k", &[1, 3, 5]), counted_knn(&calls))
                 .with_cv(Cv::Auto(KFold::new(3).with_shuffle(2)));
             if let Some(s) = scoring {
@@ -1167,7 +1204,7 @@ mod tests {
                 "{:?}",
                 r.err()
             );
-            assert_eq!(calls.get(), 1, "seule la sonde est construite");
+            assert_eq!(calls.load(SeqCst), 1, "seule la sonde est construite");
         }
     }
 
@@ -1175,12 +1212,12 @@ mod tests {
     fn bad_n_splits_fails_fast_with_the_original_error() {
         let (x, y) = identity();
         for k in [1, 0, 13] {
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             let r = GridSearch::new(offsets(&[0.0, 1.0]), counted(&calls))
                 .with_cv(Cv::KFold(KFold::new(k)))
                 .fit(&x, &y);
             assert!(matches!(r, Err(ForgeError::InvalidParameter { name: "n_splits", .. })), "k = {k} : {:?}", r.err());
-            assert_eq!(calls.get(), 1, "k = {k}");
+            assert_eq!(calls.load(SeqCst), 1, "k = {k}");
         }
     }
 
@@ -1189,33 +1226,33 @@ mod tests {
         // blobs : 10 lignes par classe, 11 plis stratifiés impossibles
         let (x, y) = blobs();
         for cv in [Cv::Stratified(StratifiedKFold::new(11)), Cv::Auto(KFold::new(11))] {
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             let r = GridSearch::new(ParamGrid::new().add_usize("k", &[1, 3]), counted_knn(&calls))
                 .with_cv(cv)
                 .fit(&x, &y);
             assert!(matches!(r, Err(ForgeError::InvalidParameter { name: "n_splits", .. })), "{:?}", r.err());
-            assert_eq!(calls.get(), 1);
+            assert_eq!(calls.load(SeqCst), 1);
         }
     }
 
     #[test]
     fn wrong_task_metric_fails_fast() {
         let (x, y) = identity();
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let r = GridSearch::new(offsets(&[0.0, 1.0, 2.0]), counted(&calls))
             .with_cv(three_folds())
             .with_scoring(Scoring::F1)
             .fit(&x, &y);
         assert!(matches!(r, Err(ForgeError::InvalidConfig { context: "Scoring::check_task", .. })), "{:?}", r.err());
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.load(SeqCst), 1);
 
         let (x, y) = blobs();
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let r = GridSearch::new(ParamGrid::new().add_usize("k", &[1]), counted_knn(&calls))
             .with_scoring(Scoring::Mae)
             .fit(&x, &y);
         assert!(matches!(r, Err(ForgeError::InvalidConfig { .. })), "{:?}", r.err());
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.load(SeqCst), 1);
     }
 
     // ---------- tous en échec / NaN ----------
@@ -1309,14 +1346,14 @@ mod tests {
         for (n_cand, k) in [(1usize, 2usize), (2, 3), (4, 4)] {
             let values: Vec<f32> = (0..n_cand).map(|i| i as f32).collect();
             for refit in [true, false] {
-                let calls = Cell::new(0);
+                let calls = AtomicUsize::new(0);
                 GridSearch::new(offsets(&values), counted(&calls))
                     .with_cv(Cv::KFold(KFold::new(k).with_shuffle(1)))
                     .with_scoring(Scoring::Mae)
                     .with_refit(refit)
                     .fit(&x, &y)
                     .unwrap();
-                assert_eq!(calls.get(), 1 + n_cand * k + usize::from(refit), "{n_cand} candidats, {k} plis, refit {refit}");
+                assert_eq!(calls.load(SeqCst), 1 + n_cand * k + usize::from(refit), "{n_cand} candidats, {k} plis, refit {refit}");
             }
         }
     }
@@ -1355,19 +1392,30 @@ mod tests {
     fn task_comes_from_the_first_buildable_candidate() {
         // le premier candidat ne se construit pas : la sonde passe au suivant
         let (x, y) = identity();
-        let calls = Cell::new(0);
+        let calls = AtomicUsize::new(0);
         let factory = |p: &Params| {
-            calls.set(calls.get() + 1);
+            calls.fetch_add(1, SeqCst);
             picky(p)
         };
-        let result = GridSearch::new(offsets(&[-1.0, 1.0]), factory)
-            .with_cv(three_folds())
-            .with_refit(false)
-            .fit(&x, &y)
-            .unwrap();
-        assert_eq!(result.report.scoring, Scoring::R2);
-        // sonde : 2 essais ; candidats : 1 (échec immédiat) + 3 plis
-        assert_eq!(calls.get(), 2 + 1 + 3);
+        for threads in [1, 4] {
+            calls.store(0, SeqCst);
+            let result = GridSearch::new(offsets(&[-1.0, 1.0]), &factory)
+                .with_cv(three_folds())
+                .with_refit(false)
+                .with_parallelism(Parallelism::new(threads))
+                .fit(&x, &y)
+                .unwrap();
+            assert_eq!(result.report.scoring, Scoring::R2);
+            // sonde : 2 essais ; candidats : 1 (échec immédiat) + 3 plis. Sur plusieurs
+            // threads, les 2 autres plis du candidat en échec peuvent partir avant que
+            // l'échec soit connu (puis être sautés).
+            let calls = calls.load(SeqCst);
+            if threads == 1 {
+                assert_eq!(calls, 2 + 1 + 3);
+            } else {
+                assert!((2 + 1 + 3..=2 + 3 + 3).contains(&calls), "{calls}");
+            }
+        }
     }
 
     // ---------- progression et arrêt (fit_with_events) ----------
@@ -1378,10 +1426,19 @@ mod tests {
         grid: ParamGrid,
         stop_at: Option<usize>,
     ) -> (Result<GridSearchResult, ForgeError>, Vec<(usize, usize)>, usize) {
+        search_with_events_on(grid, stop_at, Parallelism::default())
+    }
+
+    fn search_with_events_on(
+        grid: ParamGrid,
+        stop_at: Option<usize>,
+        parallelism: Parallelism,
+    ) -> (Result<GridSearchResult, ForgeError>, Vec<(usize, usize)>, usize) {
         let (x, y) = identity();
         let mut trainings = Vec::new();
         let mut epochs = 0;
-        let result = GridSearch::new(grid, shifted).with_cv(three_folds()).fit_with_events(&x, &y, &mut |e| {
+        let search = GridSearch::new(grid, shifted).with_cv(three_folds()).with_parallelism(parallelism);
+        let result = search.fit_with_events(&x, &y, &mut |e| {
             match e {
                 SearchEvent::Training { done, total } => {
                     trainings.push((done, total));
@@ -1416,11 +1473,18 @@ mod tests {
     fn progress_skips_the_remaining_folds_of_a_failing_candidate() {
         // candidat 0 : échec au premier pli, ses 2 autres plis sont sautés
         let grid = offsets(&[1.0]).add_usize("fail", &[1, 0]);
-        let (result, trainings, _) = search_with_events(grid, None);
-        assert!(result.is_ok());
+        let (result, trainings, _) = search_with_events_on(grid.clone(), None, Parallelism::SEQUENTIAL);
+        let sequential = result.unwrap().report;
         let dones: Vec<usize> = trainings.iter().map(|t| t.0).collect();
         assert_eq!(dones, vec![0, 3, 4, 5, 6]);
         assert!(trainings.iter().all(|t| t.1 == 6));
+        // sur plusieurs threads, les plis 1 et 2 peuvent partir avant que l'échec du pli 0
+        // soit connu, mais ils ne sont annoncés qu'après : mêmes événements, même rapport
+        for threads in [0, 2, 4, 16] {
+            let (result, other, _) = search_with_events_on(grid.clone(), None, Parallelism::new(threads));
+            assert_eq!(format!("{:?}", result.unwrap().report), format!("{sequential:?}"));
+            assert_eq!(other, trainings, "{threads} threads");
+        }
     }
 
     #[test]

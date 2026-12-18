@@ -9,16 +9,21 @@ use std::path::{Path, PathBuf};
 
 use crate::graph::{BlockType, Graph};
 use crate::runner::{self, Controls, RunEvent, RunResult};
+use ml::parallel::{MAX_THREADS_PER_CORE, Parallelism};
 use crate::{fmt, project};
 
 const USAGE: &str = "\
-Usage : forge run <pipeline.forge> [--out <modele.json>]
+Usage : forge run <pipeline.forge> [--out <modele.json>] [--threads <N>]
         forge serve <modele.json> [--port <8080>] [--host <127.0.0.1>]
 
 run : entraîne le pipeline et enregistre le modèle, sans ouvrir Forge Lab.
 
   --out <modele.json>  fichier du modèle (par défaut : <pipeline>.modele.json, à côté du
                        pipeline). Un fichier existant est remplacé.
+  --threads <N>        au plus N threads pour les entraînements indépendants (plis,
+                       candidats, essais de KMeans). Par défaut (ou 0) : tous les cœurs ;
+                       au plus 4 par cœur.
+                       Le modèle et les scores ne dépendent pas de ce nombre.
 
 Avec plusieurs modèles, chacun a son fichier : le nom du bloc est ajouté au nom choisi.
 
@@ -36,14 +41,14 @@ const BAD_USAGE: u8 = 2;
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
-    Run { pipeline: PathBuf, out: PathBuf },
+    Run { pipeline: PathBuf, out: PathBuf, threads: Parallelism },
     Serve { model: PathBuf, address: SocketAddr },
 }
 
 pub fn main(args: &[OsString]) -> u8 {
     let done = match parse(args) {
         Ok(Command::Help) => Ok(USAGE.to_string()),
-        Ok(Command::Run { pipeline, out }) => run(&pipeline, &out, &|line| eprintln!("{line}")),
+        Ok(Command::Run { pipeline, out, threads }) => run(&pipeline, &out, threads, &|line| eprintln!("{line}")),
         Ok(Command::Serve { model, address }) => serve(&model, address),
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
@@ -68,14 +73,26 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
     }
     let rest = &args[1..];
     if args[0] == "run" {
-        let (pipeline, [out]) = read(rest, ["--out"])?;
+        let (pipeline, [out, threads]) = read(rest, ["--out", "--threads"])?;
         let pipeline = pipeline.ok_or("Indiquez le pipeline à entraîner.")?;
         let out = out.map_or_else(|| pipeline.with_extension("modele.json"), PathBuf::from);
         // évite d'écraser le pipeline ou les données par une inversion d'arguments
         if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
             return Err(format!("« {} » : le fichier du modèle doit finir par .json.", out.display()));
         }
-        Ok(Command::Run { pipeline, out })
+        let threads = match threads {
+            // 0 : tous les cœurs, comme sans l'option
+            Some(n) => {
+                let n: usize = n.to_str().and_then(|n| n.parse().ok()).ok_or("« --threads » attend un nombre entier (0 : tous les cœurs).")?;
+                let max = Parallelism::max_threads();
+                if n > max {
+                    return Err(format!("« --threads » : au plus {max} sur cet ordinateur ({MAX_THREADS_PER_CORE} par cœur)."));
+                }
+                Parallelism::new(n)
+            }
+            None => Parallelism::default(),
+        };
+        Ok(Command::Run { pipeline, out, threads })
     } else if args[0] == "serve" {
         let (model, [port, host]) = read(rest, ["--port", "--host"])?;
         let model = model.ok_or("Indiquez le fichier du modèle à servir.")?;
@@ -129,7 +146,7 @@ fn serve(model: &Path, address: SocketAddr) -> Result<String, String> {
 
 /// Entraîne `pipeline` et enregistre ses modèles ; renvoie le bilan à afficher.
 /// Rien n'est écrit si un seul des modèles est inutilisable.
-fn run(pipeline: &Path, out: &Path, log: &dyn Fn(String)) -> Result<String, String> {
+fn run(pipeline: &Path, out: &Path, threads: Parallelism, log: &dyn Fn(String)) -> Result<String, String> {
     let loaded = project::open(pipeline).map_err(|e| format!("{} : {e}", pipeline.display()))?;
     // Forge Lab ouvre un projet abîmé en le signalant ; ici personne ne regarde, et
     // entraîner ce qu'il en reste donnerait un autre modèle que celui attendu
@@ -144,7 +161,8 @@ fn run(pipeline: &Path, out: &Path, log: &dyn Fn(String)) -> Result<String, Stri
 
     let graph = loaded.graph;
     let title = |id: usize| graph.kind(id).map_or("", BlockType::title);
-    let result = runner::run_with(&graph, &Controls::default(), &|event| match event {
+    let controls = Controls { parallelism: threads, ..Controls::default() };
+    let result = runner::run_with(&graph, &controls, &|event| match event {
         RunEvent::Started(id) => log(format!("{}…", title(id))),
         RunEvent::Progress { node, done, total } if done < total => log(format!("  {} {} / {total}", title(node), done + 1)),
         _ => {}
@@ -252,9 +270,20 @@ mod tests {
 
     #[test]
     fn arguments_are_read_or_refused() {
-        let run = |p: &str, o: &str| Command::Run { pipeline: p.into(), out: o.into() };
+        let run = |p: &str, o: &str| Command::Run { pipeline: p.into(), out: o.into(), threads: Parallelism::default() };
         assert_eq!(parse(&args(&["run", "a/prix.forge"])), Ok(run("a/prix.forge", "a/prix.modele.json")));
         assert_eq!(parse(&args(&["run", "--out", "m.json", "prix.forge"])), Ok(run("prix.forge", "m.json")));
+        let threads = |n: &str| match parse(&args(&["run", "prix.forge", "--threads", n])) {
+            Ok(Command::Run { threads, .. }) => Ok(threads),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(threads("3"), Ok(Parallelism::new(3)));
+        assert_eq!(threads("0"), Ok(Parallelism::default()));
+        assert!(threads("-1").is_err() && threads("deux").is_err());
+        let max = Parallelism::max_threads();
+        assert_eq!(threads(&max.to_string()), Ok(Parallelism::new(max)));
+        assert!(threads(&(max + 1).to_string()).unwrap_err().contains("au plus"));
+        assert!(threads("40000").is_err());
         let serve = |a: &str| Command::Serve { model: "m.json".into(), address: a.parse().unwrap() };
         // sans option, seul cet ordinateur a accès au modèle
         assert_eq!(parse(&args(&["serve", "m.json"])), Ok(serve("127.0.0.1:8080")));
@@ -285,7 +314,7 @@ mod tests {
         let (dir, file) = project("simple", |_| {});
         let out = dir.join("m.json");
         std::fs::write(&out, "ancien").unwrap();
-        let summary = run(&file, &out, &|_| {}).unwrap();
+        let summary = run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
         assert!(summary.contains("Régression multiple") && summary.contains("R² "), "{summary}");
         // remplacé d'un bloc, sans fichier temporaire oublié
         assert_eq!(files(&dir), ["donnees.csv", "m.json", "prix.forge"]);
@@ -295,7 +324,7 @@ mod tests {
 
         // relancé sur les mêmes données : le même modèle
         let first = std::fs::read_to_string(&out).unwrap();
-        run(&file, &out, &|_| {}).unwrap();
+        run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), first);
     }
 
@@ -367,7 +396,7 @@ mod tests {
                 let rows: String = (0..90).map(|i| format!("{},{},{}\n", (i % 3) * 10 + i % 7, i % 5, labels[i % 3])).collect();
                 std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
                 let out = dir.join("m.json");
-                let summary = run(&file, &out, &|_| {}).unwrap();
+                let summary = run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
                 assert!(summary.contains("F1 moyen"), "{summary}");
 
                 let graph = project::open(&file).unwrap().graph;
@@ -407,7 +436,7 @@ mod tests {
             let rows: String = (0..90).map(|i| format!("{},{},{}\n", (i % 3) * 10 + i % 7, i % 5, field(labels[i % 3]))).collect();
             std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
             let out = dir.join("m.json");
-            run(&file, &out, &|_| {}).unwrap();
+            run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
             assert_eq!(ModelFile::load(&out).unwrap().class_names.len(), 3);
 
             let graph = project::open(&file).unwrap().graph;
@@ -464,7 +493,7 @@ mod tests {
         let rows: String = (0..80).map(|i| format!("{},{},{}\n", i % 20, i % 3, if (i % 20 < 5) ^ (i % 11 == 3) { "Zurich" } else { "Annecy" })).collect();
         std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
         let out = dir.join("m.json");
-        let summary = run(&file, &out, &|_| {}).unwrap();
+        let summary = run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
 
         let graph = project::open(&file).unwrap().graph;
         let result = runner::run_with(&graph, &Controls::default(), &|_| {}).unwrap();
@@ -499,7 +528,7 @@ mod tests {
                 g.connect(split, "y_train", tree, "y").unwrap();
             }
         });
-        run(&file, &dir.join("m.json"), &|_| {}).unwrap();
+        run(&file, &dir.join("m.json"), Parallelism::default(), &|_| {}).unwrap();
         let key = BlockType::RegressionTree.key();
         let mut expected = vec![
             "donnees.csv".to_string(),
@@ -525,7 +554,7 @@ mod tests {
             g.connect(select, "x", cv, "x").unwrap();
             g.connect(select, "y", cv, "y").unwrap();
         });
-        let summary = run(&file, &dir.join("m.json"), &|_| {}).unwrap();
+        let summary = run(&file, &dir.join("m.json"), Parallelism::default(), &|_| {}).unwrap();
         assert!(summary.contains("Validation croisée"), "{summary}");
         assert_eq!(files(&dir), ["donnees.csv", "prix.forge"]);
     }
@@ -539,16 +568,16 @@ mod tests {
 
         // bloc inconnu : Forge Lab l'ignorerait
         std::fs::write(&file, text.replace("\"standard_scale\"", "\"bloc_inconnu\"")).unwrap();
-        assert!(run(&file, &out, &|_| {}).unwrap_err().contains("bloc_inconnu"));
+        assert!(run(&file, &out, Parallelism::default(), &|_| {}).unwrap_err().contains("bloc_inconnu"));
         // colonne à prédire absente
         std::fs::write(&file, text.replace("\"target\": \"y\"", "\"target\": \"\"")).unwrap();
-        assert!(run(&file, &out, &|_| {}).unwrap_err().contains("aucune colonne à prédire"));
+        assert!(run(&file, &out, Parallelism::default(), &|_| {}).unwrap_err().contains("aucune colonne à prédire"));
         // données absentes
         std::fs::write(&file, &text).unwrap();
         std::fs::remove_file(dir.join("donnees.csv")).unwrap();
-        assert!(run(&file, &out, &|_| {}).is_err());
-        assert!(run(&dir.join("absent.forge"), &out, &|_| {}).is_err());
-        assert!(run(&file, &dir.join("absent/m.json"), &|_| {}).unwrap_err().contains("n'existe pas"));
+        assert!(run(&file, &out, Parallelism::default(), &|_| {}).is_err());
+        assert!(run(&dir.join("absent.forge"), &out, Parallelism::default(), &|_| {}).is_err());
+        assert!(run(&file, &dir.join("absent/m.json"), Parallelism::default(), &|_| {}).unwrap_err().contains("n'existe pas"));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "ancien");
     }
 }

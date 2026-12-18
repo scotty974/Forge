@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use crate::{cluster::Clusterer, error::error::ForgeError, model::persist::SavedClusterer};
+use crate::{cluster::Clusterer, error::error::ForgeError, model::persist::SavedClusterer, parallel::Parallelism};
 
 const CONTEXT: &str = "KMeans::fit";
 
@@ -16,6 +16,10 @@ const CONTEXT: &str = "KMeans::fit";
 /// groupes ne bougent plus ou que les centres bougent de moins que la tolérance. Le tout
 /// est refait `n_init` fois, et le meilleur essai (inertie la plus petite) est gardé. Même
 /// graine, même résultat.
+///
+/// Les essais tournent en parallèle (`with_parallelism`, tous les cœurs par défaut). Les
+/// tirages au hasard de chaque essai sont faits d'avance, dans l'ordre des essais, avec le
+/// même générateur qu'en séquentiel : le résultat ne dépend pas du nombre de threads.
 ///
 /// Mêmes règles que scikit-learn (`KMeans(algorithm="lloyd")`) : tolérance relative à la
 /// variance moyenne des colonnes, un groupe vide reprend la ligne la plus loin de son
@@ -35,12 +39,13 @@ pub struct KMeans {
     centers: Vec<Vec<f32>>,
     inertia: f32,
     n_iter: usize,
+    parallelism: Parallelism,
 }
 
 impl KMeans {
     /// 300 itérations au plus, tolérance 1e-4, 10 essais, graine 0.
     pub fn new(k: usize) -> Self {
-        KMeans { k, max_iter: 300, tol: 1e-4, n_init: 10, seed: 0, init: None, centers: Vec::new(), inertia: 0.0, n_iter: 0 }
+        KMeans { k, max_iter: 300, tol: 1e-4, n_init: 10, seed: 0, init: None, centers: Vec::new(), inertia: 0.0, n_iter: 0, parallelism: Parallelism::default() }
     }
 
     /// Un modèle déjà entraîné, pour prédire.
@@ -74,6 +79,13 @@ impl KMeans {
     /// Part de ces `k` centres au lieu de k-means++ ; un seul essai.
     pub fn with_init(mut self, centers: Vec<Vec<f32>>) -> Self {
         self.init = Some(centers);
+        self
+    }
+
+    /// Combien d'essais peuvent tourner en même temps (tous les cœurs par défaut) ; pour
+    /// `elbow`, combien d'essais de tous les `k`. Le résultat n'en dépend pas.
+    pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.parallelism = parallelism;
         self
     }
 
@@ -158,24 +170,32 @@ impl KMeans {
     }
 }
 
-impl Clusterer for KMeans {
-    fn name(&self) -> &'static str {
-        "KMeans"
+impl KMeans {
+    // Les départs de chaque essai, dans l'ordre. Les tirages sont faits ici, d'un seul
+    // générateur et dans l'ordre des essais, comme si les essais s'enchaînaient : chaque
+    // essai peut ensuite tourner sur n'importe quel thread sans changer le résultat.
+    fn starts(&self, n: usize) -> Vec<Start> {
+        if self.init.is_some() {
+            return vec![Start::Given];
+        }
+        let mut rng = StdRng::seed_from_u64(self.seed);
+        (0..self.n_init).map(|_| draw(&mut rng, n, self.k)).collect()
     }
 
-    fn fit(&mut self, x: &[Vec<f32>]) -> Result<(), ForgeError> {
-        self.check(CONTEXT, x)?;
-        let tol = self.tol as f64 * mean_variance(x);
-        let mut rng = StdRng::seed_from_u64(self.seed);
+    // Un essai : départ puis Lloyd
+    fn run(&self, x: &[Vec<f32>], start: &Start, tol: f64) -> Run {
+        let centers = match (start, &self.init) {
+            (Start::Given, Some(init)) => init.iter().map(|c| to_f64(c)).collect(),
+            (Start::Drawn { first, uniforms }, _) => plus_plus(x, self.k, *first, uniforms),
+            (Start::Given, None) => unreachable!("a given start needs initial centres"),
+        };
+        lloyd(x, centers, self.max_iter, tol)
+    }
+
+    // Le meilleur essai (inertie la plus petite ; à égalité, le premier) devient le modèle
+    fn keep_best(&mut self, runs: Vec<Run>) -> Result<(), ForgeError> {
         let mut best: Option<Run> = None;
-        let runs = if self.init.is_some() { 1 } else { self.n_init };
-        for _ in 0..runs {
-            let start = match &self.init {
-                Some(init) => init.iter().map(|c| to_f64(c)).collect(),
-                None => plus_plus(x, self.k, &mut rng),
-            };
-            let run = lloyd(x, start, self.max_iter, tol);
-            // à égalité, le premier essai
+        for run in runs {
             if best.as_ref().is_none_or(|b| run.inertia < b.inertia) {
                 best = Some(run);
             }
@@ -185,6 +205,40 @@ impl Clusterer for KMeans {
         self.inertia = best.inertia as f32;
         self.n_iter = best.n_iter;
         Ok(())
+    }
+}
+
+// Le départ d'un essai : les centres imposés, ou les tirages de k-means++
+enum Start {
+    Given,
+    // la ligne du premier centre, puis les tirages uniformes dans [0, 1), dans l'ordre
+    Drawn { first: usize, uniforms: Vec<f64> },
+}
+
+// Les tirages d'un départ k-means++, dans l'ordre où `plus_plus` les utilise : leur nombre
+// ne dépend que de `n` et `k`, pas des lignes (`trials` essais pour chaque centre après
+// le premier).
+fn draw(rng: &mut StdRng, n: usize, k: usize) -> Start {
+    let first = rng.random_range(0..n);
+    let uniforms = (0..(k - 1) * trials(k)).map(|_| rng.random::<f64>()).collect();
+    Start::Drawn { first, uniforms }
+}
+
+fn trials(k: usize) -> usize {
+    2 + (k as f64).ln() as usize
+}
+
+impl Clusterer for KMeans {
+    fn name(&self) -> &'static str {
+        "KMeans"
+    }
+
+    fn fit(&mut self, x: &[Vec<f32>]) -> Result<(), ForgeError> {
+        self.check(CONTEXT, x)?;
+        let tol = self.tol as f64 * mean_variance(x);
+        let starts = self.starts(x.len());
+        let runs = self.parallelism.map(&starts, |start| self.run(x, start, tol));
+        self.keep_best(runs)
     }
 
     /// Numéro du groupe le plus proche ; à égalité, le plus petit.
@@ -238,10 +292,18 @@ pub fn elbow(template: &KMeans, x: &[Vec<f32>], ks: &[usize]) -> Result<Vec<f32>
     for &k in ks.iter().skip(1) {
         model(k).check_settings("elbow", x)?;
     }
-    ks.iter()
-        .map(|&k| {
-            let mut m = model(k);
-            m.fit(x)?;
+    // tous les essais de tous les `k` à la suite : un seul lot de travaux, réparti sur les
+    // threads, puis le meilleur essai de chaque `k`, comme `fit`
+    let tol = template.tol as f64 * mean_variance(x);
+    let models: Vec<KMeans> = ks.iter().map(|&k| model(k)).collect();
+    let jobs: Vec<(usize, Start)> =
+        models.iter().enumerate().flat_map(|(m, model)| model.starts(x.len()).into_iter().map(move |s| (m, s))).collect();
+    let mut runs = template.parallelism.map(&jobs, |(m, start)| models[*m].run(x, start, tol)).into_iter();
+    models
+        .into_iter()
+        .map(|mut m| {
+            let mine = runs.by_ref().take(m.n_init).collect();
+            m.keep_best(mine)?;
             Ok(m.inertia)
         })
         .collect()
@@ -326,10 +388,11 @@ fn mean_variance(x: &[Vec<f32>]) -> f64 {
 // k-means++ glouton (comme scikit-learn) : le premier centre au hasard, chaque suivant parmi
 // 2 + ln(k) candidats tirés selon la distance² au centre le plus proche, celui qui réduit
 // le plus la somme de ces distances.
-fn plus_plus(x: &[Vec<f32>], k: usize, rng: &mut StdRng) -> Vec<Vec<f64>> {
+fn plus_plus(x: &[Vec<f32>], k: usize, first: usize, uniforms: &[f64]) -> Vec<Vec<f64>> {
     let n = x.len();
-    let trials = 2 + (k as f64).ln() as usize;
-    let mut centers = vec![to_f64(&x[rng.random_range(0..n)])];
+    let trials = trials(k);
+    let mut uniforms = uniforms.iter();
+    let mut centers = vec![to_f64(&x[first])];
     let mut closest: Vec<f64> = x.iter().map(|r| squared(r, &centers[0])).collect();
     let mut potential: f64 = closest.iter().sum();
     let mut cumulative = vec![0.0; n];
@@ -341,7 +404,7 @@ fn plus_plus(x: &[Vec<f32>], k: usize, rng: &mut StdRng) -> Vec<Vec<f64>> {
         }
         let mut best: Option<(f64, Vec<f64>, Vec<f64>)> = None;
         for _ in 0..trials {
-            let target = rng.random::<f64>() * potential;
+            let target = uniforms.next().expect("drawn for every trial") * potential;
             // première ligne dont la somme cumulée atteint la cible
             let candidate = to_f64(&x[cumulative.partition_point(|&c| c < target).min(n - 1)]);
             let updated: Vec<f64> = x.iter().zip(&closest).map(|(r, &d)| d.min(squared(r, &candidate))).collect();

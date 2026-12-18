@@ -70,6 +70,7 @@ machine learning?**
 | 🔀 **`utils`** | `train_test_split` with optional seeded shuffle (Fisher–Yates) · mean, variance, covariance · sigmoid |
 | 📏 **`metrics`** | Regression: MSE · RMSE · MAE · R² · Classification: confusion matrix · accuracy · precision · recall · F1 (division by zero guarded) · ROC curve and AUC · N × N confusion matrix with per-class and macro-averaged scores · Clustering: inertia · silhouette · Euclidean distance |
 | 📊 **`plot`** | Loss curve (log scale) and *true vs predicted* scatter plot, rendered with `plotters` |
+| 🧵 **`parallel`** | `Parallelism`: how many threads independent trainings may use (all cores by default). Results never depend on it |
 | ⏱️ **`bench`** | Per-phase timing, a tracking global allocator for heap peaks, RSS sampling, JSON export |
 | 🚨 **`error`** | A single `ForgeError` enum: no panics, every failure comes back as a `Result` |
 
@@ -189,6 +190,7 @@ cd studio
 cargo build --release                       # builds target/release/forge
 target/release/forge run prix.forge         # writes prix.modele.json next to the pipeline
 target/release/forge run prix.forge --out models/prix.json
+target/release/forge run prix.forge --threads 4   # at most 4 threads (default: every core)
 ```
 
 - The command trains exactly what the **Entraîner** button trains, on the CSV named in the pipeline,
@@ -200,6 +202,9 @@ target/release/forge run prix.forge --out models/prix.json
 - With several model blocks, each one gets its own file, with the block's name added to it.
 - Scores go to standard output, progress and errors to standard error. Exit code: `0` success,
   `1` failure, `2` wrong command.
+- `--threads N` caps the threads used for independent trainings (folds, grid candidates, k-means
+  restarts); `0` or no option means every core, and more than 4 per core is refused. The model and
+  the scores are the same for any `N`.
 
 ### Serve predictions over HTTP
 
@@ -625,6 +630,50 @@ A loaded model only predicts: calling `fit` on it is an error. Damaged, inconsis
 files are refused with a `ForgeError`. Files exported before this format (no `"format"` field) can't
 be loaded: export the model again.
 
+### Parallel training
+
+Independent trainings run on several cores at once:
+
+- the folds of `cross_validate`;
+- every fold of every candidate of a `GridSearch`;
+- the `n_init` restarts of `KMeans`, and every restart of every `k` in `elbow`;
+- in Forge Lab, the points of the k curve and of the depth curve.
+
+Each training stays on one thread. Results are collected in job order and combined in that order,
+so reports, scores, chosen parameters and models are **bit for bit the same on any number of
+threads**, and the same as on a single core. Progress and stop callbacks are always called on your
+thread, in order, with the same values as on one thread. A job only starts early while it waits for
+its turn: if the answer is `Control::Stop`, jobs that started early are cut short and discarded.
+The pipeline still runs its blocks one after the other.
+
+All cores are used by default. To use fewer, pass a `Parallelism`:
+
+```rust
+use ml::parallel::Parallelism;
+
+let search = GridSearch::new(space.param_grid(), |p| space.build(p))
+    .with_parallelism(Parallelism::new(4));                 // at most 4 threads
+let mut kmeans = KMeans::new(5).with_parallelism(Parallelism::SEQUENTIAL); // one thread, no pool
+// also: cross_validate_with_names(…, parallelism), BlockKind::run_with_parallelism,
+// executor::execute_with(&pipeline, parallelism, &mut on_event)
+```
+
+`Parallelism::new(0)` and `Parallelism::default()` mean every core; more than
+`MAX_THREADS_PER_CORE` (4) threads per core is brought back to that, and a pool never starts more
+threads than there are jobs. `Parallelism::leave_one_core()`
+keeps one core free, which is what Forge Lab uses so that the window stays responsive. Threads come
+from Forge's own pools (one per setting, started once and kept), never from rayon's global pool. Work
+started from inside one of them runs inline, so nested calls don't oversubscribe the machine. A
+factory passed to `cross_validate` or `GridSearch` must be `Sync`: it is called from several threads.
+At most as many folds are copied at once as there are threads.
+
+- A panic in a job reaches you only if a one-thread run would have met it, after the same progress
+  events; other running jobs are then told to stop.
+- `Parallelism::with_pause(check)` pauses running trainings: while `check()` is true, each one waits
+  at its next epoch and no new one starts. Forge Lab's **Pause** uses it, so paused trainings leave
+  the CPU idle. Models without epochs (k-nearest neighbours, trees) and k-means restarts finish the
+  training they are in.
+
 ## 🏁 Rust vs Python benchmark
 
 `python/main.py` runs the **same pipeline** as Forge with scikit-learn (load → split → scale →
@@ -702,6 +751,7 @@ Forge/
 │       ├── model/            Model trait, penalties, callbacks, evaluation, saved models
 │       ├── pipelines/        blocks, values, graph, validation, executor
 │       ├── model_selection/  k-fold, cross-validation, grid search, scoring
+│       ├── parallel.rs       Parallelism: thread pools, jobs collected in order
 │       ├── preprocessing/    StandardScaler
 │       ├── input_treat/      CSV loader, Dataset, column statistics
 │       ├── utils/            split, shuffle, statistics, sigmoid
@@ -802,7 +852,7 @@ narrow window instead of the usual 1440 × 900. A narrow window makes the result
 - [x] k-Means clustering in the library and the HTTP server
 - [ ] Penalties and k-means in Forge Lab
 - [x] Decision trees
-- [ ] Parallel training with `rayon`
+- [x] Parallel training with `rayon` (whole jobs: folds, candidates, k-means restarts, curves)
 
 ## 🤝 Contributing
 

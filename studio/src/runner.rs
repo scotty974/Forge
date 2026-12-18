@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::UnboundedSender;
 use ml::model::evaluate::EvaluationReport;
+use ml::parallel::Parallelism;
 use ml::{
     classification::{
         knn::{Ballot, KNearestNeighbors, nearest},
@@ -43,7 +44,7 @@ use ml::{
     },
     pipelines::{
         block::{BlockKind, DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, X_RAW, Y, Y_TEST, Y_TRAIN},
-        executor::{ExecEvent, execute_with_events},
+        executor::{ExecEvent, execute_with},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
     },
@@ -62,6 +63,10 @@ pub struct Controls {
     pub stop: AtomicBool,
     /// Annule tout le pipeline.
     pub cancel: AtomicBool,
+    /// Threads pour les entraînements indépendants (plis, candidats, essais de KMeans,
+    /// courbes) : tous les cœurs par défaut ; Forge Lab en laisse un à la fenêtre. Les
+    /// résultats n'en dépendent pas.
+    pub parallelism: Parallelism,
 }
 
 impl Controls {
@@ -908,23 +913,28 @@ const K_CURVE_ROWS: usize = 400;
 /// Taux de bonnes réponses du vote des `k` plus proches (k = 1..=`k_max`) pour les
 /// lignes `(xq, yq)`, comparées aux lignes mémorisées `(xr, yr)`. Les voisins et le vote
 /// sont ceux du moteur (`nearest`, `Ballot`) : la réponse pour un k est celle du modèle.
-fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max: usize) -> Vec<f32> {
+///
+/// Les lignes interrogées sont indépendantes : elles se répartissent sur `parallelism`
+/// threads, et les bonnes réponses (des entiers) sont additionnées ensuite, dans l'ordre.
+fn accuracy_by_k(xr: &[Vec<f32>], yr: &[f32], xq: &[Vec<f32>], yq: &[f32], k_max: usize, parallelism: &Parallelism) -> Vec<f32> {
     let mut classes = yr.to_vec();
     classes.sort_by(f32::total_cmp);
     classes.dedup();
     let numbers: Vec<usize> = yr.iter().map(|y| classes.partition_point(|c| c < y)).collect();
-    let mut hits = vec![0usize; k_max];
     let step = (xq.len() / K_CURVE_ROWS).max(1);
-    let mut n = 0;
-    for (row, &truth) in xq.iter().zip(yq).step_by(step) {
+    let rows: Vec<(&Vec<f32>, f32)> = xq.iter().zip(yq.iter().copied()).step_by(step).collect();
+    let answers = parallelism.map(&rows, |&(row, truth)| {
         // voisin après voisin, la tête du vote est la réponse pour k = 1, 2, …
         let mut ballot = Ballot::new(classes.len());
-        for (i, (r, _)) in nearest(xr, row, k_max).into_iter().enumerate() {
-            hits[i] += (classes[ballot.add(numbers[r])] == truth) as usize;
+        nearest(xr, row, k_max).into_iter().map(|(r, _)| classes[ballot.add(numbers[r])] == truth).collect::<Vec<bool>>()
+    });
+    let mut hits = vec![0usize; k_max];
+    for right in &answers {
+        for (h, &ok) in hits.iter_mut().zip(right) {
+            *h += ok as usize;
         }
-        n += 1;
     }
-    hits.iter().map(|h| *h as f32 / n.max(1) as f32).collect()
+    hits.iter().map(|h| *h as f32 / rows.len().max(1) as f32).collect()
 }
 
 /// Un arbre entraîné hors du moteur de blocs : `fit` est déterministe, on retrouve donc
@@ -944,15 +954,23 @@ const DEPTH_CURVE: usize = 15;
 /// Score selon la profondeur maximale. Un seul arbre suffit : chaque question est choisie
 /// sans connaître la limite, donc un arbre limité à `d` est l'arbre profond coupé au niveau `d`.
 /// `None` si l'arbre n'a aucune question, ou si un score est indéfini.
-fn depth_curve(kind: BlockType, params: &Params, train: (&[Vec<f32>], &[f32]), test: (&[Vec<f32>], &[f32])) -> Result<Option<KCurve>, String> {
+/// Les profondeurs sont notées en parallèle (`parallelism`), chacune indépendamment.
+fn depth_curve(
+    kind: BlockType,
+    params: &Params,
+    train: (&[Vec<f32>], &[f32]),
+    test: (&[Vec<f32>], &[f32]),
+    parallelism: &Parallelism,
+) -> Result<Option<KCurve>, String> {
     let limit = params.depth_limit().map(|d| d.max(DEPTH_CURVE));
     let deep = fit_tree(kind, limit, params.min_split, train.0, train.1)?;
     if deep.depth() == 0 {
         return Ok(None);
     }
+    let depths: Vec<usize> = (1..=deep.depth()).collect();
     let scores = |(x, y): (&[Vec<f32>], &[f32])| -> Option<Vec<f32>> {
-        (1..=deep.depth())
-            .map(|d| {
+        parallelism
+            .map(&depths, |&d| {
                 // les réponses du moteur, l'arbre coupé à cette profondeur
                 let pred = deep.predict_at_depth(x, d).ok()?;
                 if kind.is_classifier() {
@@ -962,6 +980,7 @@ fn depth_curve(kind: BlockType, params: &Params, train: (&[Vec<f32>], &[f32]), t
                     r2(y, &pred).ok()
                 }
             })
+            .into_iter()
             .collect()
     };
     let k = params.depth_limit().map_or(deep.depth(), |d| d.min(deep.depth()));
@@ -1337,7 +1356,15 @@ fn write_filtered_csv(id: usize, dataset: &Dataset, excluded: &[&String]) -> Res
 // ---------- exécution ----------
 
 pub fn run(graph: Graph, controls: Arc<Controls>, tx: UnboundedSender<RunEvent>) {
-    let last = match run_inner(&graph, &controls, &tx) {
+    // pendant une pause, les entraînements déjà lancés en parallèle attendent eux aussi, à
+    // leur epoch suivante (« Arrêter » et « Annuler » les libèrent)
+    let parallelism = controls.parallelism.clone().with_pause({
+        let c = controls.clone();
+        Arc::new(move || c.paused.load(Ordering::Relaxed) && !c.stop.load(Ordering::Relaxed) && !c.cancel.load(Ordering::Relaxed))
+    });
+    let last = match run_with_parallelism(&graph, &controls, parallelism, &|ev| {
+        let _ = tx.unbounded_send(ev);
+    }) {
         Ok(_) if controls.cancel.load(Ordering::Relaxed) => RunEvent::Cancelled,
         Ok(result) => RunEvent::Done(Arc::new(result)),
         Err(_) if controls.cancel.load(Ordering::Relaxed) => RunEvent::Cancelled,
@@ -1359,6 +1386,11 @@ fn run_inner(
 /// Exécute le graphe ; `send` reçoit chaque événement sur le thread du moteur,
 /// avant que les commandes (pause, arrêt, annulation) soient relues.
 pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> Result<RunResult, String> {
+    run_with_parallelism(graph, controls, controls.parallelism.clone(), send)
+}
+
+/// Comme `run_with`, avec ces threads (et leur pause) pour les entraînements indépendants.
+fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Parallelism, send: &dyn Fn(RunEvent)) -> Result<RunResult, String> {
     let c = compile(graph)?;
 
     let mut started: HashMap<LibId, Instant> = HashMap::new();
@@ -1372,7 +1404,7 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
     // « Arrêter » a mis fin à la recherche du bloc en cours
     let mut search_stopped = false;
 
-    let shop = execute_with_events(&c.pipeline, &mut |event| match event {
+    let shop = execute_with(&c.pipeline, parallelism.clone(), &mut |event| match event {
         ExecEvent::BlockStarted { node } => {
             if controls.cancel.load(Ordering::Relaxed) {
                 return Control::Stop;
@@ -1583,8 +1615,8 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                         let k_max = k.max(25).min(y_train.len());
                         Some(KCurve {
                             k,
-                            train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max),
-                            test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max),
+                            train: accuracy_by_k(x_train, y_train, x_train, y_train, k_max, &parallelism),
+                            test: accuracy_by_k(x_train, y_train, x_test, y_test, k_max, &parallelism),
                         })
                     }
                     _ => None,
@@ -1593,7 +1625,7 @@ pub fn run_with(graph: &Graph, controls: &Controls, send: &dyn Fn(RunEvent)) -> 
                     Some(m) if m.model_kind().is_tree() => {
                         let x_train = ctx.input(m.id, X)?.as_features().map_err(err)?;
                         let y_train = &ctx.answers(m.id, m.id)?[..];
-                        depth_curve(m.model_kind(), &ctx.effective_params(m.id)?, (x_train, y_train), (x_test, y_test))?
+                        depth_curve(m.model_kind(), &ctx.effective_params(m.id)?, (x_train, y_train), (x_test, y_test), &parallelism)?
                     }
                     _ => None,
                 };
@@ -2051,6 +2083,66 @@ fn mean_std(x: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
 mod tests {
     use super::*;
     use iced::futures::channel::mpsc;
+
+    /// Temps de la courbe des k (train et test) selon le nombre de threads :
+    /// cargo test --release --lib bench_k_curve -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_k_curve() {
+        let mut seed = 1u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let x: Vec<Vec<f32>> = (0..60_000).map(|_| (0..6).map(|_| noise() * 10.0).collect()).collect();
+        let y: Vec<f32> = x.iter().map(|r| ((r[0] + r[1]) / 7.0).floor().min(2.0)).collect();
+        // les threads de chaque réglage démarrent une fois par processus, puis sont gardés
+        for parallelism in [Parallelism::leave_one_core(), Parallelism::ALL_CORES] {
+            let start = std::time::Instant::now();
+            parallelism.map(&vec![0u8; 64], |v| *v);
+            println!("démarrage des {} threads : {:.1} ms", parallelism.threads(), start.elapsed().as_secs_f64() * 1e3);
+        }
+        for memorised in [10_000, 50_000] {
+            let (train, test) = ((&x[..memorised], &y[..memorised]), (&x[50_000..], &y[50_000..]));
+            let mut reference = None;
+            for (name, parallelism) in [("1 thread", Parallelism::SEQUENTIAL), ("cœurs − 1", Parallelism::leave_one_core()), ("tous les cœurs", Parallelism::ALL_CORES)] {
+                let start = std::time::Instant::now();
+                let curves = (
+                    accuracy_by_k(train.0, train.1, train.0, train.1, 25, &parallelism),
+                    accuracy_by_k(train.0, train.1, test.0, test.1, 25, &parallelism),
+                );
+                println!("courbe des k, {memorised} lignes mémorisées, {name} ({} threads) : {:.0} ms", parallelism.threads(), start.elapsed().as_secs_f64() * 1e3);
+                assert!(reference.get_or_insert_with(|| curves.clone()) == &curves);
+            }
+        }
+    }
+
+    #[test]
+    fn k_and_depth_curves_do_not_depend_on_the_number_of_threads() {
+        // des lignes bruitées sur 3 classes, assez nombreuses pour échantillonner la courbe des k
+        let mut seed = 5u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let x: Vec<Vec<f32>> = (0..900).map(|_| vec![noise() * 10.0, noise() * 10.0]).collect();
+        let y: Vec<f32> = x.iter().map(|r| ((r[0] + r[1] + noise() * 3.0) / 8.0).floor().min(2.0)).collect();
+        let (train, test) = ((&x[..600], &y[..600]), (&x[600..], &y[600..]));
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let k_curve = |threads| bits(&accuracy_by_k(train.0, train.1, test.0, test.1, 25, &Parallelism::new(threads)));
+        let params = Params::default();
+        let depth = |kind, threads| {
+            let target: Vec<f32> = if kind == BlockType::RegressionTree { x.iter().map(|r| r[0] * 2.0 - r[1]).collect() } else { y.clone() };
+            let c = depth_curve(kind, &params, (train.0, &target[..600]), (test.0, &target[600..]), &Parallelism::new(threads)).unwrap().unwrap();
+            (c.k, bits(&c.train), bits(&c.test))
+        };
+        let reference = (k_curve(1), depth(BlockType::ClassificationTree, 1), depth(BlockType::RegressionTree, 1));
+        assert_eq!(reference.0.len(), 25);
+        for threads in [0, 2, 3, 64] {
+            let other = (k_curve(threads), depth(BlockType::ClassificationTree, threads), depth(BlockType::RegressionTree, threads));
+            assert_eq!(other, reference, "{threads} threads");
+        }
+    }
 
     fn csv(name: &str) -> String {
         let mut s = String::from("a,b,y\n");
@@ -3661,7 +3753,11 @@ mod tests {
         // le ré-entraînement ne doit pas rester bloqué sur la pause
         let (mut g, gs, _) = search_demo(csv("forge_studio_search_paused_stop.csv"), crate::graph::SearchModel::Ridge);
         g.node_mut(gs).unwrap().params.grid_epochs = vec![20_000];
-        let controls = Arc::new(Controls::default());
+        // un thread : sur plusieurs, toute la recherche (0,3 s) est souvent finie avant que
+        // ce test lise l'événement 3 dans le canal ; il n'y a plus rien à arrêter. La pause
+        // et l'arrêt sur plusieurs threads sont vérifiés dans la bibliothèque
+        // (`during_a_pause_running_folds_wait_and_the_stop_keeps_what_one_thread_keeps`)
+        let controls = Arc::new(Controls { parallelism: Parallelism::SEQUENTIAL, ..Controls::default() });
         let (tx, mut rx) = mpsc::unbounded();
         let worker = std::thread::spawn({
             let controls = controls.clone();
