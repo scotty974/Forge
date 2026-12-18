@@ -161,7 +161,7 @@ fn run(pipeline: &Path, out: &Path, threads: Parallelism, log: &dyn Fn(String)) 
 
     let graph = loaded.graph;
     let title = |id: usize| graph.kind(id).map_or("", BlockType::title);
-    let controls = Controls { parallelism: threads, ..Controls::default() };
+    let controls = Controls::with_parallelism(threads);
     let result = runner::run_with(&graph, &controls, &|event| match event {
         RunEvent::Started(id) => log(format!("{}…", title(id))),
         RunEvent::Progress { node, done, total } if done < total => log(format!("  {} {} / {total}", title(node), done + 1)),

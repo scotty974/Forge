@@ -8,7 +8,7 @@
 //!    eux-mêmes (`Box<dyn Model>`) ne quittent pas le thread.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -58,7 +58,9 @@ use crate::graph::{BlockType, FoldPrep, Graph, Node, Params};
 /// Pause, arrêt de l'entraînement et annulation, partagés avec l'interface.
 #[derive(Debug, Default)]
 pub struct Controls {
-    pub paused: AtomicBool,
+    // lu par le moteur ; écrit par `set_paused`, qui tient aussi le compte du temps en pause
+    paused: AtomicBool,
+    pause_clock: Mutex<PauseClock>,
     /// Arrête l'entraînement en cours ; la suite du pipeline s'exécute.
     pub stop: AtomicBool,
     /// Annule tout le pipeline.
@@ -69,13 +71,52 @@ pub struct Controls {
     pub parallelism: Parallelism,
 }
 
+// Le temps passé en pause depuis le début de l'exécution : les pauses finies, et le
+// début de celle en cours
+#[derive(Debug, Default)]
+struct PauseClock {
+    since: Option<Instant>,
+    total: Duration,
+}
+
 impl Controls {
+    /// Sans pause, arrêt ni annulation, avec ces threads pour les entraînements indépendants.
+    pub fn with_parallelism(parallelism: Parallelism) -> Self {
+        Controls { parallelism, ..Controls::default() }
+    }
+
     /// « Arrêter » lève aussi la pause : la recherche consomme `stop` avant de
     /// ré-entraîner le meilleur réglage, qui attendrait sinon une pause que
     /// l'interface n'affiche plus.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.paused.store(false, Ordering::Relaxed);
+        self.set_paused(false);
+    }
+
+    /// Met en pause (ou reprend) et compte le temps passé en pause : il ne compte pas dans
+    /// la durée d'entraînement d'un bloc, que ce soit l'appelant ou des entraînements
+    /// parallèles qui attendent.
+    pub fn set_paused(&self, paused: bool) {
+        let mut clock = self.pause_clock.lock().unwrap_or_else(|e| e.into_inner());
+        self.paused.store(paused, Ordering::Relaxed);
+        match (paused, clock.since) {
+            (true, None) => clock.since = Some(Instant::now()),
+            (false, Some(since)) => {
+                clock.total += since.elapsed();
+                clock.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Temps passé en pause depuis le début, pause en cours comprise.
+    fn paused_total(&self) -> Duration {
+        let clock = self.pause_clock.lock().unwrap_or_else(|e| e.into_inner());
+        clock.total + clock.since.map_or(Duration::ZERO, |s| s.elapsed())
     }
 }
 
@@ -1394,6 +1435,10 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
     let c = compile(graph)?;
 
     let mut started: HashMap<LibId, Instant> = HashMap::new();
+    // temps en pause au début de chaque bloc, et les blocs qui peuvent attendre une pause
+    // (ceux qui racontent des epochs ou une progression)
+    let mut paused_at_start: HashMap<LibId, Duration> = HashMap::new();
+    let mut pausable: std::collections::HashSet<LibId> = std::collections::HashSet::new();
     let mut durations: HashMap<LibId, Duration> = HashMap::new();
     let mut losses: HashMap<LibId, Vec<f32>> = HashMap::new();
     let mut manual_stop: Vec<LibId> = Vec::new();
@@ -1410,6 +1455,7 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
                 return Control::Stop;
             }
             started.insert(node, Instant::now());
+            paused_at_start.insert(node, controls.paused_total());
             current = Some(node);
             search_stopped = false;
             if let Some(&g) = c.lib_to_gui.get(&node) {
@@ -1431,10 +1477,9 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
                 controls.stop.store(false, Ordering::Relaxed);
                 return Control::Continue;
             }
-            // pause entre deux entraînements, sans compter dans la durée
-            if let (Some(t), Some(start)) = (wait_while_paused(controls), started.get_mut(&node)) {
-                *start += t.elapsed();
-            }
+            // pause entre deux entraînements (sa durée est décomptée à la fin du bloc)
+            pausable.insert(node);
+            wait_while_paused(controls);
             if controls.cancel.load(Ordering::Relaxed) {
                 return Control::Stop;
             }
@@ -1461,9 +1506,8 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
             }
             // pause : on attend sans rendre la main au moteur ; le temps passé en
             // pause ne compte pas dans la durée d'entraînement
-            if let (Some(t), Some(start)) = (wait_while_paused(controls), started.get_mut(&node)) {
-                *start += t.elapsed();
-            }
+            pausable.insert(node);
+            wait_while_paused(controls);
             if controls.stop.load(Ordering::Relaxed) || controls.cancel.load(Ordering::Relaxed) {
                 manual_stop.push(node);
                 Control::Stop
@@ -1474,7 +1518,14 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
         ExecEvent::BlockFinished { node } => {
             current = None;
             if let Some(t) = started.get(&node) {
-                durations.insert(node, t.elapsed());
+                // le temps en pause pendant le bloc ne compte pas, s'il a pu attendre (les plis
+                // parallèles attendent dans le moteur, l'appelant dans les rappels)
+                let paused = if pausable.contains(&node) {
+                    controls.paused_total().saturating_sub(paused_at_start.get(&node).copied().unwrap_or_default())
+                } else {
+                    Duration::ZERO
+                };
+                durations.insert(node, t.elapsed().saturating_sub(paused));
             }
             if let Some(&g) = c.lib_to_gui.get(&node) {
                 if !pending.is_empty() {
@@ -1765,17 +1816,14 @@ fn folds_err(e: ml::error::error::ForgeError, block: BlockType, model: BlockType
     }
 }
 
-/// Attend la fin de la pause (ou un arrêt) ; renvoie le début de la pause s'il y en a eu une.
-fn wait_while_paused(controls: &Controls) -> Option<Instant> {
-    let mut paused_at: Option<Instant> = None;
+/// Attend la fin de la pause (ou un arrêt).
+fn wait_while_paused(controls: &Controls) {
     while controls.paused.load(Ordering::Relaxed)
         && !controls.stop.load(Ordering::Relaxed)
         && !controls.cancel.load(Ordering::Relaxed)
     {
-        paused_at.get_or_insert_with(Instant::now);
         std::thread::sleep(Duration::from_millis(25));
     }
-    paused_at
 }
 
 /// Lecture des sorties du moteur, en suivant les fils du graphe visuel.
@@ -3748,6 +3796,53 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_clock_counts_each_pause_once_and_never_blocks() {
+        let c = Controls::default();
+        assert_eq!(c.paused_total(), Duration::ZERO);
+        c.set_paused(true);
+        std::thread::sleep(Duration::from_millis(40));
+        // une 2e pause pendant la 1re ne la redémarre pas
+        c.set_paused(true);
+        let during = c.paused_total();
+        assert!(during >= Duration::from_millis(40), "{during:?}");
+        // « Arrêter » lève la pause et arrête l'horloge
+        c.request_stop();
+        assert!(!c.is_paused());
+        let after = c.paused_total();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(c.paused_total(), after);
+        // reprendre sans pause ne compte rien
+        c.set_paused(false);
+        assert_eq!(c.paused_total(), after);
+
+        // l'interface et le moteur en même temps : ni blocage, ni temps négatif
+        let c = Arc::new(Controls::default());
+        let start = Instant::now();
+        let workers: Vec<_> = (0..4)
+            .map(|w| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    let mut last = Duration::ZERO;
+                    for i in 0..20_000 {
+                        if w % 2 == 0 {
+                            c.set_paused(i % 2 == 0);
+                        } else {
+                            let now = c.paused_total();
+                            assert!(now >= last, "{now:?} < {last:?}");
+                            last = now;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(c.paused_total() <= start.elapsed());
+    }
+
+    #[test]
     fn stop_while_paused_ends_the_search_without_waiting_forever() {
         // pause demandée avant le 1er pli, puis « Arrêter » une fois un réglage évalué :
         // le ré-entraînement ne doit pas rester bloqué sur la pause
@@ -3757,7 +3852,7 @@ mod tests {
         // ce test lise l'événement 3 dans le canal ; il n'y a plus rien à arrêter. La pause
         // et l'arrêt sur plusieurs threads sont vérifiés dans la bibliothèque
         // (`during_a_pause_running_folds_wait_and_the_stop_keeps_what_one_thread_keeps`)
-        let controls = Arc::new(Controls { parallelism: Parallelism::SEQUENTIAL, ..Controls::default() });
+        let controls = Arc::new(Controls::with_parallelism(Parallelism::SEQUENTIAL));
         let (tx, mut rx) = mpsc::unbounded();
         let worker = std::thread::spawn({
             let controls = controls.clone();
@@ -3770,7 +3865,7 @@ mod tests {
             match rx.try_recv() {
                 // 1er réglage évalué sur ses 3 plis
                 Ok(RunEvent::Progress { done: 3, .. }) => {
-                    controls.paused.store(true, Ordering::Relaxed);
+                    controls.set_paused(true);
                     std::thread::sleep(Duration::from_millis(60));
                     controls.request_stop();
                     stopped = true;
@@ -4022,7 +4117,7 @@ mod tests {
         let (g, gs, eval) = long_refit("forge_studio_search_stop_refit.csv");
         let r = done(drive(g, Arc::default(), |ev, c| {
             if matches!(ev, RunEvent::Progress { done, total, .. } if done == total) {
-                c.paused.store(true, Ordering::Relaxed);
+                c.set_paused(true);
                 // laisse le ré-entraînement entrer en pause
                 std::thread::sleep(Duration::from_millis(60));
                 c.request_stop();
@@ -4042,7 +4137,7 @@ mod tests {
         for paused in [false, true] {
             let (g, _, _) = long_search(&format!("forge_studio_search_cancel_{paused}.csv"));
             let controls = Arc::new(Controls::default());
-            controls.paused.store(paused, Ordering::Relaxed);
+            controls.set_paused(paused);
             // en pause, la recherche reste sur l'annonce du 1er pli : on annule là
             let at = if paused { 0 } else { 4 };
             let last = drive(g, controls, |ev, c| {
@@ -4070,7 +4165,7 @@ mod tests {
         // en pause dès le départ : l'arrêt arrive à coup sûr avant le 1er entraînement
         let (g, _, _) = long_search("forge_studio_search_stop_first.csv");
         let controls = Arc::new(Controls::default());
-        controls.paused.store(true, Ordering::Relaxed);
+        controls.set_paused(true);
         let last = drive(g, controls, |ev, c| {
             if let RunEvent::Progress { done: 0, .. } = ev {
                 c.request_stop();
@@ -4086,13 +4181,13 @@ mod tests {
         let plain = run_sync(g.clone()).unwrap();
 
         let controls = Arc::new(Controls::default());
-        controls.paused.store(true, Ordering::Relaxed);
+        controls.set_paused(true);
         let mut resumed = false;
         let r = done(drive(g, controls, |ev, c| {
             if let RunEvent::Progress { done, .. } = ev {
                 // rien n'avance pendant la pause
                 assert!(resumed || *done == 0, "done = {done} pendant la pause");
-                c.paused.store(false, Ordering::Relaxed);
+                c.set_paused(false);
                 resumed = true;
             }
         }));
@@ -4541,7 +4636,7 @@ mod tests {
         let (g, _) = validation_demo(csv("forge_studio_cv_cancel.csv"), SearchModel::Ridge);
         let controls = Arc::new(Controls::default());
         // en pause : le moteur attend sur l'annonce du 1er pli
-        controls.paused.store(true, Ordering::Relaxed);
+        controls.set_paused(true);
         let last = drive(g, controls, |ev, c| {
             if matches!(ev, RunEvent::Progress { done: 0, .. }) {
                 c.cancel.store(true, Ordering::Relaxed);

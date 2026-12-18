@@ -26,7 +26,8 @@ use std::{
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
-/// Au plus ce nombre de threads par cœur : au-delà, `Parallelism::new` est ramené à
+/// Au plus ce nombre de threads par processeur logique (`available_parallelism`, ce que ce
+/// module appelle « cœurs ») : au-delà, `Parallelism::new` est ramené à
 /// `MAX_THREADS_PER_CORE × cœurs` (plus de threads n'accélère rien et coûte de la mémoire).
 pub const MAX_THREADS_PER_CORE: usize = 4;
 
@@ -40,6 +41,10 @@ pub type PauseCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// - `Parallelism::new(n)` : au plus `n` threads, et au plus `MAX_THREADS_PER_CORE` par cœur.
 ///
 /// Le résultat est le même quel que soit ce réglage : seule la durée change.
+///
+/// « Cœurs » veut dire processeurs logiques (`std::thread::available_parallelism`). Un calcul
+/// lancé depuis un thread de rayon (un pool de Forge, mais aussi le `par_iter` d'un
+/// utilisateur) s'exécute sur ce thread, sans nouveaux threads.
 #[derive(Clone, Default)]
 pub struct Parallelism {
     // 0 : tous les cœurs
@@ -53,7 +58,9 @@ impl fmt::Debug for Parallelism {
     }
 }
 
-/// Même nombre de threads, et la même pause (ou aucune).
+/// Même réglage demandé (pas forcément les threads réellement utilisés :
+/// `new(cores) != ALL_CORES`, et `new(100) != new(56)` même si les deux donnent 56 threads), et
+/// la même pause : deux pauses ne sont égales que si c'est le même `Arc`.
 impl PartialEq for Parallelism {
     fn eq(&self, other: &Self) -> bool {
         self.limit == other.limit
@@ -89,11 +96,14 @@ impl Parallelism {
         MAX_THREADS_PER_CORE * cores()
     }
 
-    /// Pause des entraînements déjà lancés : tant que `paused()` répond vrai, chacun
-    /// attend à son prochain rappel d'epoch (et aucun nouveau ne démarre). Sans effet sur
-    /// le résultat. Les modèles sans epochs (k plus proches voisins, arbres) et les essais
-    /// de k-means vont au bout de l'entraînement en cours. Rien de plus sur un seul thread :
-    /// c'est l'appelant qui attend, dans son rappel de progression.
+    /// Pause des entraînements : tant que `paused()` répond vrai, chacun attend à son
+    /// prochain rappel d'epoch (et aucun nouveau ne démarre), sur un seul thread comme sur
+    /// plusieurs. Sans effet sur le résultat. Les modèles sans epochs (k plus proches voisins,
+    /// arbres) et les essais de k-means (`KMeans`, `elbow` : la pause y est ignorée) vont au
+    /// bout de l'entraînement en cours.
+    ///
+    /// Les threads d'un calcul en pause restent occupés : un autre calcul avec le même
+    /// réglage, lancé pendant ce temps, attend la fin de la pause pour en avoir.
     pub fn with_pause(mut self, paused: PauseCheck) -> Self {
         self.pause = Some(paused);
         self
@@ -242,6 +252,17 @@ impl StopSignal<'_> {
     }
 }
 
+// Arrête tous les travaux si on quitte le scope sur une panique
+struct StopOnUnwind<'a>(&'a AtomicUsize);
+
+impl Drop for StopOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 // Intervalle de relecture de la pause
 const PAUSE_POLL: Duration = Duration::from_millis(5);
 
@@ -301,6 +322,9 @@ pub(crate) fn run_ordered<T: Send>(
     let mut panic = None;
 
     pool(parallelism.threads(), width).in_place_scope(|scope| {
+        // une progression (ou un arrêt) qui panique dans `decide` : le scope attend encore
+        // les travaux lancés ; on leur demande de s'arrêter plutôt que d'aller au bout
+        let _stop_on_unwind = StopOnUnwind(&from);
         // un résultat décidé `Run` : gardé, ou sa panique arrête tout
         let mut keep = |i: usize, outcome: std::thread::Result<T>, results: &mut [Option<T>], stopped: &mut bool| match outcome {
             Ok(value) => results[i] = Some(value),
@@ -564,6 +588,34 @@ mod tests {
         );
         assert_eq!(results, vec![Some(0), None, None, None]);
         assert_eq!(told.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_panicking_decision_stops_the_running_jobs_instead_of_waiting_for_them() {
+        // une progression qui panique au 3e travail, pendant que des travaux longs (jusqu'à
+        // 3 s, coupés par le signal) tournent déjà : la panique arrive vite à l'appelant
+        let start = std::time::Instant::now();
+        let r = catch_unwind(|| {
+            run_ordered(
+                &Parallelism::new(4),
+                8,
+                &mut |i, _: &[Option<usize>]| {
+                    assert!(i != 2, "progression en panne");
+                    Step::Run
+                },
+                &|i, signal| {
+                    for _ in 0..if i < 2 { 0 } else { 3_000 } {
+                        if signal.requested() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    i
+                },
+            )
+        });
+        assert!(r.is_err());
+        assert!(start.elapsed() < Duration::from_millis(1_000), "{:?}", start.elapsed());
     }
 
     #[test]

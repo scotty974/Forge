@@ -1127,7 +1127,7 @@ impl App {
         }).collect();
 
         // un cœur reste à la fenêtre : elle répond pendant les entraînements parallèles
-        let controls = Arc::new(Controls { parallelism: ml::parallel::Parallelism::leave_one_core(), ..Controls::default() });
+        let controls = Arc::new(Controls::with_parallelism(ml::parallel::Parallelism::leave_one_core()));
         self.controls = Some(controls.clone());
         let (tx, rx) = mpsc::unbounded();
         let graph = self.graph.clone();
@@ -1618,7 +1618,7 @@ impl App {
             Message::TogglePause => {
                 if let Some(c) = &self.controls {
                     self.paused = !self.paused;
-                    c.paused.store(self.paused, Ordering::Relaxed);
+                    c.set_paused(self.paused);
                 }
             }
             Message::StopTraining => {
@@ -1631,6 +1631,7 @@ impl App {
             Message::CancelAll => {
                 if let Some(c) = &self.controls {
                     c.cancel.store(true, Ordering::Relaxed);
+                    c.set_paused(false);
                     self.paused = false;
                 }
             }
@@ -2939,14 +2940,58 @@ mod tests {
     // ---------- optimiser les paramètres : exécution et export ----------
 
     #[test]
+    fn a_pause_does_not_count_in_the_duration_of_a_search() {
+        // le bouton « Pause » pendant que les plis tournent (sur 1 et sur 4 threads) : la
+        // durée affichée du bloc ne compte pas les 600 ms de pause
+        for threads in [1, 4] {
+            let (mut app, id) = search_app(line_csv("forge_main_pause_duration.csv"), SearchModel::Ridge);
+            let p = &mut app.graph.node_mut(id).unwrap().params;
+            p.grid_lr = vec![0.0001, 0.0002];
+            p.grid_epochs = vec![2_000_000];
+            p.grid_alpha = vec![0.0];
+            let controls = Arc::new(Controls::with_parallelism(ml::parallel::Parallelism::new(threads)));
+            app.controls = Some(controls.clone());
+            let (tx, mut rx) = mpsc::unbounded();
+            let start = std::time::Instant::now();
+            let worker = std::thread::spawn({
+                let (graph, controls) = (app.graph.clone(), controls.clone());
+                move || runner::run(graph, controls, tx)
+            });
+            let mut paused = false;
+            let result = loop {
+                assert!(start.elapsed() < std::time::Duration::from_secs(300), "exécution bloquée");
+                match rx.try_recv() {
+                    Ok(RunEvent::Progress { done: 0, .. }) if !paused => {
+                        paused = true;
+                        // le 1er pli a démarré : pause, puis reprise
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        send(&mut app, Message::TogglePause);
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        send(&mut app, Message::TogglePause);
+                    }
+                    Ok(RunEvent::Done(r)) => break r,
+                    Ok(RunEvent::Failed(e)) => panic!("{e}"),
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            };
+            let wall = start.elapsed();
+            worker.join().unwrap();
+            let duration = result.search(id).unwrap().model.duration;
+            assert!(paused);
+            assert!(duration + std::time::Duration::from_millis(450) < wall, "{threads} threads : {duration:?} sur {wall:?}");
+        }
+    }
+
+    #[test]
     fn stop_and_cancel_buttons_release_the_pause() {
         let (mut app, _) = search_app(String::new(), SearchModel::Ridge);
         let controls = Arc::new(Controls::default());
         app.controls = Some(controls.clone());
         send(&mut app, Message::TogglePause);
-        assert!(app.paused && controls.paused.load(Ordering::Relaxed));
+        assert!(app.paused && controls.is_paused());
         send(&mut app, Message::StopTraining);
-        assert!(!app.paused && !controls.paused.load(Ordering::Relaxed));
+        assert!(!app.paused && !controls.is_paused());
         assert!(controls.stop.load(Ordering::Relaxed) && !controls.cancel.load(Ordering::Relaxed));
         send(&mut app, Message::CancelAll);
         assert!(controls.cancel.load(Ordering::Relaxed));

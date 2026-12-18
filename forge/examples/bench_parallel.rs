@@ -1,13 +1,17 @@
-//! Temps des travaux parallèles selon le nombre de threads (1, tous les cœurs moins un,
-//! tous les cœurs), et pic de tas pendant chaque phase.
-//!
-//! cargo run --release --example bench_parallel
-//!
-//! - recherche sur grille : 300 candidats × 5 plis sur 10 000 lignes ;
-//! - k-means : 10 essais sur 200 000 lignes ;
-//! - coude : k de 1 à 10, 3 essais chacun, sur 50 000 lignes.
-//!
-//! Chaque phase vérifie aussi que le résultat est le même qu'avec un seul thread.
+// Temps des travaux parallèles selon le nombre de threads (1, tous les cœurs moins un,
+// tous les cœurs), avec l'allocateur du système : les temps ne sont pas faussés.
+//
+//   cargo run --release --example bench_parallel
+//
+// - recherche sur grille : 300 candidats × 5 plis sur 10 000 lignes ;
+// - k-means : 10 essais sur 200 000 lignes ;
+// - coude : k de 1 à 10, 3 essais chacun, sur 50 000 lignes.
+//
+// Chaque phase vérifie aussi que le résultat est le même qu'avec un seul thread. Le pic de
+// tas (colonne « pic tas ») n'est mesuré que par `bench_parallel_memory`, qui compte chaque
+// allocation : ses temps sont plus lents en parallèle, à ne pas comparer.
+//
+// (Commentaires ordinaires, pas `//!` : `bench_parallel_memory` inclut ce fichier.)
 
 use ml::{
     bench::benchmark::Benchmark,
@@ -22,9 +26,6 @@ use ml::{
     },
     parallel::Parallelism,
 };
-
-#[global_allocator]
-static ALLOC: ml::bench::allocator::TrackingAllocator = ml::bench::allocator::TrackingAllocator;
 
 fn noise(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

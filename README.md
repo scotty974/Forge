@@ -203,7 +203,7 @@ target/release/forge run prix.forge --threads 4   # at most 4 threads (default: 
 - Scores go to standard output, progress and errors to standard error. Exit code: `0` success,
   `1` failure, `2` wrong command.
 - `--threads N` caps the threads used for independent trainings (folds, grid candidates, k-means
-  restarts); `0` or no option means every core, and more than 4 per core is refused. The model and
+  restarts); `0` or no option means every core, and more than 4 per logical processor is refused. The model and
   the scores are the same for any `N`.
 
 ### Serve predictions over HTTP
@@ -658,12 +658,15 @@ let mut kmeans = KMeans::new(5).with_parallelism(Parallelism::SEQUENTIAL); // on
 // executor::execute_with(&pipeline, parallelism, &mut on_event)
 ```
 
-`Parallelism::new(0)` and `Parallelism::default()` mean every core; more than
-`MAX_THREADS_PER_CORE` (4) threads per core is brought back to that, and a pool never starts more
-threads than there are jobs. `Parallelism::leave_one_core()`
+`Parallelism::new(0)` and `Parallelism::default()` mean every core (every logical processor, as
+`std::thread::available_parallelism` counts them); more than `MAX_THREADS_PER_CORE` (4) threads per
+logical processor is brought back to that, and a pool never starts more threads than there are jobs.
+Two settings compare equal when they ask for the same thing, not when they happen to use the same
+number of threads. `Parallelism::leave_one_core()`
 keeps one core free, which is what Forge Lab uses so that the window stays responsive. Threads come
 from Forge's own pools (one per setting, started once and kept), never from rayon's global pool. Work
-started from inside one of them runs inline, so nested calls don't oversubscribe the machine. A
+started from inside any rayon thread runs inline on that thread, so nested calls don't oversubscribe
+the machine. This includes your own `par_iter`: a `GridSearch` called from it uses one thread. A
 factory passed to `cross_validate` or `GridSearch` must be `Sync`: it is called from several threads.
 At most as many folds are copied at once as there are threads.
 
@@ -672,7 +675,13 @@ At most as many folds are copied at once as there are threads.
 - `Parallelism::with_pause(check)` pauses running trainings: while `check()` is true, each one waits
   at its next epoch and no new one starts. Forge Lab's **Pause** uses it, so paused trainings leave
   the CPU idle. Models without epochs (k-nearest neighbours, trees) and k-means restarts finish the
-  training they are in.
+  training they are in (`KMeans` ignores the pause). A paused run keeps its threads: another run with
+  the same setting waits until the pause ends.
+
+To time it on your machine: `cargo run --release --example bench_parallel` (1 thread, all cores but
+one, all cores; system allocator). `--example bench_parallel_memory` runs the same jobs with the
+counting allocator to report peak heap per phase; its parallel timings are slower, so don't compare
+them.
 
 ## 🏁 Rust vs Python benchmark
 

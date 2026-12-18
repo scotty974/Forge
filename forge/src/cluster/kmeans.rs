@@ -83,7 +83,8 @@ impl KMeans {
     }
 
     /// Combien d'essais peuvent tourner en même temps (tous les cœurs par défaut) ; pour
-    /// `elbow`, combien d'essais de tous les `k`. Le résultat n'en dépend pas.
+    /// `elbow`, combien d'essais de tous les `k`. Le résultat n'en dépend pas. Une pause
+    /// (`Parallelism::with_pause`) est ignorée : un essai n'a pas d'epoch où attendre.
     pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
         self.parallelism = parallelism;
         self
