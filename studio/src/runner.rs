@@ -3064,6 +3064,32 @@ mod tests {
         }
     }
 
+    /// Chaque point des courbes k et profondeur est le score d'un modèle réellement entraîné
+    /// avec ce réglage.
+    #[test]
+    fn each_curve_point_is_the_score_of_a_model_trained_with_that_setting() {
+        for (name, labels) in [("nombres", &["3", "7", "10"][..]), ("negatifs", &["-4", "0", "6", "-1"]), ("texte", &["tulipe", "lys", "rose"]), ("oui", &["0", "1"])] {
+            let path = groups_csv(&format!("forge_studio_curve_{name}.csv"), labels);
+            for kind in [BlockType::KNearestNeighbors, BlockType::ClassificationTree] {
+                let scores = |set: &dyn Fn(&mut Params)| {
+                    let (mut g, id, eval) = groups_demo(path.clone(), kind);
+                    set(&mut g.node_mut(id).unwrap().params);
+                    let r = run_sync(g).unwrap();
+                    let e = r.eval(eval).unwrap();
+                    let curve = e.k_curve.clone().or(e.depth_curve.clone());
+                    (r.model(id).unwrap().train_score, e.metrics.score(), curve)
+                };
+                let (_, _, curve) = scores(&|_| {});
+                let curve = curve.unwrap();
+                let last = if kind == BlockType::KNearestNeighbors { 12 } else { curve.test.len() };
+                for v in 1..=last {
+                    let (train, test, _) = scores(&|p: &mut Params| if kind == BlockType::KNearestNeighbors { p.k = v } else { p.max_depth = v });
+                    assert_eq!((curve.train[v - 1], curve.test[v - 1]), (train, test), "{name} {kind:?} {v}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn search_and_cross_validation_accept_any_classes() {
         for (name, labels) in TARGETS {

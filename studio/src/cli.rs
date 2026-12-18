@@ -445,6 +445,50 @@ mod tests {
         }
     }
 
+    /// Deux noms : le même F1 moyen dans Forge Lab, `forge run`, le fichier du modèle et le
+    /// moteur ; la validation croisée note aussi la moyenne, sans « Part de ».
+    #[test]
+    fn two_names_get_the_same_average_in_forge_run_the_file_and_the_engine() {
+        let (dir, file) = project("deux_noms", |g| {
+            let model = g.first(BlockType::is_model).unwrap();
+            let n = g.node_mut(model).unwrap();
+            (n.kind, n.params.k) = (BlockType::KNearestNeighbors, 3);
+            let select = g.first(|k| k == BlockType::SelectTarget).unwrap();
+            let cv = g.add(BlockType::CrossValidate, Point::ORIGIN);
+            let p = &mut g.node_mut(cv).unwrap().params;
+            (p.search_model, p.k, p.n_splits, p.scoring) = (SearchModel::Knn, 3, 4, crate::graph::ScoreChoice::F1);
+            g.connect(select, "x", cv, "x").unwrap();
+            g.connect(select, "y", cv, "y").unwrap();
+        });
+        // classe rare et bruit : le F1 de chaque nom diffère de la moyenne
+        let rows: String = (0..80).map(|i| format!("{},{},{}\n", i % 20, i % 3, if (i % 20 < 5) ^ (i % 11 == 3) { "Zurich" } else { "Annecy" })).collect();
+        std::fs::write(dir.join("donnees.csv"), format!("a,b,y\n{rows}")).unwrap();
+        let out = dir.join("m.json");
+        let summary = run(&file, &out, &|_| {}).unwrap();
+
+        let graph = project::open(&file).unwrap().graph;
+        let result = runner::run_with(&graph, &Controls::default(), &|_| {}).unwrap();
+        let id = graph.first(BlockType::is_model).unwrap();
+        let (m, e) = (result.model(id).unwrap(), result.eval_of(&graph, id).unwrap());
+        let runner::Metrics::Classification { f1, averaged, .. } = e.metrics else { panic!() };
+        let per_class: Vec<f32> = e.scores().iter().map(|s| s.f1).collect();
+        assert!(averaged && (f1 - (per_class[0] + per_class[1]) / 2.0).abs() < 1e-6 && per_class[0] != per_class[1], "{per_class:?}");
+        assert!(summary.contains(&format!("F1 moyen {}", fmt::num(f1, 3))), "{summary}");
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!((json["evaluation"]["f1"].as_f64().unwrap() as f32 - f1).abs() < 1e-6, "{}", json["evaluation"]);
+        let engine = m.file.as_ref().unwrap().build().unwrap();
+        let raw: Vec<Vec<f32>> = e.x_test.iter().map(|x| m.unscaled(x)).collect();
+        let ml::model::evaluate::EvaluationReport::Classification { f1: lib, .. } =
+            ml::model::evaluate::evaluate_with_names(&engine, &raw, &e.y_true, m.classes.names()).unwrap()
+        else {
+            panic!()
+        };
+        assert!((lib - f1).abs() < 1e-6);
+        let v = graph.nodes.iter().find_map(|n| result.validation(n.id)).unwrap();
+        assert_eq!((v.score_name().as_str(), v.share_name()), ("F1 moyen", None));
+        assert!(summary.contains("F1 moyen :") && !summary.contains("Zurich"), "{summary}");
+    }
+
     #[test]
     fn several_models_get_one_file_each() {
         let (dir, file) = project("plusieurs", |g| {

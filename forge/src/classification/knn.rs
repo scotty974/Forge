@@ -283,6 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn nearest_keeps_exactly_the_start_of_a_full_stable_sort() {
+        // petites coordonnées entières : beaucoup de distances égales ; une ligne NaN
+        let mut s = 12345u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for round in 0..200 {
+            let n = 1 + (next() % 40) as usize;
+            let mut x: Vec<Vec<f32>> = (0..n).map(|_| vec![(next() % 4) as f32, (next() % 3) as f32 - 1.0]).collect();
+            if round % 7 == 0 {
+                x[n / 2][0] = f32::NAN;
+            }
+            let row = [(next() % 4) as f32 - 0.5 * (round % 2) as f32, 0.0];
+            let mut full: Vec<(usize, f32)> = x.iter().map(|xi| euclidian_distance(&row, xi)).enumerate().collect();
+            full.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for k in 0..=n + 2 {
+                let got = nearest(&x, &row, k);
+                let want = &full[..k.min(n)];
+                assert_eq!(got.len(), want.len());
+                assert!(got.iter().zip(want).all(|(g, w)| g.0 == w.0 && g.1.to_bits() == w.1.to_bits()), "{round} k={k} {got:?} {want:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_model_shows_its_neighbors_and_its_ballots() {
         // 10, 3, 7 à tour de rôle : k = 2 donne des égalités entre classes éparses
         let x: Vec<Vec<f32>> = (0..30).map(|i| vec![i as f32]).collect();
