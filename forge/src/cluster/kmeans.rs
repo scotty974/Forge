@@ -3,7 +3,13 @@ use std::hash::{Hash, Hasher};
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use crate::{cluster::Clusterer, error::error::ForgeError, model::persist::SavedClusterer, parallel::Parallelism};
+use crate::{
+    cluster::Clusterer,
+    error::error::ForgeError,
+    metrics::clustering::{SILHOUETTE_MAX_ROWS, silhouette_sample},
+    model::{callback::Control, persist::SavedClusterer},
+    parallel::{Parallelism, Step, StopSignal, run_ordered},
+};
 
 const CONTEXT: &str = "KMeans::fit";
 
@@ -20,6 +26,8 @@ const CONTEXT: &str = "KMeans::fit";
 /// Les essais tournent en parallèle (`with_parallelism`, tous les cœurs par défaut). Les
 /// tirages au hasard de chaque essai sont faits d'avance, dans l'ordre des essais, avec le
 /// même générateur qu'en séquentiel : le résultat ne dépend pas du nombre de threads.
+/// `fit_with_progress` raconte les essais et peut s'arrêter en route ; pause et annulation
+/// (`Parallelism::with_pause`, `with_cancel`) agissent à chaque itération de Lloyd.
 ///
 /// Mêmes règles que scikit-learn (`KMeans(algorithm="lloyd")`) : tolérance relative à la
 /// variance moyenne des colonnes, un groupe vide reprend la ligne la plus loin de son
@@ -84,7 +92,8 @@ impl KMeans {
 
     /// Combien d'essais peuvent tourner en même temps (tous les cœurs par défaut) ; pour
     /// `elbow`, combien d'essais de tous les `k`. Le résultat n'en dépend pas. Une pause
-    /// (`Parallelism::with_pause`) est ignorée : un essai n'a pas d'epoch où attendre.
+    /// (`Parallelism::with_pause`) fait attendre chaque essai à sa prochaine itération de
+    /// Lloyd ; une annulation (`with_cancel`) les arrête là, et `fit` renvoie `Cancelled`.
     pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
         self.parallelism = parallelism;
         self
@@ -183,14 +192,44 @@ impl KMeans {
         (0..self.n_init).map(|_| draw(&mut rng, n, self.k)).collect()
     }
 
-    // Un essai : départ puis Lloyd
-    fn run(&self, x: &[Vec<f32>], start: &Start, tol: f64) -> Run {
+    // Un essai : départ puis Lloyd. `stop` est lu à chaque itération (pause, arrêt) : un
+    // essai arrêté en route rend un résultat que `run_ordered` jette.
+    fn run(&self, x: &[Vec<f32>], start: &Start, tol: f64, stop: &StopSignal) -> Run {
         let centers = match (start, &self.init) {
             (Start::Given, Some(init)) => init.iter().map(|c| to_f64(c)).collect(),
             (Start::Drawn { first, uniforms }, _) => plus_plus(x, self.k, *first, uniforms),
             (Start::Given, None) => unreachable!("a given start needs initial centres"),
         };
-        lloyd(x, centers, self.max_iter, tol)
+        lloyd(x, centers, self.max_iter, tol, stop)
+    }
+
+    /// Comme `fit`, en racontant les essais : `on_restart(done, total)` est appelé avant
+    /// chaque essai, sur le thread appelant et dans l'ordre, une fois les `done` premiers
+    /// terminés (les suivants peuvent déjà tourner, comme pour `cross_validate_detailed`).
+    /// Mêmes appels et même modèle quel que soit le nombre de threads.
+    ///
+    /// `Control::Stop` garde le meilleur des essais terminés ; s'il n'y en a aucun,
+    /// `Cancelled`. Une annulation (`Parallelism::with_cancel`) arrête aussi les essais en
+    /// cours et renvoie `Cancelled`, sans rien garder.
+    pub fn fit_with_progress(&mut self, x: &[Vec<f32>], on_restart: &mut dyn FnMut(usize, usize) -> Control) -> Result<(), ForgeError> {
+        self.check(CONTEXT, x)?;
+        let tol = self.tol as f64 * mean_variance(x);
+        let starts = self.starts(x.len());
+        let total = starts.len();
+        let model = &*self;
+        let runs = run_ordered(
+            &self.parallelism,
+            total,
+            &mut |i, _: &[Option<Run>]| if matches!(on_restart(i, total), Control::Stop) { Step::StopFrom(i) } else { Step::Run },
+            &|i, stop| model.run(x, &starts[i], tol, &stop),
+        )
+        .map_err(|_| ForgeError::Cancelled { context: CONTEXT })?;
+        // dans l'ordre : le premier qui manque est celui où tout s'est arrêté
+        let runs: Vec<Run> = runs.into_iter().map_while(|r| r).collect();
+        if runs.is_empty() {
+            return Err(ForgeError::Cancelled { context: CONTEXT });
+        }
+        self.keep_best(runs)
     }
 
     // Le meilleur essai (inertie la plus petite ; à égalité, le premier) devient le modèle
@@ -235,11 +274,7 @@ impl Clusterer for KMeans {
     }
 
     fn fit(&mut self, x: &[Vec<f32>]) -> Result<(), ForgeError> {
-        self.check(CONTEXT, x)?;
-        let tol = self.tol as f64 * mean_variance(x);
-        let starts = self.starts(x.len());
-        let runs = self.parallelism.map(&starts, |start| self.run(x, start, tol));
-        self.keep_best(runs)
+        self.fit_with_progress(x, &mut |_, _| Control::Continue)
     }
 
     /// Numéro du groupe le plus proche ; à égalité, le plus petit.
@@ -285,13 +320,92 @@ impl Clusterer for KMeans {
 /// Chaque `k` est vérifié avant le premier entraînement : un `k` impossible (0, ou plus que
 /// de lignes différentes) est une erreur `InvalidParameter` de contexte `elbow` qui le donne
 /// (`value`), sans rien calculer. Une courbe à trous ne permettrait pas de lire le coude.
+///
+/// Pour l'inertie et la silhouette des mêmes modèles, avec progression : `elbow_curve`.
 pub fn elbow(template: &KMeans, x: &[Vec<f32>], ks: &[usize]) -> Result<Vec<f32>, ForgeError> {
+    let models = elbow_fits(template, x, ks, &mut |_, _| Control::Continue)?;
+    Ok(models.iter().map(KMeans::inertia).collect())
+}
+
+/// Un point de `elbow_curve` : un nombre de groupes, l'inertie et la silhouette de son
+/// meilleur essai.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElbowPoint {
+    pub k: usize,
+    /// Comme `KMeans::inertia` : sur les lignes d'entraînement.
+    pub inertia: f32,
+    /// Silhouette moyenne (−1 à 1) des groupes de ce modèle sur les mêmes lignes, calculée
+    /// comme `evaluate_clusters` : au plus `SILHOUETTE_MAX_ROWS` lignes tirées avec la
+    /// graine 0, les mêmes pour chaque `k`. `None` s'il n'y a pas entre 2 et n − 1 groupes
+    /// parmi ces lignes (k = 1, par exemple).
+    pub silhouette: Option<f32>,
+}
+
+/// L'inertie et la silhouette de `template` pour chaque `k`, des mêmes modèles : la courbe
+/// du coude, et celle de la silhouette (plus haut, mieux séparé). Les inerties sont
+/// exactement celles de `elbow`, et le modèle d'un `k` est celui de `fit` avec ce `k`.
+///
+/// Mêmes vérifications que `elbow`. Les essais de tous les `k` se répartissent sur les
+/// threads de `template` (`with_parallelism`), puis les silhouettes, une par `k`.
+/// `on_step(done, total)` est appelé sur le thread appelant, dans l'ordre, avant chaque
+/// travail : les essais d'abord (`total` = essais de tous les `k` + un calcul de silhouette
+/// par `k`). Mêmes appels et mêmes valeurs quel que soit le nombre de threads.
+///
+/// `Control::Stop`, comme une annulation (`Parallelism::with_cancel`), renvoie
+/// `Cancelled` de contexte `elbow` : une courbe à trous ne se lirait pas.
+pub fn elbow_curve(
+    template: &KMeans,
+    x: &[Vec<f32>],
+    ks: &[usize],
+    on_step: &mut dyn FnMut(usize, usize) -> Control,
+) -> Result<Vec<ElbowPoint>, ForgeError> {
+    const CONTEXT: &str = "elbow";
+    // les centres imposés ne servent pas ici : k-means++ et `n_init` essais pour chaque `k`
+    let fits = ks.len() * template.n_init;
+    let total = fits + ks.len();
+    let models = elbow_fits(template, x, ks, &mut |done, _| on_step(done, total))?;
+    let silhouettes = run_ordered(
+        &template.parallelism,
+        models.len(),
+        &mut |i, _: &[Option<Result<Option<f32>, ForgeError>>]| {
+            if matches!(on_step(fits + i, total), Control::Stop) { Step::StopFrom(i) } else { Step::Run }
+        },
+        &|i, _| {
+            let labels = models[i].predict(x)?;
+            match silhouette_sample(x, &labels, SILHOUETTE_MAX_ROWS, 0) {
+                Ok(s) => Ok(Some(s)),
+                // un seul groupe, ou une ligne par groupe : pas de silhouette
+                Err(ForgeError::InvalidConfig { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+    )
+    .map_err(|_| ForgeError::Cancelled { context: CONTEXT })?;
+    models
+        .iter()
+        .zip(silhouettes)
+        .map(|(m, s)| {
+            let silhouette = s.ok_or(ForgeError::Cancelled { context: CONTEXT })??;
+            Ok(ElbowPoint { k: m.k, inertia: m.inertia, silhouette })
+        })
+        .collect()
+}
+
+// Les modèles de chaque `k`, entraînés comme `fit`. `on_fit(done, total)` avant chaque
+// essai, `total` étant le nombre d'essais de tous les `k` ; `Control::Stop` : `Cancelled`.
+fn elbow_fits(
+    template: &KMeans,
+    x: &[Vec<f32>],
+    ks: &[usize],
+    on_fit: &mut dyn FnMut(usize, usize) -> Control,
+) -> Result<Vec<KMeans>, ForgeError> {
+    const CONTEXT: &str = "elbow";
     let model = |k| KMeans { k, init: None, ..template.clone() };
     if let Some(&k) = ks.first() {
-        model(k).check("elbow", x)?;
+        model(k).check(CONTEXT, x)?;
     }
     for &k in ks.iter().skip(1) {
-        model(k).check_settings("elbow", x)?;
+        model(k).check_settings(CONTEXT, x)?;
     }
     // tous les essais de tous les `k` à la suite : un seul lot de travaux, réparti sur les
     // threads, puis le meilleur essai de chaque `k`, comme `fit`
@@ -299,13 +413,27 @@ pub fn elbow(template: &KMeans, x: &[Vec<f32>], ks: &[usize]) -> Result<Vec<f32>
     let models: Vec<KMeans> = ks.iter().map(|&k| model(k)).collect();
     let jobs: Vec<(usize, Start)> =
         models.iter().enumerate().flat_map(|(m, model)| model.starts(x.len()).into_iter().map(move |s| (m, s))).collect();
-    let mut runs = template.parallelism.map(&jobs, |(m, start)| models[*m].run(x, start, tol)).into_iter();
+    let total = jobs.len();
+    let runs = run_ordered(
+        &template.parallelism,
+        total,
+        &mut |i, _: &[Option<Run>]| if matches!(on_fit(i, total), Control::Stop) { Step::StopFrom(i) } else { Step::Run },
+        &|i, stop| {
+            let (m, start) = &jobs[i];
+            models[*m].run(x, start, tol, &stop)
+        },
+    )
+    .map_err(|_| ForgeError::Cancelled { context: CONTEXT })?;
+    if runs.iter().any(Option::is_none) {
+        return Err(ForgeError::Cancelled { context: CONTEXT });
+    }
+    let mut runs = runs.into_iter().flatten();
     models
         .into_iter()
         .map(|mut m| {
             let mine = runs.by_ref().take(m.n_init).collect();
             m.keep_best(mine)?;
-            Ok(m.inertia)
+            Ok(m)
         })
         .collect()
 }
@@ -425,7 +553,9 @@ fn plus_plus(x: &[Vec<f32>], k: usize, first: usize, uniforms: &[f64]) -> Vec<Ve
 // Lloyd, avec les mêmes arrêts que scikit-learn : groupes inchangés, ou déplacement total
 // des centres (au carré) sous la tolérance. Sans arrêt strict, les lignes sont rangées une
 // dernière fois avec les centres finaux. Les tampons sont alloués une fois par essai.
-fn lloyd(x: &[Vec<f32>], mut centers: Vec<Vec<f64>>, max_iter: usize, tol: f64) -> Run {
+// `stop` est lu avant chaque itération : il fait attendre pendant une pause, et sort de la
+// boucle si l'essai ne sera pas gardé (son résultat est alors jeté par l'appelant).
+fn lloyd(x: &[Vec<f32>], mut centers: Vec<Vec<f64>>, max_iter: usize, tol: f64, stop: &StopSignal) -> Run {
     let n = x.len();
     let mut labels = vec![0usize; n];
     // aucune ligne n'a ce groupe : le premier tour ne peut pas être « inchangé »
@@ -435,6 +565,9 @@ fn lloyd(x: &[Vec<f32>], mut centers: Vec<Vec<f64>>, max_iter: usize, tol: f64) 
     let mut strict = false;
     let mut n_iter = 0;
     for i in 0..max_iter {
+        if stop.hold() {
+            break;
+        }
         n_iter = i + 1;
         for (label, row) in labels.iter_mut().zip(x) {
             *label = nearest(row, &centers).0;
@@ -496,6 +629,10 @@ fn update_centers(x: &[Vec<f32>], old: &[Vec<f64>], labels: &[usize], new: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     /// Trois groupes bien séparés autour de (0, 0), (10, 0) et (0, 10).
     fn blobs() -> Vec<Vec<f32>> {
@@ -640,6 +777,167 @@ mod tests {
         m.fit(&x).unwrap();
         assert!(matches!(m.predict(&[vec![1.0]]), Err(ForgeError::LengthMismatch { .. })));
         assert!(matches!(m.predict(&[vec![1.0, f32::INFINITY]]), Err(ForgeError::InvalidParameter { .. })));
+    }
+
+    /// Plus de lignes, en quatre paquets qui se chevauchent : des essais qui ne finissent
+    /// pas tous au même endroit.
+    fn cloud() -> Vec<Vec<f32>> {
+        (0..400)
+            .map(|i| {
+                let a = i as f32 * 0.37;
+                let (cx, cy) = [(0.0, 0.0), (3.0, 1.0), (1.0, 4.0), (5.0, 5.0)][i % 4];
+                vec![cx + a.sin() * 1.6, cy + (a * 1.3).cos() * 1.4, (a * 0.7).sin()]
+            })
+            .collect()
+    }
+
+    fn summary(m: &KMeans) -> (Vec<Vec<u32>>, u32, usize) {
+        (m.centers().iter().map(|c| c.iter().map(|v| v.to_bits()).collect()).collect(), m.inertia().to_bits(), m.n_iter())
+    }
+
+    #[test]
+    fn progress_comes_before_each_restart_in_order_and_changes_nothing() {
+        let x = cloud();
+        let mut plain = KMeans::new(4).with_seed(3).with_n_init(6).with_parallelism(Parallelism::SEQUENTIAL);
+        plain.fit(&x).unwrap();
+        for threads in [1, 3, 14] {
+            let mut calls = Vec::new();
+            let mut m = KMeans::new(4).with_seed(3).with_n_init(6).with_parallelism(Parallelism::new(threads));
+            m.fit_with_progress(&x, &mut |done, total| {
+                calls.push((done, total));
+                Control::Continue
+            })
+            .unwrap();
+            assert_eq!(calls, (0..6).map(|d| (d, 6)).collect::<Vec<_>>(), "{threads} threads");
+            assert_eq!(summary(&m), summary(&plain), "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn a_stop_keeps_the_best_finished_restart_and_none_finished_is_cancelled() {
+        let x = cloud();
+        // les 3 premiers départs sont ceux d'un `n_init` de 3 : mêmes tirages, dans l'ordre
+        let mut three = KMeans::new(4).with_seed(9).with_n_init(3);
+        three.fit(&x).unwrap();
+        for threads in [1, 4] {
+            let mut m = KMeans::new(4).with_seed(9).with_n_init(10).with_parallelism(Parallelism::new(threads));
+            m.fit_with_progress(&x, &mut |done, _| if done == 3 { Control::Stop } else { Control::Continue }).unwrap();
+            assert_eq!(summary(&m), summary(&three), "{threads} threads");
+            let mut none = KMeans::new(4).with_parallelism(Parallelism::new(threads));
+            let r = none.fit_with_progress(&x, &mut |_, _| Control::Stop);
+            assert!(matches!(r, Err(ForgeError::Cancelled { context: "KMeans::fit" })), "{r:?}");
+            assert!(none.centers().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cancel_stops_the_lloyd_loop_and_keeps_nothing() {
+        let x = cloud();
+        for threads in [1, 4] {
+            // l'annulation arrive au milieu des itérations du premier essai
+            let checks = Arc::new(AtomicUsize::new(0));
+            let counter = checks.clone();
+            let cancel: crate::parallel::PauseCheck = Arc::new(move || counter.fetch_add(1, Ordering::SeqCst) >= 3);
+            let mut m = KMeans::new(4).with_n_init(50).with_tolerance(0.0).with_parallelism(Parallelism::new(threads).with_cancel(cancel));
+            let r = m.fit(&x);
+            assert!(matches!(r, Err(ForgeError::Cancelled { context: "KMeans::fit" })), "{r:?}");
+            assert!(m.centers().is_empty());
+            // 50 essais complets demanderaient des centaines de relectures
+            assert!(checks.load(Ordering::SeqCst) < 60, "{threads} threads : {}", checks.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn a_pause_holds_each_restart_at_its_next_iteration_without_changing_the_result() {
+        let x = cloud();
+        let mut plain = KMeans::new(4).with_seed(5);
+        plain.fit(&x).unwrap();
+        for threads in [1, 4] {
+            let paused = Arc::new(AtomicBool::new(true));
+            let (check, waited) = (paused.clone(), Arc::new(AtomicUsize::new(0)));
+            let count = waited.clone();
+            let pause: crate::parallel::PauseCheck = Arc::new(move || {
+                let on = check.load(Ordering::SeqCst);
+                if on {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                on
+            });
+            let released = Arc::new(AtomicBool::new(false));
+            let flag = released.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                flag.store(true, Ordering::SeqCst);
+                paused.store(false, Ordering::SeqCst);
+            });
+            let mut m = KMeans::new(4).with_seed(5).with_parallelism(Parallelism::new(threads).with_pause(pause));
+            m.fit(&x).unwrap();
+            // l'entraînement n'a pas pu finir avant la reprise
+            assert!(released.load(Ordering::SeqCst), "{threads} threads");
+            release.join().unwrap();
+            // sur plusieurs threads, le pool partagé peut faire attendre le départ (un autre test
+            // qui l'utilise) : la pause n'est alors peut-être jamais vue. Sur un thread, pas de pool
+            // et pas d'attente du planificateur : c'est Lloyd qui a attendu.
+            if threads == 1 {
+                assert!(waited.load(Ordering::SeqCst) >= 1);
+            }
+            assert_eq!(summary(&m), summary(&plain), "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn the_curve_gives_the_inertia_of_elbow_and_the_silhouette_of_each_fitted_model() {
+        use crate::model::evaluate::evaluate_clusters;
+        let x = cloud();
+        let template = KMeans::new(1).with_seed(2).with_n_init(4);
+        let ks: Vec<usize> = (1..=6).collect();
+        let inertias = elbow(&template, &x, &ks).unwrap();
+        let mut reference: Option<Vec<ElbowPoint>> = None;
+        for threads in [1, 3, 14] {
+            let mut calls = Vec::new();
+            let t = template.clone().with_parallelism(Parallelism::new(threads));
+            let curve = elbow_curve(&t, &x, &ks, &mut |done, total| {
+                calls.push((done, total));
+                Control::Continue
+            })
+            .unwrap();
+            // 6 k × 4 essais, puis une silhouette par k
+            assert_eq!(calls, (0..30).map(|d| (d, 30)).collect::<Vec<_>>(), "{threads} threads");
+            assert_eq!(curve.iter().map(|p| p.k).collect::<Vec<_>>(), ks);
+            assert_eq!(curve.iter().map(|p| p.inertia.to_bits()).collect::<Vec<_>>(), inertias.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            assert_eq!(curve[0].silhouette, None, "un seul groupe : pas de silhouette");
+            match &reference {
+                Some(r) => assert_eq!(&curve, r, "{threads} threads"),
+                None => reference = Some(curve),
+            }
+        }
+        // chaque point est le modèle de `fit` pour ce k, et sa silhouette celle de son bilan
+        let curve = reference.unwrap();
+        for p in &curve[1..] {
+            let mut m = KMeans::new(p.k).with_seed(2).with_n_init(4);
+            m.fit(&x).unwrap();
+            assert_eq!(m.inertia().to_bits(), p.inertia.to_bits(), "k = {}", p.k);
+            assert_eq!(evaluate_clusters(&m, &x).unwrap().silhouette, p.silhouette, "k = {}", p.k);
+        }
+    }
+
+    #[test]
+    fn the_curve_stops_or_refuses_as_a_whole() {
+        let x = cloud();
+        let template = KMeans::new(1).with_n_init(2);
+        for stop_at in [0, 5, 13] {
+            let r = elbow_curve(&template, &x, &[2, 3, 4, 5, 6], &mut |done, _| if done == stop_at { Control::Stop } else { Control::Continue });
+            assert!(matches!(r, Err(ForgeError::Cancelled { context: "elbow" })), "{stop_at} : {r:?}");
+        }
+        let cancelled = template.clone().with_parallelism(Parallelism::new(3).with_cancel(Arc::new(|| true)));
+        assert!(matches!(elbow_curve(&cancelled, &x, &[2, 3], &mut |_, _| Control::Continue), Err(ForgeError::Cancelled { .. })));
+        assert!(matches!(elbow(&cancelled, &x, &[2, 3]), Err(ForgeError::Cancelled { .. })));
+        // un k impossible : la même erreur qu'`elbow`, avant tout calcul
+        let few = [[0.0], [1.0], [5.0]].map(|r| r.to_vec()).to_vec();
+        match elbow_curve(&KMeans::new(1), &few, &[2, 4], &mut |_, _| panic!("rien ne doit commencer")) {
+            Err(ForgeError::InvalidParameter { context: "elbow", name: "k", value, .. }) => assert_eq!(value, 4.0),
+            r => panic!("{r:?}"),
+        }
     }
 
     #[test]

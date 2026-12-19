@@ -378,4 +378,47 @@ mod tests {
             assert_eq!(a.params, b.params);
         }
     }
+
+    #[test]
+    fn penalties_and_kmeans_settings_are_saved_and_old_projects_have_none() {
+        use crate::graph::PenaltyChoice;
+        let mut g = demo();
+        let model = g.first(BlockType::is_model).unwrap();
+        let p = &mut g.node_mut(model).unwrap().params;
+        (p.penalty, p.alpha, p.l1_ratio) = (PenaltyChoice::ElasticNet, 0.03, 0.25);
+        let select = g.add(BlockType::SelectFeatures, iced::Point::new(10.0, 20.0));
+        g.node_mut(select).unwrap().params.target = "espece".into();
+        let kmeans = g.add(BlockType::KMeans, iced::Point::ORIGIN);
+        let k = &mut g.node_mut(kmeans).unwrap().params;
+        (k.k, k.n_init, k.max_iter, k.seed) = (5, 3, 50, 7);
+        let (search, id) = search_graph();
+        let mut s = search.node(id).unwrap().clone();
+        (s.params.grid_logistic_alpha, s.params.grid_l1) = (vec![0.0, 0.1], vec![0.0, 1.0]);
+        let gs = g.add(BlockType::GridSearch, iced::Point::ORIGIN);
+        g.node_mut(gs).unwrap().params = s.params;
+        let text = to_json(&g, None);
+        // les blocs ajoutés ne sont pas reliés : seul « validate » s'en plaint
+        let unwired = from_json(&text, None).unwrap().warnings;
+        assert!(unwired.len() == 1 && unwired[0].starts_with("Projet incomplet"), "{unwired:?}");
+        assert!(text.contains("\"k_means\"") && text.contains("\"select_features\"") && text.contains("\"elastic_net\""), "{text}");
+        let loaded = from_json(&text, None).unwrap();
+        for id in [model, select, kmeans, gs] {
+            let (a, b) = (g.node(id).unwrap(), loaded.graph.nodes.iter().find(|n| n.kind == g.node(id).unwrap().kind && n.pos == g.node(id).unwrap().pos).unwrap());
+            assert_eq!(a.params, b.params, "{:?}", a.kind);
+        }
+
+        // un projet d'avant : ni pénalité, ni part L1, ni forces pour la logistique
+        let mut json: serde_json::Value = serde_json::from_str(&to_json(&demo(), None)).unwrap();
+        for b in json["blocks"].as_array_mut().unwrap() {
+            let p = b["params"].as_object_mut().unwrap();
+            for key in ["penalty", "l1_ratio", "n_init", "max_iter", "seed", "grid_l1", "grid_logistic_alpha"] {
+                assert!(p.remove(key).is_some(), "champ {key} attendu");
+            }
+        }
+        let loaded = from_json(&json.to_string(), None).unwrap();
+        for n in &loaded.graph.nodes {
+            assert_eq!(n.params.penalty, PenaltyChoice::None);
+            assert!(n.params.grid_logistic_alpha.is_empty() && n.params.grid_l1.is_empty());
+        }
+    }
 }

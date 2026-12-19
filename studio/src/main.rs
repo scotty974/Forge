@@ -26,7 +26,7 @@ use ml::pipelines::value::ValueType;
 use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
 use forge_studio::{classes, fmt, graph, project, runner};
-use graph::{BlockType, Fill, Graph, Preset, ScoreChoice, SearchModel, SplitChoice};
+use graph::{BlockType, Fill, Graph, PenaltyChoice, Preset, ScoreChoice, SearchModel, SplitChoice};
 use runner::{Controls, ModelOut, RunEvent, RunResult};
 
 /// Valeurs proposées par le curseur du learning rate (échelle logarithmique).
@@ -182,7 +182,14 @@ pub struct Draft {
     pub early_stop: bool,
     pub tol: String,
     pub alpha: String,
+    // Régressions multiple et logistique : la pénalité et sa part L1 (Elastic Net)
+    pub penalty: PenaltyChoice,
+    pub l1_ratio: String,
     pub k: String,
+    // K-moyennes : essais, itérations au plus, graine
+    pub n_init: String,
+    pub max_iter: String,
+    pub seed: String,
     pub max_depth: String,
     pub deep: bool,
     pub min_split: String,
@@ -195,6 +202,7 @@ pub struct Draft {
     pub grid_lr: String,
     pub grid_epochs: String,
     pub grid_alpha: String,
+    pub grid_l1: String,
     pub grid_k: String,
     pub grid_depth: String,
     pub grid_split: String,
@@ -212,6 +220,8 @@ pub struct GridDraft {
     pub lr: Result<Vec<f32>, String>,
     pub epochs: Result<Vec<usize>, String>,
     pub alpha: Result<Vec<f32>, String>,
+    /// Parts L1 à essayer : vide permis (pas de recherche sur la part L1).
+    pub l1: Result<Vec<f32>, String>,
     pub k: Result<Vec<usize>, String>,
     pub depth: Result<Vec<usize>, String>,
     pub split: Result<Vec<usize>, String>,
@@ -236,12 +246,18 @@ impl GridDraft {
             r.as_ref().map(Vec::len).ok()
         }
         if model.is_tree() {
-            return Some(graph::combinations(model, 1, 1, 1, 1, (len(&self.depth)?, len(&self.split)?)));
+            return Some(graph::combinations(model, 1, 1, (1, 0), 1, (len(&self.depth)?, len(&self.split)?)));
         }
         let (lr, epochs, alpha, k) = match model {
-            SearchModel::Ridge => (len(&self.lr)?, len(&self.epochs)?, len(&self.alpha)?, 1),
-            SearchModel::Logistic => (len(&self.lr)?, len(&self.epochs)?, 1, 1),
-            _ => (1, 1, 1, len(&self.k)?),
+            SearchModel::Ridge => (len(&self.lr)?, len(&self.epochs)?, (len(&self.alpha)?, len(&self.l1)?), 1),
+            SearchModel::Logistic => {
+                // sans force > 0, la logistique n'essaie aucune pénalité : alpha et part L1 ne comptent pas
+                let alphas = self.alpha.as_ref().ok()?;
+                let penalized = alphas.iter().any(|a| *a > 0.0);
+                let alpha = if penalized { (alphas.len(), len(&self.l1)?) } else { (0, 0) };
+                (len(&self.lr)?, len(&self.epochs)?, alpha, 1)
+            }
+            _ => (1, 1, (1, 0), len(&self.k)?),
         };
         Some(graph::combinations(model, lr, epochs, alpha, k, (1, 1)))
     }
@@ -254,6 +270,11 @@ impl Draft {
             lr: check_list(fmt::parse_list(&self.grid_lr), |v: f32| v > 0.0, fmt::exact, "le learning rate doit être supérieur à 0"),
             epochs: check_list(fmt::parse_int_list(&self.grid_epochs), |v: usize| v > 0, fmt::int, "il faut au moins 1 epoch"),
             alpha: check_list(fmt::parse_list(&self.grid_alpha), |v: f32| v >= 0.0, fmt::exact, "alpha doit être positif ou nul"),
+            // vide : pas de recherche sur la part L1
+            l1: match fmt::parse_list(&self.grid_l1) {
+                Ok(v) if v.is_empty() => Ok(v),
+                v => check_list(v, |v: f32| (0.0..=1.0).contains(&v), fmt::exact, "la part L1 va de 0 (tout L2) à 1 (tout L1)"),
+            },
             k: check_list(fmt::parse_int_list(&self.grid_k), |v: usize| v > 0, fmt::int, "il faut au moins 1 voisin"),
             depth: check_list(fmt::parse_int_list(&self.grid_depth), |v: usize| v > 0, fmt::int, "il faut au moins 1 niveau"),
             split: check_list(fmt::parse_int_list(&self.grid_split), |v: usize| v > 1, fmt::int, "il faut au moins 2 lignes"),
@@ -274,6 +295,47 @@ impl Draft {
             }
             _ if ridge => Err("Valeurs attendues : learning rate supérieur à 0, nombre d'epochs entier, seuil d'arrêt positif (ex. 1e-6), alpha positif ou nul (ex. 1).".into()),
             _ => Err("Valeurs attendues : learning rate supérieur à 0, nombre d'epochs entier, seuil d'arrêt positif (ex. 1e-6).".into()),
+        }
+    }
+
+    /// Relit la pénalité d'une régression multiple ou logistique : sa force, et sa part L1
+    /// pour Elastic Net. Sans pénalité, les valeurs saisies sont gardées telles quelles.
+    fn apply_penalty(&self, p: &mut graph::Params) -> Result<(), String> {
+        if self.penalty == PenaltyChoice::None {
+            p.penalty = PenaltyChoice::None;
+            return Ok(());
+        }
+        let alpha = fmt::parse(&self.alpha).filter(|v| v.is_finite() && *v > 0.0);
+        let ratio = match self.penalty {
+            PenaltyChoice::ElasticNet => fmt::parse(&self.l1_ratio).filter(|v| (0.0..=1.0).contains(v)),
+            _ => Some(p.l1_ratio),
+        };
+        match (alpha, ratio) {
+            (Some(a), Some(r)) => {
+                (p.penalty, p.alpha, p.l1_ratio) = (self.penalty, a, r);
+                Ok(())
+            }
+            (None, _) => Err("Valeur attendue : une force de pénalité (alpha) supérieure à 0 (ex. 0,1). Sans pénalité, choisissez « Aucune ».".into()),
+            (_, None) => Err("Valeur attendue : une part L1 entre 0 (tout L2) et 1 (tout L1), par exemple 0,5.".into()),
+        }
+    }
+
+    /// Relit les réglages de « K-moyennes ».
+    fn apply_kmeans(&self, p: &mut graph::Params) -> Result<(), String> {
+        let int = |s: &str| s.trim().replace(['\u{a0}', ' '], "").parse::<usize>().ok();
+        let k = int(&self.k).filter(|k| *k >= 2);
+        let n_init = int(&self.n_init).filter(|n| (1..=1_000).contains(n));
+        let max_iter = int(&self.max_iter).filter(|n| *n >= 1);
+        let seed = self.seed.trim().parse::<u64>().ok();
+        match (k, n_init, max_iter, seed) {
+            (Some(k), Some(n), Some(m), Some(s)) => {
+                (p.k, p.n_init, p.max_iter, p.seed) = (k, n, m, s);
+                Ok(())
+            }
+            (None, ..) => Err("Valeur attendue : un nombre entier de groupes, au moins 2 (ex. 3).".into()),
+            (_, None, ..) => Err("Valeur attendue : un nombre entier d'essais entre 1 et 1 000 (ex. 10).".into()),
+            (_, _, None, _) => Err("Valeur attendue : un nombre entier d'itérations, au moins 1 (ex. 300).".into()),
+            (.., None) => Err("Valeur attendue : une graine entière positive ou nulle (ex. 42).".into()),
         }
     }
 
@@ -330,7 +392,13 @@ impl Draft {
             p.grid_epochs = grid.epochs.unwrap_or_default();
         }
         if model == SearchModel::Ridge {
-            p.grid_alpha = grid.alpha.unwrap_or_default();
+            p.grid_alpha = grid.alpha.clone().unwrap_or_default();
+        }
+        if model == SearchModel::Logistic {
+            p.grid_logistic_alpha = grid.alpha.clone().unwrap_or_default();
+        }
+        if matches!(model, SearchModel::Ridge | SearchModel::Logistic) {
+            p.grid_l1 = grid.l1.unwrap_or_default();
         }
         if model == SearchModel::Knn {
             p.grid_k = grid.k.unwrap_or_default();
@@ -348,11 +416,35 @@ impl Draft {
         self.grid_lr = fmt::list(&lr);
         self.grid_epochs = fmt::int_list(&epochs);
         self.grid_alpha = fmt::list(&alpha);
+        // les jeux tout prêts n'essaient pas de part L1 : à ajouter soi-même
+        self.grid_l1 = String::new();
         self.grid_k = fmt::int_list(&k);
         let (depth, split) = preset.tree_values();
         self.grid_depth = fmt::int_list(&depth);
         self.grid_split = fmt::int_list(&split);
     }
+}
+
+/// Le regroupement : colonnes, groupes, mesures, courbe des k et étiquettes.
+fn clusters_markdown(c: &runner::ClusterOut) -> String {
+    let mut s = format!("\n## Regroupement (k-moyennes)\n\n- Colonnes : {}\n", c.features.join(", "));
+    s += &format!("- Groupes : {} ({} essais)\n", c.k(), c.n_init);
+    s += &format!("- Inertie : {}\n", fmt::num(c.inertia, 3));
+    s += &format!("- Silhouette : {}\n", c.silhouette.map_or("—".into(), |v| fmt::num(v, 3)));
+    s += &format!("- Tailles : {}\n", c.sizes.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
+    if let Ok(curve) = &c.curve {
+        s += "\n| k | Inertie | Silhouette |\n|---|---|---|\n";
+        for p in curve {
+            s += &format!("| {}{} | {} | {} |\n", p.k, if p.k == c.k() { " (retenu)" } else { "" }, fmt::num(p.inertia, 3), p.silhouette.map_or("—".into(), |v| fmt::num(v, 3)));
+        }
+    }
+    if let Some(Ok(t)) = &c.labels {
+        s += &format!("\n| Groupe | {} |\n|---|{}\n", t.names.iter().map(|n| md(n)).collect::<Vec<_>>().join(" | "), "---|".repeat(t.names.len()));
+        for (g, row) in t.counts.iter().enumerate() {
+            s += &format!("| {} | {} |\n", g + 1, row.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" | "));
+        }
+    }
+    s
 }
 
 /// Un lien en cours de tracé.
@@ -448,7 +540,14 @@ pub enum Message {
     DraftEarlyStop(bool),
     DraftTol(String),
     DraftAlpha(String),
+    DraftPenalty(PenaltyChoice),
+    DraftL1Ratio(String),
     DraftK(String),
+    DraftNInit(String),
+    DraftMaxIter(String),
+    DraftSeed(String),
+    /// « Choisir les colonnes » : l'étiquette à écarter (`None` : aucune).
+    DraftLabel(Option<String>),
     DraftMaxDepth(String),
     DraftDeep(bool),
     DraftMinSplit(String),
@@ -460,6 +559,7 @@ pub enum Message {
     DraftGridLr(String),
     DraftGridEpochs(String),
     DraftGridAlpha(String),
+    DraftGridL1(String),
     DraftGridK(String),
     DraftGridDepth(String),
     DraftGridSplit(String),
@@ -486,6 +586,8 @@ pub enum Message {
     GuideCategory(bool),
     /// Construire le pipeline proposé ; `true` : puis l'entraîner.
     BuildGuide(bool),
+    /// Parcours guidé, sans colonne à prédire : chercher des groupes (k-moyennes).
+    BuildGroups(bool),
     // exécution
     Launch,
     TogglePause,
@@ -497,6 +599,9 @@ pub enum Message {
     ToggleDetails,
     KnnAxisX(String),
     KnnAxisY(String),
+    /// Nuage des groupes de « K-moyennes » : les colonnes en abscisse et en ordonnée.
+    ClusterAxisX(String),
+    ClusterAxisY(String),
     /// Régression logistique à plusieurs classes : celle dont on montre les poids.
     PickWeightClass(f32),
     PredictInput(usize, String),
@@ -553,6 +658,8 @@ pub struct App {
     /// « Optimiser les paramètres » et « Validation croisée » en cours :
     /// (entraînements faits, total) par bloc.
     pub search_progress: HashMap<usize, (usize, usize)>,
+    /// « K-moyennes » : la courbe des k en cours, (calculs faits, total) par bloc.
+    pub curve_progress: HashMap<usize, (usize, usize)>,
     /// « Arrêter » a été cliqué et le moteur ne l'a pas encore pris en compte.
     pub stop_requested: bool,
     /// Moment où le dernier arrêt a été pris en compte (voir `stop_allowed`).
@@ -584,6 +691,7 @@ pub struct App {
     pub show_details: bool,
     /// Plus proches voisins : colonnes en abscisse et en ordonnée du plan des classes.
     pub knn_axes: (usize, usize),
+    pub cluster_axes: (usize, usize),
     /// Régression logistique à plusieurs classes : celle dont les poids sont affichés.
     pub weight_class: Option<f32>,
 }
@@ -646,6 +754,7 @@ impl App {
             node_runs: HashMap::new(),
             live_losses: HashMap::new(),
             search_progress: HashMap::new(),
+            curve_progress: HashMap::new(),
             stop_requested: false,
             stop_done_at: None,
             journal: Vec::new(),
@@ -668,6 +777,7 @@ impl App {
             trained_at: None,
             show_details: false,
             knn_axes: (0, 1),
+            cluster_axes: (0, 1),
             weight_class: None,
         }
     }
@@ -749,6 +859,32 @@ impl App {
         let Some(Ok(plan)) = self.guide_plan() else { return Task::none() };
         let Some(load) = self.load_node().map(|n| n.params.clone()) else { return Task::none() };
         self.graph = plan.build(load.path, load.excluded);
+        self.guide_target = None;
+        self.selected = None;
+        self.active_model = None;
+        self.page = Page::Editeur;
+        self.refit = true;
+        self.touch();
+        let fit = Task::done(Message::Fit);
+        if train { Task::batch([fit, self.launch()]) } else { fit }
+    }
+
+    /// Le regroupement proposé par le parcours guidé : la colonne cliquée, s'il y en a une,
+    /// devient l'étiquette à comparer.
+    pub fn guide_groups(&self) -> Option<Result<guide::Groups, String>> {
+        if !self.guiding() {
+            return None;
+        }
+        Some(guide::groups(self.data()?, &self.load_node()?.params.excluded, self.guide_target.as_deref()))
+    }
+
+    fn build_groups(&mut self, train: bool) -> Task<Message> {
+        if self.is_running() {
+            return Task::none();
+        }
+        let Some(Ok(groups)) = self.guide_groups() else { return Task::none() };
+        let Some(load) = self.load_node().map(|n| n.params.clone()) else { return Task::none() };
+        self.graph = groups.build(load.path, load.excluded);
         self.guide_target = None;
         self.selected = None;
         self.active_model = None;
@@ -878,6 +1014,12 @@ impl App {
         self.result.as_deref().filter(|_| !self.dirty)
     }
 
+    /// Le premier regroupement (« K-moyennes ») du dernier run, et son bloc.
+    pub fn clusters_out(&self) -> Option<(usize, &runner::ClusterOut)> {
+        let r = self.result.as_deref()?;
+        self.graph.nodes.iter().find_map(|n| Some((n.id, r.clusters(n.id)?)))
+    }
+
     pub fn model_out(&self) -> Option<&ModelOut> {
         self.result.as_deref().and_then(|r| r.model(self.model_id()?))
     }
@@ -988,7 +1130,12 @@ impl App {
             early_stop: p.early_stop,
             tol: fmt::short(p.tol),
             alpha: fmt::short(p.alpha),
+            penalty: p.penalty,
+            l1_ratio: fmt::short(p.l1_ratio),
             k: p.k.to_string(),
+            n_init: p.n_init.to_string(),
+            max_iter: p.max_iter.to_string(),
+            seed: p.seed.to_string(),
             max_depth: p.max_depth.to_string(),
             deep: p.deep,
             min_split: p.min_split.to_string(),
@@ -999,7 +1146,8 @@ impl App {
             search_model: p.search_model,
             grid_lr: fmt::list(&p.grid_lr),
             grid_epochs: fmt::int_list(&p.grid_epochs),
-            grid_alpha: fmt::list(&p.grid_alpha),
+            grid_alpha: fmt::list(p.grid_alphas()),
+            grid_l1: fmt::list(&p.grid_l1),
             grid_k: fmt::int_list(&p.grid_k),
             grid_depth: fmt::int_list(&p.grid_depth),
             grid_split: fmt::int_list(&p.grid_split),
@@ -1102,6 +1250,7 @@ impl App {
         self.node_runs.clear();
         self.live_losses.clear();
         self.search_progress.clear();
+        self.curve_progress.clear();
         self.stop_requested = false;
         self.stop_done_at = None;
         self.journal.clear();
@@ -1164,8 +1313,28 @@ impl App {
                     line.color = style::MUTED;
                 }
             }
+            RunEvent::Curve { node, done, total } => {
+                // le bloc repasse en cours, le temps de la courbe des k
+                self.node_runs.insert(node, NodeRun::Running);
+                if done == 0 {
+                    // l'entraînement est fini : un « Arrêter » cliqué pendant ses essais l'a visé
+                    self.stop_taken();
+                }
+                self.curve_progress.insert(node, (done, total));
+                if let Some(line) = self.journal_index.get(&node).and_then(|&i| self.journal.get_mut(i)) {
+                    line.status = format!("courbe des k : {} / {}", fmt::int(done + 1), fmt::int(total));
+                    line.color = style::COPPER;
+                }
+            }
             RunEvent::Progress { node, done, total } => {
                 self.search_progress.insert(node, (done, total));
+                // « K-moyennes » : un essai après l'autre
+                if self.graph.kind(node) == Some(BlockType::KMeans) {
+                    if let Some(line) = self.journal_index.get(&node).and_then(|&i| self.journal.get_mut(i)) {
+                        line.status = format!("essai {} / {}", fmt::int(done + 1), fmt::int(total));
+                    }
+                    return;
+                }
                 if done >= total {
                     self.stop_taken();
                 }
@@ -1421,7 +1590,13 @@ impl App {
             Message::DraftEarlyStop(b) => self.draft.early_stop = b,
             Message::DraftTol(s) => self.draft.tol = s,
             Message::DraftAlpha(s) => self.draft.alpha = s,
+            Message::DraftPenalty(c) => self.draft.penalty = c,
+            Message::DraftL1Ratio(s) => self.draft.l1_ratio = s,
             Message::DraftK(s) => self.draft.k = s,
+            Message::DraftNInit(s) => self.draft.n_init = s,
+            Message::DraftMaxIter(s) => self.draft.max_iter = s,
+            Message::DraftSeed(s) => self.draft.seed = s,
+            Message::DraftLabel(t) => self.draft.target = t,
             Message::DraftMaxDepth(s) => self.draft.max_depth = s,
             Message::DraftDeep(b) => self.draft.deep = b,
             Message::DraftMinSplit(s) => self.draft.min_split = s,
@@ -1438,6 +1613,8 @@ impl App {
                     self.draft.lr = fmt::short(start.lr);
                     self.draft.epochs = start.epochs.to_string();
                     self.draft.alpha = fmt::short(start.alpha);
+                    self.draft.penalty = start.penalty;
+                    self.draft.l1_ratio = fmt::short(start.l1_ratio);
                     self.draft.k = start.k.to_string();
                     self.draft.max_depth = start.max_depth.to_string();
                     self.draft.deep = start.deep;
@@ -1453,6 +1630,7 @@ impl App {
             Message::DraftGridLr(s) => self.draft.grid_lr = s,
             Message::DraftGridEpochs(s) => self.draft.grid_epochs = s,
             Message::DraftGridAlpha(s) => self.draft.grid_alpha = s,
+            Message::DraftGridL1(s) => self.draft.grid_l1 = s,
             Message::DraftGridK(s) => self.draft.grid_k = s,
             Message::DraftGridDepth(s) => self.draft.grid_depth = s,
             Message::DraftGridSplit(s) => self.draft.grid_split = s,
@@ -1472,8 +1650,14 @@ impl App {
                 // sur une copie : une saisie refusée ne change rien
                 let mut p = node.params.clone();
                 let read = match node.kind {
-                    BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
-                        d.apply_training(&mut p, node.kind == BlockType::RidgeRegression)
+                    BlockType::RidgeRegression => d.apply_training(&mut p, true),
+                    BlockType::MultipleRegression | BlockType::LogisticRegression => {
+                        d.apply_training(&mut p, false).and_then(|_| d.apply_penalty(&mut p))
+                    }
+                    BlockType::KMeans => d.apply_kmeans(&mut p),
+                    BlockType::SelectFeatures => {
+                        p.target = d.target.clone().unwrap_or_default();
+                        Ok(())
                     }
                     BlockType::KNearestNeighbors => d.apply_neighbors(&mut p),
                     BlockType::RegressionTree | BlockType::ClassificationTree => d.apply_tree(&mut p),
@@ -1481,6 +1665,7 @@ impl App {
                     BlockType::CrossValidate => match d.search_model {
                         SearchModel::Knn => d.apply_neighbors(&mut p),
                         m if m.is_tree() => d.apply_tree(&mut p),
+                        SearchModel::Logistic => d.apply_training(&mut p, false).and_then(|_| d.apply_penalty(&mut p)),
                         m => d.apply_training(&mut p, m == SearchModel::Ridge),
                     }
                     .and_then(|_| d.apply_folds(&mut p)),
@@ -1563,6 +1748,7 @@ impl App {
 
             // ---------- page Données ----------
             Message::BuildGuide(train) => return self.build_guide(train),
+            Message::BuildGroups(train) => return self.build_groups(train),
             Message::GuideCategory(on) => self.guide_category = Some(on),
             Message::SetTarget(t) => {
                 if self.guiding() {
@@ -1648,6 +1834,16 @@ impl App {
                     self.knn_axes.1 = i;
                 }
             }
+            Message::ClusterAxisX(name) => {
+                if let Some(i) = self.clusters_out().and_then(|(_, c)| c.features.iter().position(|f| *f == name)) {
+                    self.cluster_axes.0 = i;
+                }
+            }
+            Message::ClusterAxisY(name) => {
+                if let Some(i) = self.clusters_out().and_then(|(_, c)| c.features.iter().position(|f| *f == name)) {
+                    self.cluster_axes.1 = i;
+                }
+            }
 
             Message::PickWeightClass(class) => self.weight_class = Some(class),
 
@@ -1686,6 +1882,17 @@ impl App {
             }
             Message::ShowErrors(on) => self.show_errors = on,
             Message::ExportModel => {
+                // un regroupement seul : son fichier (version 3)
+                if self.model_out().is_none()
+                    && let Some((id, c)) = self.clusters_out()
+                {
+                    if let Err(e) = &c.file {
+                        self.notice = Some(format!("Ce modèle ne peut pas être exporté : {e}"));
+                        return Task::none();
+                    }
+                    let Some(json) = self.result.as_deref().and_then(|r| r.clusters_json(id).ok()) else { return Task::none() };
+                    return save_file("groupes.json", json);
+                }
                 if let Some(Err(e)) = self.model_out().map(|m| &m.file) {
                     self.notice = Some(format!("Ce modèle ne peut pas être exporté : {e}"));
                     return Task::none();
@@ -1887,7 +2094,8 @@ impl App {
     fn report_markdown(&self) -> Option<String> {
         let model = self.model_out();
         let validations = self.validations();
-        if model.is_none() && validations.is_empty() {
+        let clusters = self.clusters_out();
+        if model.is_none() && validations.is_empty() && clusters.is_none() {
             return None;
         }
         let mut s = format!("# Rapport Forge Lab · {}\n\n", self.project_name());
@@ -1904,6 +2112,9 @@ impl App {
         }
         for (_, v) in &validations {
             s += &validation_markdown(v);
+        }
+        if let Some((_, c)) = clusters {
+            s += &clusters_markdown(c);
         }
         if !self.history.is_empty() {
             s += "\n## Historique des exécutions\n\n| Essai | Modèle | Réglages | Normalisation | Fin | Score (vérification) | Autre mesure |\n|---|---|---|---|---|---|---|\n";
@@ -1940,6 +2151,9 @@ impl App {
         s += &format!("- Epochs : {} (maximum {}, {})\n", m.epochs, m.max_epochs, m.stop.label());
         s += &format!("- Temps d'entraînement : {}\n", fmt::duration_ms(m.duration));
         s += &format!("- Modèle : {}\n", m.kind.title());
+        if m.kind.has_penalty() || m.kind == BlockType::RidgeRegression {
+            s += &format!("- Pénalité : {}\n", graph::penalty_text(m.penalty));
+        }
         s += &format!("- {} (apprentissage) : {}\n", m.score_name(), fmt::num(m.train_score, 4));
         if let Some(e) = self.eval_out() {
             for (name, value) in e.metrics.all() {
@@ -3467,5 +3681,173 @@ mod tests {
         app.controls = Some(Arc::default());
         app.run_panel = true;
         let _ = views::view(&app);
+    }
+
+    // ---------- pénalités et k-moyennes ----------
+
+    /// Trois paquets de fleurs, une espèce en texte.
+    fn flowers(name: &str) -> std::path::PathBuf {
+        let mut s = String::from("longueur,largeur,espece\n");
+        for i in 0..45 {
+            let (cx, cy, name) = [(1.0, 1.0, "lys"), (6.0, 2.0, "rose"), (3.0, 8.0, "tulipe")][i % 3];
+            let jitter = (i as f32 * 0.37).sin() * 0.4;
+            s.push_str(&format!("{},{},{name}\n", cx + jitter, cy - jitter));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_penalty_picker_checks_alpha_and_the_l1_part_in_french() {
+        let mut app = App::init();
+        app.graph = Graph::demo(String::new(), "y".into());
+        let id = app.graph.first(BlockType::is_model).unwrap();
+        send(&mut app, Message::Select(Some(id)));
+        let before = params(&app, id);
+        for (choice, alpha, ratio, says) in [
+            (PenaltyChoice::L1, "0", "0,5", "alpha) supérieure à 0"),
+            (PenaltyChoice::L2, "-1", "0,5", "alpha) supérieure à 0"),
+            (PenaltyChoice::ElasticNet, "0,1", "1,5", "part L1 entre 0"),
+            (PenaltyChoice::ElasticNet, "abc", "0,5", "alpha"),
+        ] {
+            send(&mut app, Message::DraftPenalty(choice));
+            send(&mut app, Message::DraftAlpha(alpha.into()));
+            send(&mut app, Message::DraftL1Ratio(ratio.into()));
+            send(&mut app, Message::ApplyDraft);
+            assert!(app.draft.error.as_deref().unwrap_or_default().contains(says), "{choice:?} : {:?}", app.draft.error);
+            assert_eq!(params(&app, id), before);
+        }
+        send(&mut app, Message::DraftAlpha("0,1".into()));
+        send(&mut app, Message::DraftL1Ratio("0,25".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.draft.error, None);
+        let p = params(&app, id);
+        assert_eq!((p.penalty, p.alpha, p.l1_ratio), (PenaltyChoice::ElasticNet, 0.1, 0.25));
+        let _ = views::view(&app);
+        // « Aucune » : alpha n'est plus lu
+        send(&mut app, Message::DraftPenalty(PenaltyChoice::None));
+        send(&mut app, Message::DraftAlpha("n'importe quoi".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!((app.draft.error.clone(), params(&app, id).penalty), (None, PenaltyChoice::None));
+        // la ridge n'a pas de choix de pénalité : son alpha reste sa force L2
+        let ridge = app.graph.add(BlockType::RidgeRegression, iced::Point::ORIGIN);
+        send(&mut app, Message::Select(Some(ridge)));
+        send(&mut app, Message::DraftPenalty(PenaltyChoice::L1));
+        send(&mut app, Message::DraftAlpha("2".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!((params(&app, ridge).penalty, params(&app, ridge).alpha), (PenaltyChoice::None, 2.0));
+    }
+
+    #[test]
+    fn grid_search_reads_logistic_alphas_and_l1_parts() {
+        let (mut app, id) = search_app(String::new(), SearchModel::Logistic);
+        send(&mut app, Message::DraftGridAlpha("0 ; 0,1".into()));
+        send(&mut app, Message::DraftGridL1("2".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert!(app.draft.error.is_some());
+        assert!(app.draft.grid().l1.unwrap_err().contains("la part L1 va de 0"));
+        send(&mut app, Message::DraftGridL1("0 ; 1".into()));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(app.draft.error, None);
+        let p = params(&app, id);
+        assert_eq!((p.grid_logistic_alpha.clone(), p.grid_l1.clone()), (vec![0.0, 0.1], vec![0.0, 1.0]));
+        assert_eq!(app.draft.grid().combinations(SearchModel::Logistic), Some(p.combinations()));
+        let _ = views::view(&app);
+        // vide : pas de recherche sur la part L1
+        send(&mut app, Message::DraftGridL1(String::new()));
+        send(&mut app, Message::ApplyDraft);
+        assert!(params(&app, id).grid_l1.is_empty());
+        // rouvert : les forces de la logistique, pas celles de la ridge
+        send(&mut app, Message::Select(None));
+        send(&mut app, Message::Select(Some(id)));
+        assert_eq!(app.draft.grid_alpha, fmt::list(&[0.0, 0.1]));
+    }
+
+    #[test]
+    fn kmeans_settings_are_checked_and_the_label_is_picked() {
+        let mut app = App::init();
+        let kmeans = app.graph.add(BlockType::KMeans, iced::Point::ORIGIN);
+        send(&mut app, Message::Select(Some(kmeans)));
+        for (k, n_init, max_iter, seed, says) in [
+            ("1", "10", "300", "42", "au moins 2"),
+            ("3", "0", "300", "42", "entre 1 et 1 000"),
+            ("3", "10", "0", "42", "itérations"),
+            ("3", "10", "300", "-1", "graine"),
+        ] {
+            send(&mut app, Message::DraftK(k.into()));
+            send(&mut app, Message::DraftNInit(n_init.into()));
+            send(&mut app, Message::DraftMaxIter(max_iter.into()));
+            send(&mut app, Message::DraftSeed(seed.into()));
+            send(&mut app, Message::ApplyDraft);
+            assert!(app.draft.error.as_deref().unwrap_or_default().contains(says), "{k} {n_init} {max_iter} {seed} : {:?}", app.draft.error);
+        }
+        send(&mut app, Message::DraftSeed("7".into()));
+        send(&mut app, Message::ApplyDraft);
+        let p = params(&app, kmeans);
+        assert_eq!((p.k, p.n_init, p.max_iter, p.seed), (3, 10, 300, 7));
+        let _ = views::view(&app);
+        // « Choisir les colonnes » : une étiquette, puis aucune
+        let select = app.graph.add(BlockType::SelectFeatures, iced::Point::ORIGIN);
+        send(&mut app, Message::Select(Some(select)));
+        send(&mut app, Message::DraftLabel(Some("espece".into())));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(params(&app, select).target, "espece");
+        let _ = views::view(&app);
+        send(&mut app, Message::DraftLabel(None));
+        send(&mut app, Message::ApplyDraft);
+        assert_eq!(params(&app, select).target, "");
+    }
+
+    #[test]
+    fn the_guide_finds_groups_and_the_results_page_shows_them() {
+        let mut app = App::init();
+        send(&mut app, Message::FileDropped(flowers("forge_main_groups.csv")));
+        assert!(app.guiding());
+        // sans colonne cliquée : toutes les colonnes, pas d'étiquette
+        assert_eq!(app.guide_groups().unwrap().unwrap().label, None);
+        send(&mut app, Message::SetTarget("espece".into()));
+        let groups = app.guide_groups().unwrap().unwrap();
+        assert_eq!(groups.label.as_deref(), Some("espece"));
+        assert!(groups.steps().iter().any(|s| s.contains("Écarter « espece »")));
+        let _ = views::view(&app);
+        send(&mut app, Message::BuildGroups(false));
+        assert!(app.page == Page::Editeur && app.issues().is_empty(), "{:?}", app.issues());
+        let kmeans = app.graph.first(|k| k == BlockType::KMeans).unwrap();
+        assert_eq!(app.graph.cluster_label(kmeans), Ok(Some(("espece".into(), app.graph.first(|k| k == BlockType::SelectFeatures).unwrap()))));
+        let _ = views::view(&app);
+        launch_sync(&mut app);
+        let (id, c) = app.clusters_out().unwrap();
+        assert_eq!((id, c.k()), (kmeans, guide::START_K));
+        assert!(matches!(c.labels, Some(Ok(_))) && c.curve.is_ok());
+        // la page Résultats, le nuage sur d'autres colonnes, le rapport et le journal
+        send(&mut app, Message::Nav(Page::Resultats));
+        let _ = views::view(&app);
+        send(&mut app, Message::ClusterAxisX("largeur".into()));
+        assert_eq!(app.cluster_axes.0, 1);
+        let _ = views::view(&app);
+        let report = app.report_markdown().unwrap();
+        assert!(report.contains("## Regroupement (k-moyennes)") && report.contains("| 3 (retenu) |"), "{report}");
+        assert!(app.journal.iter().any(|l| l.label == BlockType::KMeans.title() && l.status == "terminé"));
+        assert!(!app.is_running() && app.node_run(kmeans) == NodeRun::Done);
+    }
+
+    #[test]
+    fn kmeans_progress_shows_restarts_then_the_curve() {
+        let mut app = App::init();
+        let kmeans = app.graph.add(BlockType::KMeans, iced::Point::ORIGIN);
+        app.controls = Some(Arc::default());
+        send(&mut app, Message::Run(RunEvent::Started(kmeans)));
+        send(&mut app, Message::Run(RunEvent::Progress { node: kmeans, done: 3, total: 10 }));
+        let line = |app: &App| app.journal.last().unwrap().status.clone();
+        assert_eq!(line(&app), "essai 4 / 10");
+        let _ = views::view(&app);
+        send(&mut app, Message::Run(RunEvent::Finished(kmeans)));
+        send(&mut app, Message::Run(RunEvent::Curve { node: kmeans, done: 0, total: 99 }));
+        assert_eq!((line(&app), app.node_runs[&kmeans]), ("courbe des k : 1 / 99".to_string(), NodeRun::Running));
+        assert_eq!(app.curve_progress[&kmeans], (0, 99));
+        let _ = views::view(&app);
+        send(&mut app, Message::Run(RunEvent::Finished(kmeans)));
+        assert_eq!(line(&app), "terminé");
     }
 }

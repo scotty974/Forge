@@ -1,6 +1,6 @@
 use crate::{
     parallel::Parallelism,
-    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, cluster::{Clusterer, kmeans::KMeans}, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
+    classification::{knn::KNearestNeighbors, regression_logistic::LogisticRegression}, cluster::kmeans::KMeans, error::error::{ForgeError, LabelProblem}, input_treat::{dataset::TextColumn, loader::load_csv}, linear::{multiple_linear::MultipleLinearRegression, simple_linear::LinearRegression}, metrics::classification::labels::class_label, model::{
         callback::{Control, EpochInfo},
         evaluate::{evaluate_clusters, evaluate_with_names},
         model::{Model, Task},
@@ -31,6 +31,12 @@ pub enum BlockKind {
     },
     SplitTarget {
         target: String,
+    },
+    // Dataset -> x, sans cible : toutes les colonnes numériques, sauf `label` (une étiquette
+    // connue, texte ou nombre, qui ne doit pas entrer dans un regroupement). Pour KMeans,
+    // qui n'a rien à prédire. Le fichier doit contenir `label`.
+    SelectFeatures {
+        label: Option<String>,
     },
     TrainTestSplit {
         test_size: f32,
@@ -122,6 +128,9 @@ pub enum BlockEvent {
     ///   meilleur candidat déjà évalué (voir `SearchEvent::Training`).
     /// - CrossValidate : un événement avant chaque pli, aucun après le dernier.
     ///   `Control::Stop` garde les plis terminés (voir `cross_validate_detailed`).
+    /// - KMeans : un événement avant chaque essai (départ k-means++), aucun après le
+    ///   dernier. `Control::Stop` garde le meilleur des essais terminés (au moins un, sinon
+    ///   `Cancelled` ; voir `KMeans::fit_with_progress`).
     Progress { done: usize, total: usize },
 }
 
@@ -137,6 +146,7 @@ impl BlockKind {
             BlockKind::Impute { .. } => "Imputer",
             BlockKind::OneHotEncode { .. } => "OneHotEncoder",
             BlockKind::SplitTarget { .. } => "SplitTarget",
+            BlockKind::SelectFeatures { .. } => "SelectFeatures",
             BlockKind::TrainTestSplit { .. } => "TrainTestSplit",
             BlockKind::StandardScale => "Scaler",
             BlockKind::SimpleLinearRegression => "LinearRegression",
@@ -169,7 +179,7 @@ impl BlockKind {
                 },
             ],
             BlockKind::LoadCsv { .. } => vec![],
-            BlockKind::SplitTarget { .. } | BlockKind::OneHotEncode { .. } => vec![Port {
+            BlockKind::SplitTarget { .. } | BlockKind::OneHotEncode { .. } | BlockKind::SelectFeatures { .. } => vec![Port {
                 name: DATASET,
                 value_type: ValueType::Dataset,
             }],
@@ -268,7 +278,7 @@ impl BlockKind {
                     value_type: ValueType::Target,
                 },
             ],
-            BlockKind::StandardScale | BlockKind::Impute { .. } => vec![Port {
+            BlockKind::StandardScale | BlockKind::Impute { .. } | BlockKind::SelectFeatures { .. } => vec![Port {
                 name: X,
                 value_type: ValueType::Features,
             }],
@@ -357,6 +367,11 @@ impl BlockKind {
                     (X, Value::Features(x)),
                     (Y, Value::target(y, names)),
                 ]))
+            }
+
+            BlockKind::SelectFeatures { label } => {
+                let dataset = input(inputs, DATASET)?.as_dataset()?;
+                Ok(HashMap::from([(X, Value::Features(features_without(dataset, label.as_deref())?))]))
             }
 
             BlockKind::TrainTestSplit { test_size, seed } => {
@@ -527,7 +542,8 @@ impl BlockKind {
             BlockKind::KMeans { k, max_iter, n_init, seed } => {
                 let x = input(inputs, X)?.as_features()?;
                 let mut model = KMeans::new(*k).with_max_iter(*max_iter).with_n_init(*n_init).with_seed(*seed).with_parallelism(parallelism);
-                model.fit(x)?;
+                // un événement avant chaque essai ; `Control::Stop` garde le meilleur essai fini
+                model.fit_with_progress(x, &mut |done, total| on_event(BlockEvent::Progress { done, total }))?;
                 Ok(HashMap::from([(CLUSTERER, Value::Clusterer(Box::new(model)))]))
             }
 
@@ -566,6 +582,22 @@ fn input<'a>(
             context: "BlockKind::run",
             port: name.to_string(),
         })
+}
+
+// Les colonnes numériques d'un dataset, sauf `label` s'il y en a un (il doit exister, en
+// texte ou en nombre)
+fn features_without(dataset: &crate::input_treat::dataset::Dataset, label: Option<&str>) -> Result<Vec<Vec<f32>>, ForgeError> {
+    const CONTEXT: &str = "BlockKind::select_features";
+    let skip = match label {
+        Some(name) if dataset.text_column(name).is_ok() => None,
+        Some(name) => Some(dataset.column_index(name)?),
+        None => None,
+    };
+    let keep: Vec<usize> = (0..dataset.n_cols()).filter(|&j| Some(j) != skip).collect();
+    if keep.is_empty() {
+        return Err(ForgeError::EmptyData { context: CONTEXT });
+    }
+    Ok(dataset.rows().iter().map(|r| keep.iter().map(|&j| r[j]).collect()).collect())
 }
 
 // La cible d'un modèle. Une cible texte n'a que des numéros de classe, sans ordre ni
@@ -620,6 +652,7 @@ fn prepared(steps: &[PrepStep], model: Box<dyn Model>) -> Result<Box<dyn Model>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::Clusterer;
     use crate::input_treat::dataset::{Dataset, TextColumn};
     use crate::input_treat::loader::parse_csv;
     use crate::model::evaluate::{ClusteringReport, EvaluationReport};
@@ -2273,6 +2306,61 @@ mod tests {
         let xs = Value::Features(xs());
         let to_report = run(&BlockKind::ClusterReport, &HashMap::from([(CLUSTERER, &linear), (X, &xs)]));
         assert!(matches!(to_report, Err(ForgeError::TypeMissMatch { .. })));
+    }
+
+    #[test]
+    fn kmeans_block_tells_each_restart_keeps_the_best_on_stop_and_gives_its_centres() {
+        let kmeans = BlockKind::KMeans { k: 2, max_iter: 100, n_init: 4, seed: 1 };
+        let x = Value::Features(two_groups());
+        let mut events = Vec::new();
+        let out = kmeans
+            .run_with_events(&HashMap::from([(X, &x)]), &mut |e| {
+                if let BlockEvent::Progress { done, total } = e {
+                    events.push((done, total));
+                }
+                Control::Continue
+            })
+            .unwrap();
+        assert_eq!(events, [(0, 4), (1, 4), (2, 4), (3, 4)]);
+        // les centres se lisent sur la valeur, pour les marquer sur un graphique
+        let centres = out[CLUSTERER].as_clusterer().unwrap().centers().to_vec();
+        let mut firsts: Vec<f32> = centres.iter().map(|c| c[0]).collect();
+        firsts.sort_by(f32::total_cmp);
+        assert!((firsts[0] - 0.75).abs() < 1e-4 && (firsts[1] - 10.75).abs() < 1e-4, "{centres:?}");
+        // arrêté au 3e essai : le meilleur des deux premiers, comme avec n_init = 2
+        let stopped = kmeans
+            .run_with_events(&HashMap::from([(X, &x)]), &mut |e| match e {
+                BlockEvent::Progress { done: 2, .. } => Control::Stop,
+                _ => Control::Continue,
+            })
+            .unwrap();
+        let two = run(&BlockKind::KMeans { k: 2, max_iter: 100, n_init: 2, seed: 1 }, &HashMap::from([(X, &x)])).unwrap();
+        assert_eq!(stopped[CLUSTERER].as_clusterer().unwrap().centers(), two[CLUSTERER].as_clusterer().unwrap().centers());
+        let none = kmeans.run_with_events(&HashMap::from([(X, &x)]), &mut |_| Control::Stop);
+        assert!(matches!(none, Err(ForgeError::Cancelled { context: "KMeans::fit" })));
+    }
+
+    #[test]
+    fn select_features_drops_only_the_label() {
+        let ds = Dataset::with_text_columns(
+            vec!["a".into(), "b".into(), "espece".into()],
+            vec![vec![1.0, 2.0, 0.0], vec![3.0, 4.0, 1.0]],
+            vec![TextColumn::new("nom".into(), vec!["x".into(), "y".into()])],
+        )
+        .unwrap();
+        let data = Value::Dataset(ds);
+        let x = |label: Option<&str>| {
+            run(&BlockKind::SelectFeatures { label: label.map(str::to_string) }, &HashMap::from([(DATASET, &data)])).map(|out| out[X].as_features().unwrap().to_vec())
+        };
+        assert_eq!(x(None).unwrap(), [vec![1.0, 2.0, 0.0], vec![3.0, 4.0, 1.0]]);
+        assert_eq!(x(Some("espece")).unwrap(), [vec![1.0, 2.0], vec![3.0, 4.0]]);
+        // une étiquette texte n'est de toute façon pas dans les nombres
+        assert_eq!(x(Some("nom")).unwrap(), x(None).unwrap());
+        assert!(matches!(x(Some("absente")), Err(ForgeError::UnknowColumn { .. })));
+        let one = Value::Dataset(Dataset::new(vec!["espece".into()], vec![vec![1.0]]).unwrap());
+        let r = run(&BlockKind::SelectFeatures { label: Some("espece".into()) }, &HashMap::from([(DATASET, &one)]));
+        assert!(matches!(r, Err(ForgeError::EmptyData { .. })));
+        assert_eq!(BlockKind::SelectFeatures { label: None }.outputs().iter().map(|p| p.name).collect::<Vec<_>>(), [X]);
     }
 
     #[test]

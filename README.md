@@ -98,16 +98,19 @@ blocks. The app compiles it 1:1 into an engine `Pipeline` and runs it on a backg
 |---|---|---|
 | **Charger CSV** | Data | → `dataset` |
 | **Choisir la cible** | Data | `dataset` → `x`, `y` |
+| **Choisir les colonnes** | Data | `dataset` → `x` (no target, for k-means; an optional known label is left out of `x`) |
 | **Séparer** (train / test split) | Preparation | `x`, `y` → `x_train`, `x_test`, `y_train`, `y_test` |
 | **Normaliser** (standard scaler) | Preparation | `x_train`, `x_test` → scaled `x_train`, `x_test` |
 | **Régression simple** | Model | `x`, `y` → `model` |
-| **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping) |
-| **Régression logistique** | Model | `x`, `y` → `model` (category target; learning rate, epochs, optional early stopping) |
+| **Régression multiple** | Model | `x`, `y` → `model` (learning rate, epochs, optional early stopping, penalty) |
+| **Régression logistique** | Model | `x`, `y` → `model` (category target; learning rate, epochs, optional early stopping, penalty) |
 | **Plus proches voisins** | Model | `x`, `y` → `model` (category target; number of neighbours *k*) |
 | **Arbre numérique** / **Arbre de catégories** (decision tree) | Model | `x`, `y` → `model` (a number / a category target; maximum depth or no limit, minimum rows to split) |
+| **K-moyennes** (k-means) | Model | `x` → `clusterer` (number of groups *k*, restarts, iterations, seed) |
 | **Optimiser les paramètres** (grid search) | Model | `x`, `y` → `model`, `search` (model to tune, values to try, folds, split, metric) |
 | **Validation croisée** (cross-validation) | Result | `x`, `y` → `validation` (one model with fixed settings, scored fold by fold; no model output) |
 | **Évaluer** | Result | `model`, `x`, `y` → `report` |
+| **Bilan des groupes** | Result | `clusterer`, `x` → cluster report (inertia, silhouette, sizes) |
 
 A category target is a 0/1 column, a text column, or a column of whole numbers, with up to 100
 different values.
@@ -115,6 +118,35 @@ different values.
 Ports are read straight from the engine, so the GUI and the library can't drift apart. Wires are
 colour-coded by type. While you drag a link, inputs of the wrong type are greyed out, and links
 that would create a cycle are refused.
+
+### Penalties
+
+**Régression multiple** and **Régression logistique** have a **Pénalité** setting: *Aucune*, *L1*
+(Lasso), *L2* (Ridge) or *Elastic Net*, with its strength alpha (above 0) and, for Elastic Net only,
+the L1 share between 0 and 1. **Ridge** stays an L2 penalty. The results page, the **Essais** page,
+the report and the guide say which penalty a model used. In **Optimiser les paramètres**, the alpha
+list and the *Parts L1* list tune the penalty too: 0 is L2, 1 is L1, a value in between is Elastic Net,
+and an empty list leaves the L1 share out of the search.
+
+### Find groups with k-means
+
+With nothing to predict, the guide on **Données** offers *Chercher des groupes*: it builds
+**Charger CSV → Choisir les colonnes → Normaliser → K-moyennes → Bilan des groupes**. A known label,
+such as a species name, is left out of training; the results then compare it to the groups.
+
+- **Résultats** shows the inertia, the silhouette and the size of each group, and a curve of the
+  inertia and the silhouette for k = 2 to 10 (up to 20 when you ask for more groups, fewer when the data
+  has fewer distinct rows), computed in parallel with the same restarts and seed. Your k is highlighted;
+  nothing is chosen for you.
+- A scatter plot colours each row by its group and marks the centres. Pick the two columns on its axes;
+  values are shown in the original units, even after **Normaliser**.
+- With a label, a table counts the rows of each label in each group. It needs every row, so it is not
+  shown after **Séparer**.
+- Progress, pause, stop and cancel work on the restarts and on the curve. Stopping during training
+  keeps the best restart already finished; stopping during the curve keeps the model without it.
+- **Exporter le modèle** writes a version 3 file that `forge run` and `forge serve` use too.
+- k-means has no column to predict, so **Optimiser les paramètres** and **Validation croisée** don't
+  offer it.
 
 ### Compare models
 
@@ -198,7 +230,9 @@ target/release/forge run prix.forge --threads 4   # at most 4 threads (default: 
   [load it back to predict](#save-a-model-and-load-it-back).
 - The model is replaced in one step once training has succeeded. If anything fails, the previous file
   is left as it was.
-- A pipeline with an unknown block, a missing link or no target is refused, never partly trained.
+- A pipeline with an unknown block, a missing link or no target is refused, never partly trained. A
+  k-means pipeline needs no target: it prints the number of groups, the inertia, the silhouette, the
+  sizes, the curve of k and, with a label, how well the groups match it.
 - With several model blocks, each one gets its own file, with the block's name added to it.
 - Scores go to standard output, progress and errors to standard error. Exit code: `0` success,
   `1` failure, `2` wrong command.
@@ -222,15 +256,27 @@ curl http://127.0.0.1:8080/predict -d '{"surface_m2": 70, "chambres": 3, "distan
 | Route | Answer |
 |---|---|
 | `POST /predict` | `prediction` for one row, plus `probability` (of class 1) for a 0/1 classifier. With more classes, or a text target: the class (its name for a text target) and `probabilities`, one per class. For k-means: the cluster number and `distances`, from the row to each centre |
+| `POST /cluster` | k-means models only: several rows, as a JSON list or `{"rows": [...]}` (at most 10,000), give `clusters`, one number per row, and `distances`, one list per row |
 | `GET /model` | the model, its `task` (`regression`, `classification` or `clustering`), its target and the columns to send, with the known values of text columns, the `classes` when there are more than two or they have names, and `k` for k-means |
 | `GET /health` | `{"status":"ok"}` while the server runs |
 
 - Send the columns of the original CSV: encoding, filling and scaling are applied by the server. Extra
   columns are ignored. `null` is an empty cell, accepted for a number only if the pipeline fills them.
 - Errors are JSON too, `{"error": "missing column « etage »"}`: `400` for invalid JSON, `422` for a row
-  that can't be used.
+  that can't be used. On `/cluster` the error names the row, `"row 3 : missing column « largeur »"`, and
+  too many rows give `413`.
 - A text value never seen in training counts as empty, and the answer says so in `warnings`.
 - The model is read once: restart the server after training a new one.
+
+For a k-means model:
+
+```bash
+target/release/forge serve fleurs.modele.json      # from: forge run fleurs.forge
+
+curl http://127.0.0.1:8080/cluster -d '[{"longueur": 1.2, "largeur": 0.9},
+  {"longueur": 6.1, "largeur": 2.2}]'
+# {"clusters":[0,2],"distances":[[0.3,…],[…]]}
+```
 
 > [!WARNING]
 > By default only this computer can reach the server. `--host 0.0.0.0` opens it to the network, with no
@@ -567,7 +613,7 @@ kind of its own: `fit` takes only the rows, and `predict` returns the cluster of
 `evaluate`: the types don't allow it.
 
 ```rust
-use ml::{cluster::{Clusterer, kmeans::{KMeans, elbow}}, model::evaluate::evaluate_clusters};
+use ml::{cluster::{Clusterer, kmeans::{KMeans, elbow, elbow_curve}}, model::{callback::Control, evaluate::evaluate_clusters}};
 
 let mut model = KMeans::new(3).with_seed(42);         // 10 restarts, 300 iterations at most
 model.fit(&x)?;
@@ -579,6 +625,14 @@ println!("{:?} · inertia {}", model.centers(), model.inertia());
 let report = evaluate_clusters(&model, &x)?;          // ClusteringReport
 println!("inertia {:.1} · silhouette {:?} · sizes {:?}", report.inertia, report.silhouette, report.sizes);
 let curve = elbow(&KMeans::new(1).with_seed(42), &x, &[1, 2, 3, 4, 5, 6])?;  // pick k where it flattens
+
+// inertia and silhouette per k, from the same fits, with progress (Control::Stop: Cancelled)
+let points = elbow_curve(&KMeans::new(1).with_seed(42), &x, &[2, 3, 4, 5], &mut |done, total| {
+    println!("{done}/{total}");
+    Control::Continue
+})?;                                                  // [ElbowPoint { k, inertia, silhouette }, …]
+// one call before each restart; Stop keeps the best finished restart
+model.fit_with_progress(&x, &mut |done, total| Control::Continue)?;
 ```
 
 - It starts with k-means++ and refines with Lloyd's algorithm, like scikit-learn's
@@ -596,13 +650,19 @@ let curve = elbow(&KMeans::new(1).with_seed(42), &x, &[1, 2, 3, 4, 5, 6])?;  // 
   (`SILHOUETTE_MAX_ROWS`) drawn with a fixed seed; `metrics::clustering::silhouette` is always exact.
   It is `None` with one cluster, or one row per cluster.
 - `elbow` checks every `k` before fitting any: an impossible one is an error that gives it.
-- In a pipeline, the `KMeans` block takes only `x` and gives a `clusterer`, and `ClusterReport`
+  `elbow_curve` does the same, and adds the silhouette of each `k`'s model, computed like
+  `evaluate_clusters` (same 2,000-row sample for every `k`); its inertias are exactly `elbow`'s.
+- A pause (`Parallelism::with_pause`) holds every restart at its next Lloyd iteration, and a cancel
+  (`with_cancel`) stops them there; neither changes the result of a run that goes to the end.
+- In a pipeline, the `KMeans` block takes only `x` and gives a `clusterer` (with a `Progress` event
+  before each restart), `SelectFeatures` gives the `x` of a dataset with no target (every numeric
+  column, except an optional known label to leave out), and `ClusterReport`
   (`clusterer` and `x`) gives a `ClusteringReport`. These have their own port types: linking k-means
   to `Evaluate`, or a supervised model to `ClusterReport`, is refused when the graph is built.
 - Saved k-means models hold the centres and the preprocessing, in a version 3 file that older
   versions of Forge refuse: `ModelFile::new_clusterer` writes one, `build_clusterer` reads it back
   (`build` is for models that predict a target, `build_estimator` accepts both). `forge serve`
-  answers with the cluster and the distances.
+  answers with the cluster and the distances on `/predict`, and for several rows at once on `/cluster`.
 
 ### Save a model and load it back
 
@@ -674,9 +734,14 @@ At most as many folds are copied at once as there are threads.
   events; other running jobs are then told to stop.
 - `Parallelism::with_pause(check)` pauses running trainings: while `check()` is true, each one waits
   at its next epoch and no new one starts. Forge Lab's **Pause** uses it, so paused trainings leave
-  the CPU idle. Models without epochs (k-nearest neighbours, trees) and k-means restarts finish the
-  training they are in (`KMeans` ignores the pause). A paused run keeps its threads: another run with
-  the same setting waits until the pause ends.
+  the CPU idle. k-means restarts wait at their next Lloyd iteration. Models without epochs
+  (k-nearest neighbours, trees) finish the training they are in. A paused run keeps its threads:
+  another run with the same setting waits until the pause ends.
+- `Parallelism::with_cancel(check)` cancels: once `check()` is true, running trainings stop at their
+  next epoch (Lloyd iteration for k-means), including the one the others wait for, none starts, and
+  `cross_validate`, `GridSearch`, `KMeans::fit` and `elbow` return `ForgeError::Cancelled` with no
+  result. A `Control::Stop` from a callback, by contrast, keeps what is finished. Forge Lab's
+  **Annuler** uses it.
 
 To time it on your machine: `cargo run --release --example bench_parallel` (1 thread, all cores but
 one, all cores; system allocator). `--example bench_parallel_memory` runs the same jobs with the
@@ -859,7 +924,7 @@ narrow window instead of the usual 1440 × 900. A narrow window makes the result
 - [x] Multi-class classification in Forge Lab
 - [x] Regularization (Ridge / Lasso / Elastic Net) in the library and the HTTP server
 - [x] k-Means clustering in the library and the HTTP server
-- [ ] Penalties and k-means in Forge Lab
+- [x] Penalties and k-means in Forge Lab, `forge run` and `forge serve` (`/cluster`)
 - [x] Decision trees
 - [x] Parallel training with `rayon` (whole jobs: folds, candidates, k-means restarts, curves)
 

@@ -6,6 +6,9 @@
 //! - `POST /predict` : une ligne `{"surface": 70, "ville": "Lyon"}`, avec les colonnes du
 //!   fichier d'origine. Un regroupement (k-means) répond par le numéro du groupe et la
 //!   distance de la ligne à chaque centre.
+//! - `POST /cluster`, pour un regroupement seulement : plusieurs lignes d'un coup, en liste
+//!   `[{…}, {…}]` ou `{"rows": [{…}, {…}]}` ; la réponse donne le groupe de chacune
+//!   (`clusters`) et ses distances aux centres (`distances`), dans l'ordre envoyé.
 //!
 //! Les réponses sont en JSON, erreurs comprises : `{"error": "…"}`. Elles sont en anglais,
 //! comme celles du moteur : elles s'adressent à un programme.
@@ -71,6 +74,19 @@ fn as_object<S: Serializer>(pairs: &Option<Vec<(String, f32)>>, s: S) -> Result<
     s.collect_map(pairs.iter().flatten().map(|(name, p)| (name, p)))
 }
 
+/// Réponse de `POST /cluster` : une entrée par ligne envoyée, dans l'ordre.
+#[derive(Debug, Serialize)]
+struct Clusters {
+    clusters: Vec<usize>,
+    /// `distances[i][j]` : de la ligne `i` au centre du groupe `j`.
+    distances: Vec<Vec<f32>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+/// Au plus autant de lignes par requête `POST /cluster`.
+pub const MAX_CLUSTER_ROWS: usize = 10_000;
+
 /// Une réponse HTTP : le code et le corps JSON.
 type Answer = (StatusCode, String);
 
@@ -95,6 +111,66 @@ impl Served {
         }
     }
 
+    /// Un regroupement (k-means) : il répond aussi à `POST /cluster`.
+    pub fn is_clusterer(&self) -> bool {
+        matches!(self.model, LoadedEstimator::Clusterer(_))
+    }
+
+    /// Réponse à `POST /cluster` : le groupe et les distances de chaque ligne envoyée.
+    pub fn answer_rows(&self, body: &[u8]) -> Answer {
+        match self.cluster(body) {
+            Ok(c) => match serde_json::to_string(&c) {
+                Ok(json) => (StatusCode::OK, json),
+                Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+            Err(refused) => refused,
+        }
+    }
+
+    fn cluster(&self, body: &[u8]) -> Result<Clusters, Answer> {
+        let LoadedEstimator::Clusterer(c) = &self.model else {
+            return Err(refuse(StatusCode::CONFLICT, "this model predicts a target : use POST /predict"));
+        };
+        let sent: Value = serde_json::from_slice(body).map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("invalid JSON : {e}")))?;
+        let shape = "expected a list of rows [{…}, {…}] or {\"rows\": [{…}, {…}]}, each row an object : column name → value";
+        let list = match sent {
+            Value::Array(list) => list,
+            Value::Object(mut o) if o.len() == 1 && o.contains_key("rows") => match o.remove("rows") {
+                Some(Value::Array(list)) => list,
+                _ => return Err(refuse(StatusCode::BAD_REQUEST, shape)),
+            },
+            _ => return Err(refuse(StatusCode::BAD_REQUEST, shape)),
+        };
+        if list.is_empty() {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "no row sent"));
+        }
+        if list.len() > MAX_CLUSTER_ROWS {
+            return Err(refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("{} rows sent : at most {MAX_CLUSTER_ROWS} per request", list.len()),
+            ));
+        }
+        let (mut rows, mut warnings) = (Vec::with_capacity(list.len()), Vec::new());
+        for (i, sent) in list.into_iter().enumerate() {
+            let prefix = |(status, body): Answer| {
+                // « row 3 : missing column « x » » : la ligne fautive, comptée à partir de 0
+                let message = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(body);
+                refuse(status, format!("row {i} : {message}"))
+            };
+            let Value::Object(sent) = sent else {
+                return Err(refuse(StatusCode::BAD_REQUEST, format!("row {i} : expected one JSON object : column name → value")));
+            };
+            let (row, row_warnings) = self.read_row(sent).map_err(prefix)?;
+            rows.push(row);
+            warnings.extend(row_warnings.into_iter().map(|w| format!("row {i} : {w}")));
+        }
+        let (clusters, distances) = c.assign(&rows).map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(i) = distances.iter().position(|d| !d.iter().all(|v| v.is_finite())) {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("row {i} : the distances are not finite numbers : check the values sent")));
+        }
+        Ok(Clusters { clusters, distances, warnings })
+    }
+
     /// Réponse à `POST /predict`.
     pub fn answer(&self, body: &[u8]) -> Answer {
         match self.predict(body) {
@@ -111,34 +187,8 @@ impl Served {
         let Value::Object(sent) = sent else {
             return Err(refuse(StatusCode::BAD_REQUEST, "expected one JSON object : column name → value"));
         };
+        let (row, warnings) = self.read_row(sent)?;
         let unusable = |message: String| refuse(StatusCode::UNPROCESSABLE_ENTITY, message);
-
-        // les mêmes textes que dans un CSV : c'est ce que `ModelFile::row` relit
-        let wanted: HashSet<&str> = self.columns().map(|(name, _)| name).collect();
-        let mut record = HashMap::new();
-        for (name, value) in sent {
-            // une colonne de plus (la cible, un identifiant) ne gêne pas
-            if !wanted.contains(name.as_str()) {
-                continue;
-            }
-            let text = match value {
-                Value::String(s) => s,
-                Value::Number(n) => n.to_string(),
-                Value::Null => String::new(),
-                Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
-                    return Err(unusable(format!("column « {name} » : expected a number or a text")));
-                }
-            };
-            record.insert(name, text);
-        }
-
-        let row = self.file.row(&record).map_err(|e| {
-            unusable(match e {
-                ForgeError::UnknowColumn { name, .. } => format!("missing column « {name} »"),
-                ForgeError::InvalidConfig { reason, .. } => reason,
-                e => e.to_string(),
-            })
-        })?;
         let rows = [row];
         let failed = |e: ForgeError| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         let (mut probability, mut probabilities, mut distances) = (None, None, None);
@@ -172,7 +222,39 @@ impl Served {
                 }
             }
         };
+        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, probabilities, distances, warnings })
+    }
 
+    /// Une ligne envoyée, prête pour le modèle (préparation comprise), et ses avertissements.
+    fn read_row(&self, sent: serde_json::Map<String, Value>) -> Result<(Vec<f32>, Vec<String>), Answer> {
+        let unusable = |message: String| refuse(StatusCode::UNPROCESSABLE_ENTITY, message);
+
+        // les mêmes textes que dans un CSV : c'est ce que `ModelFile::row` relit
+        let wanted: HashSet<&str> = self.columns().map(|(name, _)| name).collect();
+        let mut record = HashMap::new();
+        for (name, value) in sent {
+            // une colonne de plus (la cible, un identifiant) ne gêne pas
+            if !wanted.contains(name.as_str()) {
+                continue;
+            }
+            let text = match value {
+                Value::String(s) => s,
+                Value::Number(n) => n.to_string(),
+                Value::Null => String::new(),
+                Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+                    return Err(unusable(format!("column « {name} » : expected a number or a text")));
+                }
+            };
+            record.insert(name, text);
+        }
+
+        let row = self.file.row(&record).map_err(|e| {
+            unusable(match e {
+                ForgeError::UnknowColumn { name, .. } => format!("missing column « {name} »"),
+                ForgeError::InvalidConfig { reason, .. } => reason,
+                e => e.to_string(),
+            })
+        })?;
         // une catégorie inconnue compte comme une case vide : la prédiction reste possible,
         // mais une faute de frappe ne doit pas passer inaperçue
         let warnings = self
@@ -185,7 +267,7 @@ impl Served {
                 unknown.then(|| format!("column « {} » : « {value} » was never seen in training, treated as empty", c.name))
             })
             .collect();
-        Ok(Prediction { target: self.file.target.as_deref(), prediction, probability, probabilities, distances, warnings })
+        Ok((row, warnings))
     }
 
     // les classes d'un modèle qui prédit une cible ; aucune pour un regroupement
@@ -259,6 +341,16 @@ async fn model(State(served): State<Arc<Served>>) -> Response {
     reply((StatusCode::OK, served.describe().to_string()))
 }
 
+async fn cluster(State(served): State<Arc<Served>>, body: Result<Bytes, BytesRejection>) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(e) => return reply(refuse(e.status(), e.body_text())),
+    };
+    // beaucoup de lignes : le calcul ne doit pas bloquer les autres requêtes
+    let answer = tokio::task::spawn_blocking(move || served.answer_rows(&body)).await;
+    reply(answer.unwrap_or_else(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "the clustering failed")))
+}
+
 async fn predict(State(served): State<Arc<Served>>, body: Result<Bytes, BytesRejection>) -> Response {
     let body = match body {
         Ok(body) => body,
@@ -270,10 +362,18 @@ async fn predict(State(served): State<Arc<Served>>, body: Result<Bytes, BytesRej
 }
 
 fn router(served: Served) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/model", get(model))
-        .route("/predict", post(predict))
+    let routes = Router::new().route("/health", get(health)).route("/model", get(model)).route("/predict", post(predict));
+    // `/cluster` n'existe que pour un regroupement : les autres modèles gardent leurs routes
+    if served.is_clusterer() {
+        return routes
+            .route("/cluster", post(cluster))
+            .fallback(async || reply(refuse(StatusCode::NOT_FOUND, "unknown path : use /health, /model, /predict or /cluster")))
+            .method_not_allowed_fallback(async || {
+                reply(refuse(StatusCode::METHOD_NOT_ALLOWED, "use GET for /health and /model, POST for /predict and /cluster"))
+            })
+            .with_state(Arc::new(served));
+    }
+    routes
         .fallback(async || reply(refuse(StatusCode::NOT_FOUND, "unknown path : use /health, /model or /predict")))
         .method_not_allowed_fallback(async || {
             reply(refuse(StatusCode::METHOD_NOT_ALLOWED, "use GET for /health and /model, POST for /predict"))
@@ -501,6 +601,83 @@ mod tests {
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         assert!(head.to_lowercase().contains("content-type: application/json"), "{head}");
         (head[9..12].parse().unwrap(), serde_json::from_str(body).unwrap())
+    }
+
+    /// Un regroupement à deux groupes, après une normalisation : x et y en entrée.
+    fn two_groups() -> Served {
+        served(json!({
+            "format": "forge/model", "version": 3, "features": ["x", "y"],
+            "prep": [{ "step": "scale", "mean": [1.0, 2.0], "std": [2.0, 2.0] }],
+            "model": { "type": "k_means", "centers": [[0.0, 0.0], [1.5, 2.0]] }
+        }))
+    }
+
+    fn ask_rows(s: &Served, body: &str) -> (u16, Value) {
+        let (status, json) = s.answer_rows(body.as_bytes());
+        (status.as_u16(), serde_json::from_str(&json).unwrap())
+    }
+
+    #[test]
+    fn cluster_takes_several_rows_in_order_and_gives_groups_and_distances() {
+        let s = two_groups();
+        assert!(s.is_clusterer());
+        // (1, 2) devient (0, 0) ; (4, 6) devient (1,5 ; 2) : la préparation est appliquée
+        let (status, answer) = ask_rows(&s, r#"[{"x": 4, "y": 6}, {"x": 1, "y": 2, "espece": "lys"}, {"x": "1", "y": 2}]"#);
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["clusters"], json!([1, 0, 0]));
+        assert_eq!(answer["distances"], json!([[2.5, 0.0], [0.0, 2.5], [0.0, 2.5]]));
+        assert!(answer.get("warnings").is_none());
+        // la même chose sous « rows », et une ligne seule comme /predict
+        assert_eq!(ask_rows(&s, r#"{"rows": [{"x": 4, "y": 6}, {"x": 1, "y": 2}]}"#).1["clusters"], json!([1, 0]));
+        assert_eq!(ask(&s, r#"{"x": 4, "y": 6}"#).1["prediction"], 1);
+    }
+
+    #[test]
+    fn cluster_names_the_row_that_cannot_be_read() {
+        let s = two_groups();
+        for (body, status, says) in [
+            ("[", 400, "invalid JSON"),
+            (r#"{"x": 1, "y": 2}"#, 400, "expected a list of rows"),
+            (r#"{"rows": 3}"#, 400, "expected a list of rows"),
+            ("[]", 422, "no row sent"),
+            (r#"[{"x": 1, "y": 2}, 5]"#, 400, "row 1 : expected one JSON object"),
+            (r#"[{"x": 1, "y": 2}, {"x": 1}]"#, 422, "row 1 : missing column « y »"),
+            (r#"[{"x": "grand", "y": 2}]"#, 422, "row 0 : column « x » : « grand » is not a number"),
+            (r#"[{"x": 1, "y": [2]}]"#, 422, "row 0 : column « y » : expected a number or a text"),
+        ] {
+            let (got, answer) = ask_rows(&s, body);
+            let error = answer["error"].as_str().unwrap_or_default();
+            assert!(got == status && error.contains(says), "{body} : {got} {answer}");
+        }
+        let many = format!("[{}]", vec![r#"{"x": 1, "y": 2}"#; MAX_CLUSTER_ROWS + 1].join(","));
+        assert_eq!(ask_rows(&s, &many).0, 413);
+        // un modèle qui prédit une cible n'a pas de groupes
+        let house = house(json!([]));
+        assert!(!house.is_clusterer());
+        let (status, answer) = ask_rows(&house, r#"[{"surface": 70, "ville": "Paris"}]"#);
+        assert_eq!((status, answer["error"].as_str().unwrap().contains("/predict")), (409, true));
+    }
+
+    #[test]
+    fn the_cluster_route_exists_only_for_a_clustering_model() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || serve(two_groups(), ([127, 0, 0, 1], 0).into(), move |a| tx.send(a).unwrap()).unwrap());
+        let address = rx.recv().unwrap();
+        let (status, answer) = http(address, "POST", "/cluster", r#"[{"x": 4, "y": 6}, {"x": 1, "y": 2}]"#);
+        assert_eq!((status, &answer["clusters"]), (200, &json!([1, 0])));
+        assert_eq!(http(address, "POST", "/cluster", r#"[{"x": 4}]"#).0, 422);
+        assert_eq!(http(address, "POST", "/predict", r#"{"x": 4, "y": 6}"#).1["prediction"], 1);
+        let (status, answer) = http(address, "GET", "/cluster", "");
+        assert_eq!((status, answer["error"].as_str().unwrap()), (405, "use GET for /health and /model, POST for /predict and /cluster"));
+        assert_eq!(http(address, "GET", "/nope", "").1["error"], "unknown path : use /health, /model, /predict or /cluster");
+
+        // un modèle qui prédit une cible : routes et messages d'avant
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || serve(house(json!([])), ([127, 0, 0, 1], 0).into(), move |a| tx.send(a).unwrap()).unwrap());
+        let address = rx.recv().unwrap();
+        let (status, answer) = http(address, "POST", "/cluster", "[]");
+        assert_eq!((status, answer["error"].as_str().unwrap()), (404, "unknown path : use /health, /model or /predict"));
+        assert_eq!(http(address, "GET", "/predict", "").1["error"], "use GET for /health and /model, POST for /predict");
     }
 
     #[test]

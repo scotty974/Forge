@@ -6,6 +6,9 @@
 //! `FORGE_SHOTS_FROM=20` : seulement « Optimiser les paramètres » et « Validation croisée ».
 //! `FORGE_SHOTS_SIZE=800x700` : une fenêtre de cette taille au lieu de 1440 × 900.
 //! `FORGE_SHOTS_PAGES=4` : 4 pages de résultats de plus avant le bas de la page (au plus 8).
+//! `FORGE_SHOTS_GROUPS=1` (avec `FORGE_SHOTS_CSV`) : « Chercher des groupes », `FORGE_SHOTS_TARGET`
+//! servant d'étiquette, puis les réglages des k-moyennes, l'exécution, les résultats et le choix
+//! d'une pénalité. `FORGE_SHOTS_PENALTY=l1|l2|elastic_net` : le modèle choisi est pénalisé.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,7 +16,7 @@ use std::time::Duration;
 use iced::{Point, Task, window};
 use ml::pipelines::block::{X, X_TRAIN, Y, Y_TRAIN};
 
-use crate::graph::{BlockType, Params, Preset, ScoreChoice, SearchModel};
+use crate::graph::{BlockType, PenaltyChoice, Params, Preset, ScoreChoice, SearchModel};
 use crate::{App, Message, Page};
 
 #[derive(Debug, Clone)]
@@ -59,6 +62,9 @@ impl App {
 
     fn shot_step(&mut self, i: usize) -> Task<Message> {
         if let Some(csv) = std::env::var_os("FORGE_SHOTS_CSV") {
+            if std::env::var_os("FORGE_SHOTS_GROUPS").is_some() {
+                return self.shot_groups(i, csv.into());
+            }
             return self.shot_file(i, csv.into());
         }
         let id = |k: BlockType| self.graph.first(|b| b == k);
@@ -173,6 +179,10 @@ impl App {
                 let kind = BlockType::ALL.into_iter().find(|k| k.key() == var("FORGE_SHOTS_MODEL"));
                 if let (Some(kind), Some(n)) = (kind, model.and_then(|m| self.graph.node_mut(m))) {
                     (n.kind, n.params) = (kind, if n.kind == kind { n.params.clone() } else { Params::for_kind(kind) });
+                    let penalty = PenaltyChoice::ALL.into_iter().find(|p| format!("{:?}", p).to_lowercase() == var("FORGE_SHOTS_PENALTY").replace('_', ""));
+                    if let Some(penalty) = penalty.filter(|_| kind.has_penalty()) {
+                        (n.params.penalty, n.params.alpha, n.params.l1_ratio) = (penalty, 0.01, 0.5);
+                    }
                     let search = SearchModel::ALL.into_iter().find(|s| s.kind() == kind);
                     if let Some(search) = search.filter(|_| !var("FORGE_SHOTS_FOLDS").is_empty()) {
                         n.kind = BlockType::GridSearch;
@@ -217,6 +227,71 @@ impl App {
             i if i == 13 + 2 * pages => (vec![], Some("6z_resultats_fin"), 300),
             i if i == 14 + 2 * pages => (vec![Message::Nav(Page::Donnees)], Some("7_donnees"), 700),
             i if i == 15 + 2 * pages => (vec![Message::Nav(Page::Essais)], Some("8_essais"), 700),
+            _ => return iced::exit(),
+        };
+        let play = self.play(i, messages, name, wait);
+        match offset {
+            Some(y) => Task::batch([scroll(y), play]),
+            None => play,
+        }
+    }
+}
+
+impl App {
+    /// « Chercher des groupes » sur un fichier : guide, réglages, exécution en pause, résultats,
+    /// autres axes du nuage, puis le choix d'une pénalité dans une régression ajoutée.
+    fn shot_groups(&mut self, i: usize, csv: PathBuf) -> Task<Message> {
+        if i == 6 && self.is_running() {
+            return Task::perform(async { std::thread::sleep(Duration::from_millis(50)) }, move |_| Message::Shot(Shot::Step(i)));
+        }
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let kmeans = self.graph.first(|k| k == BlockType::KMeans);
+        let scroll = |y: f32| {
+            iced::widget::operation::scroll_to(crate::views::PAGE, iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(y) })
+        };
+        let mut offset = None;
+        let second = self.clusters_out().and_then(|(_, c)| c.features.get(2).cloned()).unwrap_or_default();
+        let (messages, name, wait): (Vec<Message>, Option<&'static str>, u64) = match i {
+            0 => {
+                self.graph = Default::default();
+                (vec![Message::FileDropped(csv), Message::SetTarget(var("FORGE_SHOTS_TARGET"))], Some("g1_guide"), 1500)
+            }
+            1 => (vec![Message::BuildGroups(false)], None, 300),
+            2 => (vec![Message::Select(kmeans)], Some("g2_reglages"), 700),
+            3 => (vec![Message::Select(None), Message::Launch], None, 60),
+            4 => (vec![Message::TogglePause, Message::Select(kmeans)], Some("g3_execution"), 300),
+            5 => (vec![Message::TogglePause], None, 0),
+            6 => (vec![Message::Nav(Page::Resultats)], Some("g4_resultats"), 900),
+            7 => {
+                offset = Some(620.0);
+                (vec![], None, 300)
+            }
+            8 => (vec![], Some("g5_resultats_suite"), 300),
+            9 => {
+                offset = Some(f32::MAX);
+                (vec![], None, 300)
+            }
+            10 => (vec![], Some("g6_resultats_fin"), 300),
+            11 => {
+                offset = Some(0.0);
+                (vec![Message::ClusterAxisX(second)], None, 300)
+            }
+            12 => (vec![], Some("g7_autres_axes"), 300),
+            13 => {
+                let reg = self.graph.add(BlockType::LogisticRegression, Point::new(700.0, 420.0));
+                (
+                    vec![
+                        Message::Nav(Page::Editeur),
+                        Message::Select(Some(reg)),
+                        Message::DraftPenalty(PenaltyChoice::ElasticNet),
+                        Message::DraftAlpha("0,05".into()),
+                        Message::DraftL1Ratio("0,3".into()),
+                    ],
+                    Some("g8_penalite"),
+                    700,
+                )
+            }
+            14 => (vec![Message::DraftAlpha("0".into()), Message::ApplyDraft], Some("g9_penalite_refusee"), 500),
             _ => return iced::exit(),
         };
         let play = self.play(i, messages, name, wait);

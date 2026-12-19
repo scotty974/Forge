@@ -26,8 +26,11 @@ run : entraîne le pipeline et enregistre le modèle, sans ouvrir Forge Lab.
                        Le modèle et les scores ne dépendent pas de ce nombre.
 
 Avec plusieurs modèles, chacun a son fichier : le nom du bloc est ajouté au nom choisi.
+Un regroupement (K-moyennes) est enregistré de la même façon, avec son bilan : inertie,
+silhouette et taille de chaque groupe.
 
-serve : répond par HTTP aux demandes de prédiction, jusqu'à Ctrl+C.
+serve : répond par HTTP aux demandes de prédiction, jusqu'à Ctrl+C. Pour un regroupement,
+POST /cluster donne le groupe de chaque ligne envoyée.
 
   --port <8080>        port à écouter.
   --host <127.0.0.1>   adresse à écouter. Par défaut, cet ordinateur seulement ;
@@ -134,8 +137,9 @@ fn read<const N: usize>(args: &[OsString], names: [&str; N]) -> Result<(Option<P
 fn serve(model: &Path, address: SocketAddr) -> Result<String, String> {
     let served = forge_server::Served::load(model).map_err(|e| format!("{} : {e}", model.display()))?;
     let name = served.name();
+    let route = if served.is_clusterer() { "cluster" } else { "predict" };
     forge_server::serve(served, address, |open| {
-        println!("{name} : http://{open}/predict (Ctrl+C pour arrêter)");
+        println!("{name} : http://{open}/{route} (Ctrl+C pour arrêter)");
         if !open.ip().is_loopback() {
             eprintln!("Attention : accessible depuis le réseau, sans mot de passe ni chiffrement.");
         }
@@ -165,6 +169,7 @@ fn run(pipeline: &Path, out: &Path, threads: Parallelism, log: &dyn Fn(String)) 
     let result = runner::run_with(&graph, &controls, &|event| match event {
         RunEvent::Started(id) => log(format!("{}…", title(id))),
         RunEvent::Progress { node, done, total } if done < total => log(format!("  {} {} / {total}", title(node), done + 1)),
+        RunEvent::Curve { node, done, total } => log(format!("  {} : courbe des k {} / {total}", title(node), done + 1)),
         _ => {}
     })?;
 
@@ -182,9 +187,25 @@ fn run(pipeline: &Path, out: &Path, threads: Parallelism, log: &dyn Fn(String)) 
 
 /// Le fichier, le contenu et le bilan de chaque modèle.
 fn model_files(graph: &Graph, result: &RunResult, out: &Path) -> Result<Vec<(PathBuf, String, String)>, String> {
-    let ids: Vec<usize> = graph.nodes.iter().map(|n| n.id).filter(|id| result.model(*id).is_some()).collect();
+    let ids: Vec<usize> = graph.nodes.iter().map(|n| n.id).filter(|id| result.model(*id).is_some() || result.clusters(*id).is_some()).collect();
     let mut files: Vec<(PathBuf, String, String)> = Vec::new();
+    // le même bloc peut apparaître plusieurs fois
+    let place = |files: &[(PathBuf, String, String)], key: &str| {
+        (1..)
+            .map(|n| if ids.len() == 1 { out.to_path_buf() } else { named(out, key, n) })
+            .find(|p| files.iter().all(|(used, ..)| used != p))
+            .unwrap_or_else(|| out.to_path_buf())
+    };
     for &id in &ids {
+        if let (Some(c), Some(kind)) = (result.clusters(id), graph.kind(id)) {
+            let name = kind.title();
+            if !c.inertia.is_finite() {
+                return Err(format!("« {name} » : l'inertie n'est pas un nombre, le regroupement n'est pas utilisable."));
+            }
+            let json = result.clusters_json(id).map_err(|e| format!("« {name} » ne peut pas être enregistré : {e}"))?;
+            files.push((place(&files, kind.key()), json, cluster_summary(name, c)));
+            continue;
+        }
         let (Some(m), Some(kind)) = (result.model(id), graph.kind(id)) else { continue };
         let name = kind.title();
         let eval = result.eval_of(graph, id);
@@ -203,14 +224,38 @@ fn model_files(graph: &Graph, result: &RunResult, out: &Path) -> Result<Vec<(Pat
         }
         text += &format!("\n  train ({} lignes) : {} {}", fmt::int(m.n_train), m.score_name(), fmt::num(m.train_score, 3));
 
-        // le même bloc peut apparaître plusieurs fois
-        let path = (1..)
-            .map(|n| if ids.len() == 1 { out.to_path_buf() } else { named(out, kind.key(), n) })
-            .find(|p| files.iter().all(|(used, ..)| used != p))
-            .unwrap_or_else(|| out.to_path_buf());
-        files.push((path, json, text));
+        files.push((place(&files, kind.key()), json, text));
     }
     Ok(files)
+}
+
+/// Le bilan d'un regroupement : groupes, inertie, silhouette, tailles et la courbe des k.
+fn cluster_summary(name: &str, c: &runner::ClusterOut) -> String {
+    let sizes: Vec<String> = c.sizes.iter().map(|n| fmt::int(*n)).collect();
+    let mut text = format!(
+        "{name} · {} groupes\n  {} lignes : inertie {} · silhouette {}\n  tailles : {}",
+        c.k(),
+        fmt::int(c.x.len()),
+        fmt::num(c.inertia, 3),
+        c.silhouette.map_or("—".into(), |s| fmt::num(s, 3)),
+        sizes.join(" · ")
+    );
+    match &c.curve {
+        Ok(points) => {
+            let line: Vec<String> = points
+                .iter()
+                .map(|p| format!("k={} {}{}", p.k, fmt::num(p.inertia, 1), p.silhouette.map_or(String::new(), |s| format!(" ({})", fmt::num(s, 2)))))
+                .collect();
+            text += &format!("\n  courbe des k, inertie (silhouette) : {}", line.join(" · "));
+        }
+        Err(why) => text += &format!("\n  courbe des k : {why}"),
+    }
+    if let Some(Ok(t)) = &c.labels {
+        let all: usize = t.counts.iter().flatten().sum();
+        let majority: usize = t.counts.iter().map(|r| r.iter().copied().max().unwrap_or(0)).sum();
+        text += &format!("\n  « {} » : l'étiquette la plus fréquente de chaque groupe couvre {} des lignes", t.column, format!("{} %", fmt::num(majority as f32 * 100.0 / all.max(1) as f32, 0)));
+    }
+    text
 }
 
 /// `modele.json` → `modele-ridge_regression.json`, puis `modele-ridge_regression-2.json`.
@@ -326,6 +371,58 @@ mod tests {
         let first = std::fs::read_to_string(&out).unwrap();
         run(&file, &out, Parallelism::default(), &|_| {}).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), first);
+    }
+
+    /// Un pipeline k-moyennes : le bilan des groupes, un fichier version 3 que `forge serve`
+    /// relit, et `/cluster` qui donne les mêmes groupes que Forge Lab.
+    #[test]
+    fn a_kmeans_pipeline_prints_its_groups_and_is_served_on_cluster() {
+        use ml::pipelines::block::{CLUSTERER, DATASET, X};
+        let dir = std::env::temp_dir().join(format!("forge_cli_{}_kmeans", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let point = |i: usize| {
+            let (cx, cy, name) = [(1.0_f32, 1.0_f32, "lys"), (6.0, 2.0, "rose"), (3.0, 8.0, "tulipe")][i % 3];
+            let j = (i as f32 * 0.37).sin() * 0.4;
+            (cx + j, cy - j, name)
+        };
+        let rows: String = (0..45).map(|i| point(i)).map(|(a, b, n)| format!("{a},{b},{n}\n")).collect();
+        let csv = dir.join("fleurs.csv");
+        std::fs::write(&csv, format!("longueur,largeur,espece\n{rows}")).unwrap();
+        let mut g = Graph::default();
+        let load = g.add(BlockType::LoadCsv, Point::ORIGIN);
+        let select = g.add(BlockType::SelectFeatures, Point::ORIGIN);
+        let norm = g.add(BlockType::Normalisation, Point::ORIGIN);
+        let kmeans = g.add(BlockType::KMeans, Point::ORIGIN);
+        let report = g.add(BlockType::ClusterReport, Point::ORIGIN);
+        g.node_mut(load).unwrap().params.path = csv.to_string_lossy().to_string();
+        g.node_mut(select).unwrap().params.target = "espece".into();
+        for (a, ap, b, bp) in [(load, DATASET, select, DATASET), (select, X, norm, X), (norm, X, kmeans, X), (kmeans, CLUSTERER, report, CLUSTERER), (norm, X, report, X)] {
+            g.connect(a, ap, b, bp).unwrap();
+        }
+        let file = dir.join("fleurs.forge");
+        project::save(&g, &file).unwrap();
+        let out = dir.join("groupes.json");
+        let lines = std::sync::Mutex::new(Vec::new());
+        let summary = run(&file, &out, Parallelism::new(2), &|l| lines.lock().unwrap().push(l)).unwrap();
+        assert!(summary.starts_with("K-moyennes · 3 groupes\n  45 lignes : inertie "), "{summary}");
+        assert!(summary.contains("tailles : 15 · 15 · 15") && summary.contains("courbe des k, inertie (silhouette) : k=2 "), "{summary}");
+        assert!(summary.contains("« espece » : l'étiquette la plus fréquente de chaque groupe couvre 100 % des lignes"), "{summary}");
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.iter().any(|l| l.contains("K-moyennes 1 / 10")) && lines.iter().any(|l| l.contains("courbe des k 1 / ")), "{lines:?}");
+        assert_eq!(files(&dir), ["fleurs.csv", "fleurs.forge", "groupes.json"]);
+
+        // servi : la route /cluster, les mêmes groupes que l'entraînement
+        let served = forge_server::Served::load(&out).unwrap();
+        assert!(served.is_clusterer());
+        let body = serde_json::to_string(&(0..45).map(|i| point(i)).map(|(a, b, _)| serde_json::json!({ "longueur": a, "largeur": b })).collect::<Vec<_>>()).unwrap();
+        let (status, answer) = served.answer_rows(body.as_bytes());
+        assert_eq!(status.as_u16(), 200, "{answer}");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        let controls = Controls::default();
+        let trained = runner::run_with(&g, &controls, &|_| {}).unwrap();
+        let expected = trained.clusters(kmeans).unwrap().clusters.clone();
+        assert_eq!(answer["clusters"], serde_json::json!(expected));
     }
 
     /// Le modèle enregistré puis servi répond comme Forge Lab, ligne par ligne.

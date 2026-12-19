@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use iced::Point;
 use ml::metrics::classification::labels::{MAX_CLASSES, distinct_classes};
-use ml::pipelines::block::{DATASET, MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
+use ml::pipelines::block::{CLUSTERER, DATASET, MODEL, X, X_TEST, X_TRAIN, Y, Y_TEST, Y_TRAIN};
 use ml::preprocessing::one_hot::{OneHotEncoder, distinct_categories};
 
 use crate::graph::{BlockType, Graph, Params};
@@ -197,7 +197,7 @@ impl Plan {
             Answer::Few(values) if self.kind.is_classifier() => format!("n'a que {} valeurs : chacune devient une réponse possible", values.len()),
             Answer::Few(_) | Answer::Number => "est un nombre".into(),
         };
-        out.push(format!("Entraîner une {model}, car « {} » {why}.", self.target));
+        out.push(format!("Entraîner une {model}, car « {} » {why}. Sans pénalité au départ : L1, L2 ou Elastic Net se choisissent ensuite dans ses réglages.", self.target));
         out
     }
 
@@ -253,6 +253,111 @@ impl Plan {
             (split, X_TEST, eval, X),
             (split, Y_TEST, eval, Y),
         ]);
+        for (a, ap, b, bp) in links {
+            let linked = g.connect(a, ap, b, bp);
+            debug_assert!(linked.is_ok(), "{linked:?}");
+        }
+        g
+    }
+}
+
+/// Le regroupement proposé : toutes les colonnes cochées, sans rien à prédire. `label` : la
+/// colonne cliquée, écartée du calcul et gardée pour comparer les groupes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Groups {
+    pub label: Option<String>,
+    pub empty_cells: usize,
+    pub texts: Vec<String>,
+    pub ignored: Vec<(String, &'static str)>,
+}
+
+/// Nombre de groupes proposé au départ : la courbe des k aide ensuite à en choisir un autre.
+pub const START_K: usize = 3;
+
+/// Déduit le regroupement, ou explique pourquoi il n'est pas possible.
+pub fn groups(d: &DataInfo, excluded: &[String], label: Option<&str>) -> Result<Groups, String> {
+    let data = &d.dataset;
+    if data.n_row() < MIN_ROWS {
+        return Err(format!("Il faut au moins {MIN_ROWS} lignes pour chercher des groupes : ce fichier en a {}.", data.n_row()));
+    }
+    let used = |name: &str| Some(name) != label && !excluded.iter().any(|e| e == name);
+    let (mut width, mut empty_cells) = (0, 0);
+    let (mut texts, mut ignored) = (Vec::new(), Vec::new());
+    for name in data.headers().iter().filter(|h| used(h)) {
+        let (empty, lo, hi) = summary(&data.column(name).map_err(|e| e.to_string())?);
+        if lo < hi {
+            width += 1;
+            empty_cells += empty;
+        } else {
+            ignored.push((name.clone(), if empty == data.n_row() { "vide" } else { "toujours la même valeur" }));
+        }
+    }
+    let encoder = OneHotEncoder::new();
+    for t in data.text_columns().iter().filter(|t| used(t.name())) {
+        if encoder.produces_columns(t) {
+            width += distinct_categories(t).len();
+            texts.push(t.name().to_string());
+        } else {
+            ignored.push((t.name().to_string(), if distinct_categories(t).len() > 1 { "trop de textes différents" } else { "toujours la même valeur" }));
+        }
+    }
+    if width == 0 {
+        return Err("Cochez au moins une colonne utilisable pour former des groupes.".into());
+    }
+    Ok(Groups { label: label.map(str::to_string), empty_cells, texts, ignored })
+}
+
+impl Groups {
+    /// Ce qui va être fait, en mots simples.
+    pub fn steps(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self.texts.len() {
+            0 => {}
+            1 => out.push(format!("Transformer « {} » en colonnes 0 / 1, une par texte.", self.texts[0])),
+            n => out.push(format!("Transformer {n} colonnes de texte en colonnes 0 / 1.")),
+        }
+        if let Some(l) = &self.label {
+            out.push(format!("Écarter « {l} » du calcul : elle servira seulement à comparer les groupes trouvés."));
+        }
+        if self.empty_cells > 0 {
+            let s = if self.empty_cells > 1 { "s" } else { "" };
+            out.push(format!("Compléter {} case{s} vide{s} par la moyenne de la colonne.", fmt::int(self.empty_cells)));
+        }
+        out.push("Mettre toutes les colonnes à la même échelle, pour que chacune pèse autant dans les distances.".into());
+        out.push(format!("Ranger les lignes en {START_K} groupes (k-moyennes), puis tracer l'inertie et la silhouette de k = 2 à 10 pour vous aider à choisir k."));
+        out
+    }
+
+    /// Les blocs, réglés et reliés.
+    pub fn build(&self, path: String, mut excluded: Vec<String>) -> Graph {
+        if let Some(l) = &self.label {
+            excluded.retain(|c| c != l);
+        }
+        excluded.extend(self.ignored.iter().map(|(name, _)| name.clone()));
+        let mut g = Graph::default();
+        let mut x = 60.0;
+        let mut first_row = |g: &mut Graph, kind, params| {
+            let id = g.add_with(kind, Point::new(x, 80.0), params);
+            x += 232.0;
+            id
+        };
+        let load = first_row(&mut g, BlockType::LoadCsv, Params { path, excluded, ..Params::default() });
+        let encode = (!self.texts.is_empty()).then(|| first_row(&mut g, BlockType::OneHotEncode, Params::default()));
+        let label = self.label.clone().unwrap_or_default();
+        let select = first_row(&mut g, BlockType::SelectFeatures, Params { target: label, ..Params::default() });
+        let impute = (self.empty_cells > 0).then(|| first_row(&mut g, BlockType::Impute, Params::default()));
+        let norm = first_row(&mut g, BlockType::Normalisation, Params::default());
+        let kmeans = g.add_with(BlockType::KMeans, Point::new(60.0, 340.0), Params { k: START_K, ..Params::for_kind(BlockType::KMeans) });
+        let report = g.add(BlockType::ClusterReport, Point::new(292.0, 340.0));
+        let mut links = vec![(load, DATASET, encode.unwrap_or(select), DATASET)];
+        if let Some(e) = encode {
+            links.push((e, DATASET, select, DATASET));
+        }
+        links.push((select, X, impute.unwrap_or(norm), X));
+        if let Some(i) = impute {
+            links.push((i, X, norm, X));
+        }
+        links.extend([(norm, X, kmeans, X), (kmeans, CLUSTERER, report, CLUSTERER), (norm, X, report, X)]);
         for (a, ap, b, bp) in links {
             let linked = g.connect(a, ap, b, bp);
             debug_assert!(linked.is_ok(), "{linked:?}");

@@ -16,7 +16,7 @@ use crate::{
 pub enum ExecEvent {
     BlockStarted { node: NodeId },
     Epoch { node: NodeId, info: EpochInfo },
-    /// Progression d'un bloc à plusieurs entraînements (GridSearch, CrossValidate) :
+    /// Progression d'un bloc à plusieurs entraînements (GridSearch, CrossValidate, KMeans) :
     /// `done` entraînements sur `total` sont faits, le suivant commence
     /// (`done == total`, GridSearch seulement : il reste le ré-entraînement final).
     Progress { node: NodeId, done: usize, total: usize },
@@ -35,7 +35,8 @@ pub fn execute(pipeline: &Pipeline) -> Result<HashMap<(NodeId, String), Value>, 
 // le meilleur candidat déjà évalué et la suite du pipeline s'exécute
 // (si aucun candidat n'est allé au bout : Cancelled, ou l'erreur du premier
 // candidat en échec s'il y en a déjà eu un). Pour CrossValidate, il garde les
-// plis terminés s'il y en a au moins 2, sinon : Cancelled.
+// plis terminés s'il y en a au moins 2, sinon : Cancelled. Pour KMeans, il garde le
+// meilleur des essais terminés (au moins un, sinon : Cancelled).
 pub fn execute_with_events(
     pipeline: &Pipeline,
     on_event: &mut dyn FnMut(ExecEvent) -> Control,

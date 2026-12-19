@@ -420,6 +420,8 @@ where
             },
             &|j, stop| score_fold(&|| build(j / n_folds), x, &target, &folds[j % n_folds], scoring, &stop),
         )
+        // annulé (`Parallelism::with_cancel`) : rien n'est gardé
+        .map_err(|_| ForgeError::Cancelled { context: CONTEXT })?
         .into_iter();
 
         let mut results = Vec::with_capacity(n_candidates);

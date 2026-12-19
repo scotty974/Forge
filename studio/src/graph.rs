@@ -43,6 +43,8 @@ impl Category {
 pub enum BlockType {
     LoadCsv,
     SelectTarget,
+    /// Les colonnes d'un regroupement, sans cible (une étiquette connue peut être écartée).
+    SelectFeatures,
     OneHotEncode,
     Impute,
     TrainTestSplit,
@@ -54,9 +56,13 @@ pub enum BlockType {
     KNearestNeighbors,
     RegressionTree,
     ClassificationTree,
+    /// Regroupement sans cible (k-means) : pas un modèle qui prédit une réponse.
+    KMeans,
     GridSearch,
     CrossValidate,
     Evaluate,
+    /// L'équivalent d'« Évaluer » pour un regroupement.
+    ClusterReport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +72,10 @@ pub struct Port {
 }
 
 impl BlockType {
-    pub const ALL: [BlockType; 16] = [
+    pub const ALL: [BlockType; 19] = [
         BlockType::LoadCsv,
         BlockType::SelectTarget,
+        BlockType::SelectFeatures,
         BlockType::OneHotEncode,
         BlockType::Impute,
         BlockType::TrainTestSplit,
@@ -80,9 +87,11 @@ impl BlockType {
         BlockType::KNearestNeighbors,
         BlockType::RegressionTree,
         BlockType::ClassificationTree,
+        BlockType::KMeans,
         BlockType::GridSearch,
         BlockType::CrossValidate,
         BlockType::Evaluate,
+        BlockType::ClusterReport,
     ];
 
     /// Identifiant stable, écrit dans les fichiers projet (ne pas traduire ni renommer).
@@ -90,6 +99,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "load_csv",
             BlockType::SelectTarget => "select_target",
+            BlockType::SelectFeatures => "select_features",
             BlockType::OneHotEncode => "one_hot_encode",
             BlockType::Impute => "impute",
             BlockType::TrainTestSplit => "train_test_split",
@@ -101,9 +111,11 @@ impl BlockType {
             BlockType::KNearestNeighbors => "k_nearest_neighbors",
             BlockType::RegressionTree => "regression_tree",
             BlockType::ClassificationTree => "classification_tree",
+            BlockType::KMeans => "k_means",
             BlockType::GridSearch => "grid_search",
             BlockType::CrossValidate => "cross_validate",
             BlockType::Evaluate => "evaluate",
+            BlockType::ClusterReport => "cluster_report",
         }
     }
 
@@ -115,6 +127,7 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charger CSV",
             BlockType::SelectTarget => "Choisir la cible",
+            BlockType::SelectFeatures => "Choisir les colonnes",
             BlockType::OneHotEncode => "Encoder le texte",
             BlockType::Impute => "Compléter les manques",
             BlockType::TrainTestSplit => "Séparer",
@@ -126,9 +139,11 @@ impl BlockType {
             BlockType::KNearestNeighbors => "Plus proches voisins",
             BlockType::RegressionTree => "Arbre numérique",
             BlockType::ClassificationTree => "Arbre de catégories",
+            BlockType::KMeans => "K-moyennes",
             BlockType::GridSearch => "Optimiser les paramètres",
             BlockType::CrossValidate => "Validation croisée",
             BlockType::Evaluate => "Évaluer",
+            BlockType::ClusterReport => "Bilan des groupes",
         }
     }
 
@@ -136,26 +151,29 @@ impl BlockType {
         match self {
             BlockType::LoadCsv => "Charge votre fichier CSV (séparateur virgule, point-virgule ou tabulation). Le fichier reste sur cet ordinateur.",
             BlockType::SelectTarget => "Désigne la colonne à prédire. Les autres colonnes servent de base à la prédiction.",
+            BlockType::SelectFeatures => "Garde toutes les colonnes numériques pour un regroupement, sans rien à prédire. Une étiquette connue (une espèce, un type…) peut être écartée : elle n'entre pas dans le calcul, et sert seulement à comparer les groupes trouvés.",
             BlockType::OneHotEncode => "Transforme chaque colonne de texte (ville, couleur…) en colonnes à 0 ou 1, une par valeur. À placer juste après « Charger CSV », avant « Choisir la cible ».",
             BlockType::Impute => "Remplit les cases vides du fichier par la moyenne ou la médiane de leur colonne. À placer avant « Normaliser ».",
             BlockType::TrainTestSplit => "Réserve une partie des lignes pour tester le modèle sur des données qu'il n'a jamais vues.",
             BlockType::Normalisation => "Ramène toutes les colonnes à la même échelle pour un apprentissage plus rapide et plus stable.",
             BlockType::SimpleRegression => "Prédit une valeur numérique à partir d'une seule variable, par calcul direct.",
-            BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. À placer après « Normaliser ».",
+            BlockType::MultipleRegression => "Prédit une valeur numérique à partir de plusieurs variables. Une pénalité (L1, L2 ou Elastic Net) peut retenir les poids. À placer après « Normaliser ».",
             BlockType::RidgeRegression => "Comme la régression multiple, mais retient les poids trop grands pour éviter de coller aux données d'apprentissage. À placer après « Normaliser ».",
-            BlockType::LogisticRegression => "Prédit une catégorie : oui ou non (colonne à 0 ou 1), un texte (« Paris », « Lyon »…) ou un petit nombre entier. À placer après « Normaliser ».",
+            BlockType::LogisticRegression => "Prédit une catégorie : oui ou non (colonne à 0 ou 1), un texte (« Paris », « Lyon »…) ou un petit nombre entier. Une pénalité (L1, L2 ou Elastic Net) peut retenir les poids. À placer après « Normaliser ».",
             BlockType::KNearestNeighbors => "Prédit une catégorie (oui ou non, un texte, un petit nombre entier) d'après les lignes d'apprentissage les plus ressemblantes. À placer après « Normaliser ».",
             BlockType::RegressionTree => "Prédit une valeur numérique par une suite de questions simples (« surface ≤ 80 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
             BlockType::ClassificationTree => "Prédit une catégorie (oui ou non, un texte, un petit nombre entier) par une suite de questions simples (« panier ≤ 40 ? »). Se lit comme un schéma, et n'a pas besoin de « Normaliser ».",
             BlockType::GridSearch => "Essaie plusieurs réglages d'un modèle et garde le meilleur, choisi par validation croisée sur les lignes d'apprentissage. À placer après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ».",
             BlockType::CrossValidate => "Estime le score d'un modèle sans dépendre d'un seul découpage : les lignes sont partagées en plis, et chaque pli est noté par un modèle entraîné sur les autres. Donne un score moyen et son écart, pas un modèle à évaluer.",
             BlockType::Evaluate => "Mesure la fiabilité du modèle sur les lignes réservées : part expliquée et écart moyen pour une valeur numérique, taux de bonnes réponses pour une catégorie.",
+            BlockType::KMeans => "Range les lignes en k groupes de lignes qui se ressemblent, sans colonne à prédire. Après « Choisir les colonnes » et « Normaliser » : les distances comparent toutes les colonnes.",
+            BlockType::ClusterReport => "Dit si les groupes de « K-moyennes » sont nets : inertie (écart des lignes à leur centre), silhouette (de −1 à 1, plus haut = mieux séparés) et taille de chaque groupe.",
         }
     }
 
     pub fn category(self) -> Category {
         match self {
-            BlockType::LoadCsv | BlockType::SelectTarget => Category::Data,
+            BlockType::LoadCsv | BlockType::SelectTarget | BlockType::SelectFeatures => Category::Data,
             BlockType::OneHotEncode | BlockType::Impute | BlockType::TrainTestSplit | BlockType::Normalisation => Category::Prep,
             BlockType::SimpleRegression
             | BlockType::MultipleRegression
@@ -164,18 +182,32 @@ impl BlockType {
             | BlockType::KNearestNeighbors
             | BlockType::RegressionTree
             | BlockType::ClassificationTree
+            | BlockType::KMeans
             | BlockType::GridSearch => Category::Model,
-            BlockType::CrossValidate | BlockType::Evaluate => Category::Eval,
+            BlockType::CrossValidate | BlockType::Evaluate | BlockType::ClusterReport => Category::Eval,
         }
     }
 
+    /// Un modèle qui prédit une réponse (valeur ou catégorie). « K-moyennes », qui regroupe
+    /// sans réponse, n'en est pas un : voir `is_clustering`.
     pub fn is_model(self) -> bool {
-        self.category() == Category::Model
+        self.category() == Category::Model && !self.is_clustering()
+    }
+
+    /// Regroupement sans cible (k-means).
+    pub fn is_clustering(self) -> bool {
+        self == BlockType::KMeans
     }
 
     /// Le bloc entraîne au moins un modèle : « Arrêter » peut le viser.
     pub fn trains(self) -> bool {
-        self.is_model() || self == BlockType::CrossValidate
+        self.is_model() || self.is_clustering() || self == BlockType::CrossValidate
+    }
+
+    /// Modèle à pénalité réglable (aucune, L1, L2, Elastic Net). La régression ridge garde
+    /// sa pénalité L2.
+    pub fn has_penalty(self) -> bool {
+        matches!(self, BlockType::MultipleRegression | BlockType::LogisticRegression)
     }
 
     /// Modèle entraîné par descente de gradient (learning rate, epochs, tolérance).
@@ -250,6 +282,81 @@ impl std::fmt::Display for Fill {
             Some(c) => write!(f, "{}{}", c.to_uppercase(), chars.as_str()),
             None => Ok(()),
         }
+    }
+}
+
+/// La pénalité d'une régression multiple ou logistique : ce qui retient les poids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PenaltyChoice {
+    #[default]
+    None,
+    L1,
+    L2,
+    ElasticNet,
+}
+
+impl PenaltyChoice {
+    pub const ALL: [PenaltyChoice; 4] = [PenaltyChoice::None, PenaltyChoice::L1, PenaltyChoice::L2, PenaltyChoice::ElasticNet];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PenaltyChoice::None => "Aucune",
+            PenaltyChoice::L1 => "L1 (lasso)",
+            PenaltyChoice::L2 => "L2 (ridge)",
+            PenaltyChoice::ElasticNet => "Elastic Net",
+        }
+    }
+
+    /// Ce que fait la pénalité, en une phrase.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            PenaltyChoice::None => "Les poids sont libres : le modèle colle au plus près des lignes d'apprentissage.",
+            PenaltyChoice::L1 => "Pousse les poids des colonnes peu utiles jusqu'à zéro : le modèle n'en garde que quelques-unes.",
+            PenaltyChoice::L2 => "Retient tous les poids sans les annuler : utile quand des colonnes se ressemblent.",
+            PenaltyChoice::ElasticNet => "Mélange L1 et L2 : la part L1 dit combien de L1 (0 = tout L2, 1 = tout L1).",
+        }
+    }
+
+    /// La pénalité du moteur, avec cette force et cette part L1.
+    pub fn engine(self, alpha: f32, l1_ratio: f32) -> Penalty {
+        match self {
+            PenaltyChoice::None => Penalty::None,
+            PenaltyChoice::L1 => Penalty::L1 { alpha },
+            PenaltyChoice::L2 => Penalty::L2 { alpha },
+            PenaltyChoice::ElasticNet => Penalty::ElasticNet { alpha, l1_ratio },
+        }
+    }
+
+    /// Le choix qui correspond à une force et une part L1 trouvées par la recherche :
+    /// alpha 0, aucune ; part 0, L2 ; part 1, L1 ; entre les deux, Elastic Net.
+    pub fn from_search(alpha: f32, l1_ratio: Option<f32>) -> PenaltyChoice {
+        match l1_ratio {
+            _ if alpha == 0.0 => PenaltyChoice::None,
+            None => PenaltyChoice::L2,
+            Some(r) if r <= 0.0 => PenaltyChoice::L2,
+            Some(r) if r >= 1.0 => PenaltyChoice::L1,
+            Some(_) => PenaltyChoice::ElasticNet,
+        }
+    }
+}
+
+impl std::fmt::Display for PenaltyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Une pénalité du moteur en clair : « aucune », « L1 · alpha 0,1 »,
+/// « Elastic Net · alpha 0,1 · part L1 0,5 ». Alpha 0 ne retient rien : « aucune ».
+pub fn penalty_text(penalty: Penalty) -> String {
+    let a = |alpha: f32| crate::fmt::exact(alpha);
+    match penalty {
+        Penalty::None => "aucune".into(),
+        Penalty::L1 { alpha } | Penalty::L2 { alpha } | Penalty::ElasticNet { alpha, .. } if alpha == 0.0 => "aucune".into(),
+        Penalty::L1 { alpha } => format!("L1 · alpha {}", a(alpha)),
+        Penalty::L2 { alpha } => format!("L2 · alpha {}", a(alpha)),
+        Penalty::ElasticNet { alpha, l1_ratio } => format!("Elastic Net · alpha {} · part L1 {}", a(alpha), a(l1_ratio)),
     }
 }
 
@@ -522,11 +629,14 @@ impl Preset {
     }
 }
 
-/// Nombre de combinaisons essayées pour ce modèle avec ces listes.
-pub fn combinations(model: SearchModel, lr: usize, epochs: usize, alpha: usize, k: usize, (depth, split): (usize, usize)) -> usize {
+/// Nombre de combinaisons essayées pour ce modèle avec ces listes. `l1` : parts L1 à
+/// essayer (aucune : une seule, la pénalité de départ). Pour la logistique, `alpha` ne
+/// compte que s'il contient une pénalité (une valeur > 0) : sinon, pas de pénalité du tout.
+pub fn combinations(model: SearchModel, lr: usize, epochs: usize, (alpha, l1): (usize, usize), k: usize, (depth, split): (usize, usize)) -> usize {
     match model {
-        SearchModel::Ridge => lr * epochs * alpha,
-        SearchModel::Logistic => lr * epochs,
+        SearchModel::Ridge => lr * epochs * alpha * l1.max(1),
+        SearchModel::Logistic if alpha == 0 => lr * epochs,
+        SearchModel::Logistic => lr * epochs * alpha * l1.max(1),
         SearchModel::Knn => k,
         SearchModel::RegressionTree | SearchModel::ClassificationTree => depth * split,
     }
@@ -556,10 +666,17 @@ pub struct Params {
     pub epochs: usize,
     pub early_stop: bool,
     pub tol: f32,
-    // Régression ridge : force de la pénalité sur les poids
+    // Régression ridge : force de la pénalité sur les poids. Régressions multiple et
+    // logistique : la pénalité choisie, sa force (`alpha`) et sa part L1 (Elastic Net).
     pub alpha: f32,
-    // Plus proches voisins
+    pub penalty: PenaltyChoice,
+    pub l1_ratio: f32,
+    // Plus proches voisins ; K-moyennes : nombre de groupes
     pub k: usize,
+    // K-moyennes : essais (départs différents), itérations au plus, graine
+    pub n_init: usize,
+    pub max_iter: usize,
+    pub seed: u64,
     // Arbres de décision : `deep` ignore la profondeur maximale
     pub max_depth: usize,
     pub deep: bool,
@@ -571,6 +688,11 @@ pub struct Params {
     pub grid_lr: Vec<f32>,
     pub grid_epochs: Vec<usize>,
     pub grid_alpha: Vec<f32>,
+    // parts L1 à essayer (0 = L2, 1 = L1) ; vide : pas de recherche sur la part L1
+    pub grid_l1: Vec<f32>,
+    // régression logistique : forces de pénalité à essayer. À part de `grid_alpha` (ridge),
+    // pour qu'un ancien projet, qui n'a pas ce champ, cherche comme avant : sans pénalité.
+    pub grid_logistic_alpha: Vec<f32>,
     pub grid_k: Vec<usize>,
     pub grid_depth: Vec<usize>,
     pub grid_split: Vec<usize>,
@@ -593,7 +715,12 @@ impl Default for Params {
             early_stop: false,
             tol: 1e-6,
             alpha: 1.0,
+            penalty: PenaltyChoice::None,
+            l1_ratio: 0.5,
             k: 5,
+            n_init: 10,
+            max_iter: 300,
+            seed: 42,
             max_depth: 4,
             deep: false,
             min_split: 2,
@@ -601,6 +728,8 @@ impl Default for Params {
             grid_lr: Vec::new(),
             grid_epochs: Vec::new(),
             grid_alpha: Vec::new(),
+            grid_l1: Vec::new(),
+            grid_logistic_alpha: Vec::new(),
             grid_k: Vec::new(),
             grid_depth: Vec::new(),
             grid_split: Vec::new(),
@@ -618,6 +747,7 @@ impl Params {
         match kind {
             // la log loss a des gradients plus petits que la MSE : un pas plus grand converge mieux
             BlockType::LogisticRegression => Params { lr: 0.1, ..Params::default() },
+            BlockType::KMeans => Params { k: 3, ..Params::default() },
             _ => Params::default(),
         }
     }
@@ -628,6 +758,9 @@ impl Params {
         self.search_model = model;
         self.grid_lr = lr;
         self.grid_epochs = epochs;
+        if model == SearchModel::Logistic {
+            self.grid_logistic_alpha = alpha.clone();
+        }
         self.grid_alpha = alpha;
         self.grid_k = k;
         (self.grid_depth, self.grid_split) = preset.tree_values();
@@ -637,7 +770,36 @@ impl Params {
     /// Nombre de combinaisons essayées par « Optimiser les paramètres ».
     pub fn combinations(&self) -> usize {
         let tree = (self.grid_depth.len(), self.grid_split.len());
-        combinations(self.search_model, self.grid_lr.len(), self.grid_epochs.len(), self.grid_alpha.len(), self.grid_k.len(), tree)
+        let alpha = match self.search_model {
+            SearchModel::Logistic if !self.logistic_grid_penalized() => 0,
+            SearchModel::Logistic => self.grid_logistic_alpha.len(),
+            _ => self.grid_alpha.len(),
+        };
+        combinations(self.search_model, self.grid_lr.len(), self.grid_epochs.len(), (alpha, self.grid_l1.len()), self.grid_k.len(), tree)
+    }
+
+    /// La recherche sur une régression logistique essaie des pénalités : au moins une
+    /// force > 0 parmi celles à essayer. Sinon, comme avant, aucune pénalité.
+    pub fn logistic_grid_penalized(&self) -> bool {
+        self.grid_logistic_alpha.iter().any(|a| *a > 0.0)
+    }
+
+    /// Les forces de pénalité à essayer pour le modèle cherché.
+    pub fn grid_alphas(&self) -> &[f32] {
+        if self.search_model == SearchModel::Logistic { &self.grid_logistic_alpha } else { &self.grid_alpha }
+    }
+
+    /// La pénalité du modèle d'un bloc `kind`, telle que le moteur l'applique. La
+    /// régression ridge garde sa pénalité L2, sauf si une recherche a trouvé une part L1
+    /// (`penalty` est alors celle de la meilleure combinaison).
+    pub fn model_penalty(&self, kind: BlockType) -> Penalty {
+        match kind {
+            BlockType::RidgeRegression if self.penalty == PenaltyChoice::None => Penalty::L2 { alpha: self.alpha },
+            BlockType::RidgeRegression | BlockType::MultipleRegression | BlockType::LogisticRegression => {
+                self.penalty.engine(self.alpha, self.l1_ratio)
+            }
+            _ => Penalty::None,
+        }
     }
 
     /// L'espace de recherche du moteur.
@@ -647,16 +809,19 @@ impl Params {
                 lr: self.grid_lr.clone(),
                 epochs: self.grid_epochs.clone(),
                 alpha: self.grid_alpha.clone(),
-                l1_ratio: None,
+                l1_ratio: (!self.grid_l1.is_empty()).then(|| self.grid_l1.clone()),
                 tol: None,
             },
-            SearchModel::Logistic => SearchSpace::LogisticRegression {
-                lr: self.grid_lr.clone(),
-                epochs: self.grid_epochs.clone(),
-                alpha: None,
-                l1_ratio: None,
-                tol: None,
-            },
+            SearchModel::Logistic => {
+                let penalized = self.logistic_grid_penalized();
+                SearchSpace::LogisticRegression {
+                    lr: self.grid_lr.clone(),
+                    epochs: self.grid_epochs.clone(),
+                    alpha: penalized.then(|| self.grid_logistic_alpha.clone()),
+                    l1_ratio: (penalized && !self.grid_l1.is_empty()).then(|| self.grid_l1.clone()),
+                    tol: None,
+                }
+            }
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: self.grid_k.clone() },
             m @ (SearchModel::RegressionTree | SearchModel::ClassificationTree) => SearchSpace::DecisionTree {
                 task: m.kind().task(),
@@ -677,8 +842,15 @@ impl Params {
                 l1_ratio: None,
                 tol: self.tol(),
             },
+            // la pénalité choisie : alpha et part L1 (0 pour L2, 1 pour L1) ; aucune : sans alpha
             SearchModel::Logistic => {
-                SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], alpha: None, l1_ratio: None, tol: self.tol() }
+                let (alpha, l1_ratio) = match self.penalty {
+                    PenaltyChoice::None => (None, None),
+                    PenaltyChoice::L1 => (Some(vec![self.alpha]), Some(vec![1.0])),
+                    PenaltyChoice::L2 => (Some(vec![self.alpha]), None),
+                    PenaltyChoice::ElasticNet => (Some(vec![self.alpha]), Some(vec![self.l1_ratio])),
+                };
+                SearchSpace::LogisticRegression { lr: vec![self.lr], epochs: vec![self.epochs], alpha, l1_ratio, tol: self.tol() }
             }
             SearchModel::Knn => SearchSpace::KNearestNeighbors { k: vec![self.k] },
             m @ (SearchModel::RegressionTree | SearchModel::ClassificationTree) => SearchSpace::DecisionTree {
@@ -703,6 +875,8 @@ impl Params {
         match kind {
             BlockType::LoadCsv => BlockKind::LoadCsv { path: self.path.clone() },
             BlockType::SelectTarget => BlockKind::SplitTarget { target: self.target.clone() },
+            // l'étiquette connue, facultative, est dans `target`
+            BlockType::SelectFeatures => BlockKind::SelectFeatures { label: (!self.target.is_empty()).then(|| self.target.clone()) },
             // la cible est ajoutée par `runner::compile`, qui connaît les colonnes du fichier
             BlockType::OneHotEncode => BlockKind::OneHotEncode { target: None },
             BlockType::Impute => BlockKind::Impute { strategy: self.fill.engine() },
@@ -716,7 +890,7 @@ impl Params {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
-                penalty: Penalty::None,
+                penalty: self.model_penalty(kind),
             },
             BlockType::RidgeRegression => BlockKind::MultipleLinearRegression {
                 lr: self.lr,
@@ -728,8 +902,10 @@ impl Params {
                 lr: self.lr,
                 epochs: self.epochs,
                 tol: self.tol(),
-                penalty: Penalty::None,
+                penalty: self.model_penalty(kind),
             },
+            BlockType::KMeans => BlockKind::KMeans { k: self.k, max_iter: self.max_iter, n_init: self.n_init, seed: self.seed },
+            BlockType::ClusterReport => BlockKind::ClusterReport,
             BlockType::KNearestNeighbors => BlockKind::KNearestNeighbors { k: self.k },
             BlockType::RegressionTree | BlockType::ClassificationTree => BlockKind::DecisionTree {
                 task: kind.task(),
@@ -781,8 +957,8 @@ pub struct Node {
 pub fn footer_rows(kind: BlockType) -> usize {
     match kind {
         BlockType::LoadCsv | BlockType::TrainTestSplit | BlockType::KNearestNeighbors | BlockType::RegressionTree | BlockType::ClassificationTree => 2,
-        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::GridSearch | BlockType::CrossValidate => 3,
-        BlockType::RidgeRegression => 4,
+        BlockType::GridSearch | BlockType::CrossValidate | BlockType::KMeans => 3,
+        BlockType::MultipleRegression | BlockType::LogisticRegression | BlockType::RidgeRegression => 4,
         _ => 1,
     }
 }
@@ -799,7 +975,7 @@ impl Node {
 
     /// Le bloc montre une ligne de progression pendant l'exécution.
     pub fn shows_progress(&self) -> bool {
-        self.kind.is_iterative() || matches!(self.kind, BlockType::GridSearch | BlockType::CrossValidate)
+        self.kind.is_iterative() || matches!(self.kind, BlockType::GridSearch | BlockType::CrossValidate | BlockType::KMeans)
     }
 
     pub fn port_rows(&self) -> usize {
@@ -899,11 +1075,13 @@ impl Graph {
         self.node(link.from)
     }
 
-    /// Les cibles choisies après ce bloc « Encoder le texte », sans doublon.
+    /// Les cibles choisies après ce bloc « Encoder le texte », sans doublon. Les étiquettes
+    /// écartées par « Choisir les colonnes » comptent aussi : elles restent du texte.
     pub fn targets_after(&self, encoder: usize) -> Vec<String> {
         let dataset = ml::pipelines::block::DATASET;
         let mut out: Vec<String> = Vec::new();
-        for select in self.nodes.iter().filter(|n| n.kind == BlockType::SelectTarget) {
+        let picks = |n: &&Node| n.kind == BlockType::SelectTarget || (n.kind == BlockType::SelectFeatures && !n.params.target.is_empty());
+        for select in self.nodes.iter().filter(picks) {
             let mut link = self.input_link(select.id, dataset);
             while let Some(l) = link {
                 if l.from == encoder && !out.contains(&select.params.target) {
@@ -1021,6 +1199,33 @@ impl Graph {
         }
     }
 
+    /// L'étiquette connue à comparer aux groupes d'un bloc « K-moyennes » : la colonne et le
+    /// bloc qui l'a écartée (« Choisir les colonnes », ou la cible de « Choisir la cible »),
+    /// en remontant son entrée `x` à travers « Normaliser » et « Compléter les manques ».
+    /// `Ok(None)` : pas d'étiquette. `Err` : les lignes ne sont plus celles du fichier
+    /// (« Séparer » en amont), le tableau ne peut pas les apparier.
+    pub fn cluster_label(&self, kmeans: usize) -> Result<Option<(String, usize)>, String> {
+        let x = ml::pipelines::block::X;
+        let mut link = self.input_link(kmeans, x);
+        while let Some(l) = link {
+            match self.kind(l.from) {
+                Some(BlockType::Normalisation | BlockType::Impute) => link = self.input_link(l.from, x),
+                Some(BlockType::TrainTestSplit) => {
+                    return Err(format!(
+                        "« {} » ne garde qu'une partie des lignes : le tableau des étiquettes compare les groupes de toutes les lignes du fichier.",
+                        BlockType::TrainTestSplit.title()
+                    ));
+                }
+                Some(BlockType::SelectFeatures | BlockType::SelectTarget) => {
+                    let node = self.node(l.from).ok_or("Bloc introuvable")?;
+                    return Ok((!node.params.target.is_empty()).then(|| (node.params.target.clone(), node.id)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut stack = vec![from];
         let mut seen = Vec::new();
@@ -1067,7 +1272,23 @@ impl Graph {
             return Err(format!("« {} » n'a pas d'entrée {to_port}", b.kind.title()));
         };
         if out.ty != inp.ty {
-            return Err(format!("{} → {} : types différents", out.ty.name(), inp.ty.name()));
+            // un regroupement n'a pas de réponse à noter : le dire en clair
+            return Err(match (out.ty, inp.ty) {
+                (ValueType::Clusterer, _) => format!(
+                    "« {} » regroupe sans colonne à prédire : reliez-le à « {} », pas à « {} ».",
+                    a.kind.title(),
+                    BlockType::ClusterReport.title(),
+                    b.kind.title()
+                ),
+                (ValueType::Model, ValueType::Clusterer) => format!(
+                    "« {} » décrit les groupes de « {} » : « {} » prédit une réponse, notez-le avec « {} ».",
+                    b.kind.title(),
+                    BlockType::KMeans.title(),
+                    a.kind.title(),
+                    BlockType::Evaluate.title()
+                ),
+                _ => format!("{} → {} : types différents", out.ty.name(), inp.ty.name()),
+            });
         }
         if self.reaches(to, from) {
             return Err("Ce lien créerait une boucle".into());
@@ -1105,6 +1326,9 @@ impl Graph {
             }
             if n.kind == BlockType::SelectTarget && n.params.target.is_empty() {
                 out.push(format!("« {title} » : aucune colonne à prédire"));
+            }
+            if n.kind == BlockType::KMeans && n.params.k < 2 {
+                out.push(format!("« {title} » : il faut au moins 2 groupes"));
             }
         }
         if !self.nodes.iter().any(|n| n.kind.trains()) {
@@ -1268,5 +1492,120 @@ mod tests {
         // noté sur les lignes d'apprentissage : pas mises de côté
         g.connect(split, X_TRAIN, eval, X).unwrap();
         assert!(!g.evaluated_on_held_out(model));
+    }
+
+    #[test]
+    fn new_blocks_have_stable_keys_and_kmeans_is_not_a_model_that_predicts() {
+        for (kind, key) in [(BlockType::SelectFeatures, "select_features"), (BlockType::KMeans, "k_means"), (BlockType::ClusterReport, "cluster_report")] {
+            assert_eq!(kind.key(), key);
+            assert_eq!(BlockType::from_key(key), Some(kind));
+        }
+        let k = BlockType::KMeans;
+        assert!(k.is_clustering() && !k.is_model() && k.trains() && !k.is_classifier());
+        assert_eq!(k.category(), Category::Model);
+        assert_eq!(BlockType::ClusterReport.category(), Category::Eval);
+        // les ports viennent du moteur
+        assert_eq!(k.inputs().iter().map(|p| p.name).collect::<Vec<_>>(), [X]);
+        assert_eq!(k.outputs()[0].ty, ValueType::Clusterer);
+        assert_eq!(BlockType::SelectFeatures.outputs().iter().map(|p| p.name).collect::<Vec<_>>(), [X]);
+        // la recherche et la validation croisée ne proposent pas k-means
+        assert!(SearchModel::ALL.iter().all(|m| !m.kind().is_clustering()));
+        assert_eq!(Params::for_kind(k).k, 3);
+    }
+
+    #[test]
+    fn linking_kmeans_to_evaluate_or_a_model_to_the_cluster_report_is_explained() {
+        use ml::pipelines::block::CLUSTERER;
+        let mut g = Graph::default();
+        let kmeans = g.add(BlockType::KMeans, Point::ORIGIN);
+        let eval = g.add(BlockType::Evaluate, Point::ORIGIN);
+        let report = g.add(BlockType::ClusterReport, Point::ORIGIN);
+        let reg = g.add(BlockType::MultipleRegression, Point::ORIGIN);
+        let e = g.connect(kmeans, CLUSTERER, eval, MODEL).unwrap_err();
+        assert_eq!(e, "« K-moyennes » regroupe sans colonne à prédire : reliez-le à « Bilan des groupes », pas à « Évaluer ».");
+        let e = g.connect(reg, MODEL, report, CLUSTERER).unwrap_err();
+        assert!(e.starts_with("« Bilan des groupes » décrit les groupes de « K-moyennes »"), "{e}");
+        assert!(g.connect(kmeans, CLUSTERER, report, CLUSTERER).is_ok());
+    }
+
+    #[test]
+    fn penalties_reach_the_engine_blocks_and_the_ridge_keeps_its_l2() {
+        let p = |penalty, alpha, l1_ratio| Params { penalty, alpha, l1_ratio, ..Params::default() };
+        let engine_penalty = |kind: BlockType, params: &Params| match params.engine(kind) {
+            BlockKind::MultipleLinearRegression { penalty, .. } | BlockKind::LogisticRegression { penalty, .. } => penalty,
+            _ => panic!("pas un modèle pénalisable"),
+        };
+        for kind in [BlockType::MultipleRegression, BlockType::LogisticRegression] {
+            assert!(kind.has_penalty());
+            assert_eq!(engine_penalty(kind, &Params::default()), Penalty::None);
+            assert_eq!(engine_penalty(kind, &p(PenaltyChoice::L1, 0.1, 0.5)), Penalty::L1 { alpha: 0.1 });
+            assert_eq!(engine_penalty(kind, &p(PenaltyChoice::L2, 0.2, 0.5)), Penalty::L2 { alpha: 0.2 });
+            assert_eq!(engine_penalty(kind, &p(PenaltyChoice::ElasticNet, 0.3, 0.25)), Penalty::ElasticNet { alpha: 0.3, l1_ratio: 0.25 });
+        }
+        assert!(!BlockType::RidgeRegression.has_penalty());
+        assert_eq!(engine_penalty(BlockType::RidgeRegression, &Params { alpha: 2.0, ..Params::default() }), Penalty::L2 { alpha: 2.0 });
+        assert_eq!(penalty_text(Penalty::ElasticNet { alpha: 0.1, l1_ratio: 0.5 }), "Elastic Net · alpha 0,1 · part L1 0,5");
+        assert_eq!(penalty_text(Penalty::L1 { alpha: 0.0 }), "aucune");
+        for (alpha, ratio, choice) in [(0.0, Some(1.0), PenaltyChoice::None), (0.1, None, PenaltyChoice::L2), (0.1, Some(0.0), PenaltyChoice::L2), (0.1, Some(1.0), PenaltyChoice::L1), (0.1, Some(0.4), PenaltyChoice::ElasticNet)] {
+            assert_eq!(PenaltyChoice::from_search(alpha, ratio), choice, "{alpha} {ratio:?}");
+        }
+    }
+
+    #[test]
+    fn grid_and_validation_spaces_carry_the_penalty() {
+        // ridge : la part L1 n'est cherchée que si elle est donnée
+        let mut p = Params::default().with_preset(SearchModel::Ridge, Preset::Quick);
+        assert!(matches!(p.search_space(), SearchSpace::MultipleLinearRegression { l1_ratio: None, .. }));
+        let before = p.combinations();
+        p.grid_l1 = vec![0.0, 0.5, 1.0];
+        assert!(matches!(p.search_space(), SearchSpace::MultipleLinearRegression { l1_ratio: Some(ref r), .. } if r.len() == 3));
+        assert_eq!(p.combinations(), before * 3);
+        // logistique : sans force > 0, aucune pénalité (comme avant) ; sinon alpha et part L1
+        let mut p = Params::default().with_preset(SearchModel::Logistic, Preset::Quick);
+        assert_eq!(p.grid_logistic_alpha, [0.0]);
+        assert!(matches!(p.search_space(), SearchSpace::LogisticRegression { alpha: None, l1_ratio: None, .. }));
+        p.grid_logistic_alpha = vec![0.0, 0.1];
+        p.grid_l1 = vec![0.0, 1.0];
+        assert!(matches!(p.search_space(), SearchSpace::LogisticRegression { alpha: Some(ref a), l1_ratio: Some(ref r), .. } if a.len() == 2 && r.len() == 2));
+        assert_eq!(p.combinations(), p.grid_lr.len() * p.grid_epochs.len() * 4);
+        // validation croisée d'une logistique : la pénalité choisie
+        let fixed = |penalty| Params { search_model: SearchModel::Logistic, penalty, alpha: 0.2, l1_ratio: 0.3, ..Params::default() }.fixed_space();
+        assert!(matches!(fixed(PenaltyChoice::None), SearchSpace::LogisticRegression { alpha: None, .. }));
+        assert!(matches!(fixed(PenaltyChoice::L1), SearchSpace::LogisticRegression { alpha: Some(ref a), l1_ratio: Some(ref r), .. } if a == &[0.2] && r == &[1.0]));
+        assert!(matches!(fixed(PenaltyChoice::ElasticNet), SearchSpace::LogisticRegression { l1_ratio: Some(ref r), .. } if r == &[0.3]));
+    }
+
+    #[test]
+    fn the_label_of_a_kmeans_block_is_found_upstream_through_the_preparation() {
+        use ml::pipelines::block::{X_TRAIN, Y};
+        let mut g = Graph::default();
+        let load = g.add(BlockType::LoadCsv, Point::ORIGIN);
+        let select = g.add(BlockType::SelectFeatures, Point::ORIGIN);
+        let impute = g.add(BlockType::Impute, Point::ORIGIN);
+        let norm = g.add(BlockType::Normalisation, Point::ORIGIN);
+        let kmeans = g.add(BlockType::KMeans, Point::ORIGIN);
+        g.connect(load, DATASET, select, DATASET).unwrap();
+        g.connect(select, X, impute, X).unwrap();
+        g.connect(impute, X, norm, X).unwrap();
+        g.connect(norm, X, kmeans, X).unwrap();
+        assert_eq!(g.cluster_label(kmeans), Ok(None));
+        g.node_mut(select).unwrap().params.target = "espece".into();
+        assert_eq!(g.cluster_label(kmeans), Ok(Some(("espece".into(), select))));
+        // « Choisir la cible » : sa cible sert d'étiquette
+        let target = g.add(BlockType::SelectTarget, Point::ORIGIN);
+        g.node_mut(target).unwrap().params.target = "prix".into();
+        g.connect(load, DATASET, target, DATASET).unwrap();
+        g.connect(target, X, norm, X).unwrap();
+        assert_eq!(g.cluster_label(kmeans), Ok(Some(("prix".into(), target))));
+        // après « Séparer » : pas de tableau
+        let split = g.add(BlockType::TrainTestSplit, Point::ORIGIN);
+        g.connect(target, X, split, X).unwrap();
+        g.connect(target, Y, split, Y).unwrap();
+        g.connect(split, X_TRAIN, kmeans, X).unwrap();
+        assert!(g.cluster_label(kmeans).is_err());
+        // une étiquette texte reste du texte pour « Encoder le texte »
+        let encode = g.add(BlockType::OneHotEncode, Point::ORIGIN);
+        g.connect(encode, DATASET, select, DATASET).unwrap();
+        assert_eq!(g.targets_after(encode), ["espece"]);
     }
 }

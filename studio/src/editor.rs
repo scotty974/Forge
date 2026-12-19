@@ -387,6 +387,15 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
         BlockType::SelectTarget => {
             vec![("cible".into(), if p.target.is_empty() { "—".into() } else { fmt::clip(&p.target, 16) })]
         }
+        BlockType::SelectFeatures => {
+            vec![("étiquette".into(), if p.target.is_empty() { "aucune".into() } else { fmt::clip(&p.target, 15) })]
+        }
+        BlockType::KMeans => vec![
+            ("groupes".into(), p.k.to_string()),
+            ("essais".into(), fmt::int(p.n_init)),
+            ("graine".into(), p.seed.to_string()),
+        ],
+        BlockType::ClusterReport => vec![("mesures".into(), "inertie, silhouette".into())],
         BlockType::TrainTestSplit => vec![
             ("test size".into(), format!("{} %", (p.test_size * 100.0).round())),
             ("mélange".into(), if p.shuffle { "oui".into() } else { "non".into() }),
@@ -410,6 +419,8 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
             ];
             if node.kind == BlockType::RidgeRegression {
                 rows.push(("alpha".into(), fmt::short(p.alpha)));
+            } else {
+                rows.push(("pénalité".into(), penalty_short(p)));
             }
             rows
         }
@@ -436,6 +447,17 @@ fn footer(app: &App, node: &Node) -> Vec<(String, String)> {
                 .is_some_and(BlockType::is_classifier);
             vec![("mesures".into(), if classifier { "bonnes réponses".into() } else { "R², écart moyen".into() })]
         }
+    }
+}
+
+/// La pénalité en quelques caractères : « aucune », « L1 · 0,1 », « EN · 0,1 · 0,5 ».
+fn penalty_short(p: &crate::graph::Params) -> String {
+    use crate::graph::PenaltyChoice;
+    match p.penalty {
+        PenaltyChoice::None => "aucune".into(),
+        PenaltyChoice::L1 => format!("L1 · {}", fmt::short(p.alpha)),
+        PenaltyChoice::L2 => format!("L2 · {}", fmt::short(p.alpha)),
+        PenaltyChoice::ElasticNet => format!("EN · {} · {}", fmt::short(p.alpha), fmt::short(p.l1_ratio)),
     }
 }
 
@@ -546,6 +568,23 @@ fn draw_node(frame: &mut Frame, app: &App, node: &Node) {
             align_x: alignment::Horizontal::Right.into(),
             ..label_text(&fold, Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
         });
+    }
+
+    // « K-moyennes » : l'essai en cours, puis la courbe des k
+    if node.kind == BlockType::KMeans && run == NodeRun::Running {
+        let line = match (app.curve_progress.get(&node.id), app.search_progress.get(&node.id)) {
+            (Some(&(done, total)), _) => Some(("courbe des k", done, total)),
+            (None, Some(&(done, total))) => Some(("essai", done, total)),
+            _ => None,
+        };
+        if let Some((label, done, total)) = line {
+            y += 4.0;
+            frame.fill_text(label_text(label, Point::new(p.x + 14.0, y), 12.0, style::COPPER));
+            frame.fill_text(Text {
+                align_x: alignment::Horizontal::Right.into(),
+                ..label_text(&format!("{} / {}", fmt::int(done + 1), fmt::int(total)), Point::new(p.x + NODE_W - 14.0, y), 12.0, style::COPPER)
+            });
+        }
     }
 
     // pendant la recherche : entraînement en cours sur le total, puis les passes du ré-entraînement

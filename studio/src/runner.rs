@@ -20,6 +20,7 @@ use ml::{
         knn::{Ballot, KNearestNeighbors, nearest},
         regression_logistic::LogisticRegression,
     },
+    cluster::{Clusterer, kmeans::{ElbowPoint, KMeans, elbow_curve}},
     input_treat::{dataset::{Dataset, TextColumn}, loader::load_csv},
     metrics::{
         classification::{
@@ -31,8 +32,10 @@ use ml::{
     },
     model::{
         callback::Control,
+        evaluate::evaluate_clusters,
         explain::{Explanation, explain_linear},
         model::Model,
+        penalty::Penalty,
         persist::ModelFile,
     },
     model_selection::{
@@ -40,10 +43,10 @@ use ml::{
         grid_search::{GridSearchReport, ParamValue},
         kfold::SplitKind,
         scoring::Scoring,
-        search_space::{ALPHA, EPOCHS, K, LR, MAX_DEPTH, MIN_SAMPLES_SPLIT},
+        search_space::{ALPHA, EPOCHS, K, L1_RATIO, LR, MAX_DEPTH, MIN_SAMPLES_SPLIT},
     },
     pipelines::{
-        block::{BlockKind, DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, X_RAW, Y, Y_TEST, Y_TRAIN},
+        block::{BlockKind, CLUSTERER, DATASET, MODEL, REPORT, SEARCH, VALIDATION, X, X_RAW, Y, Y_TEST, Y_TRAIN},
         executor::{ExecEvent, execute_with},
         graph::{NodeId as LibId, Pipeline},
         value::Value,
@@ -53,7 +56,7 @@ use ml::{
 };
 
 use crate::classes::{Classes, averaged};
-use crate::graph::{BlockType, FoldPrep, Graph, Node, Params};
+use crate::graph::{BlockType, FoldPrep, Graph, Node, Params, PenaltyChoice};
 
 /// Pause, arrêt de l'entraînement et annulation, partagés avec l'interface.
 #[derive(Debug, Default)]
@@ -128,6 +131,10 @@ pub enum RunEvent {
     /// (`done == total` : ré-entraînement du meilleur en cours).
     /// « Validation croisée » : `done` plis sur `total` sont notés, jamais `done == total`.
     Progress { node: usize, done: usize, total: usize },
+    /// « K-moyennes », après son entraînement : la courbe des k (inertie et silhouette de
+    /// chaque nombre de groupes) en est à `done` calculs sur `total`. Le bloc repasse « en
+    /// cours » jusqu'à son `Finished`.
+    Curve { node: usize, done: usize, total: usize },
     Finished(usize),
     Done(Arc<RunResult>),
     Failed(String),
@@ -168,6 +175,39 @@ impl RunResult {
             Some(NodeOutput::Eval(e)) => Some(e),
             _ => None,
         }
+    }
+
+    /// Les groupes d'un bloc « K-moyennes ».
+    pub fn clusters(&self, id: usize) -> Option<&ClusterOut> {
+        match self.nodes.get(&id) {
+            Some(NodeOutput::Clusters(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Le fichier d'un modèle de regroupement, comme `model_json`.
+    pub fn clusters_json(&self, id: usize) -> Result<String, String> {
+        #[derive(serde::Serialize)]
+        struct Export<'a> {
+            #[serde(flatten)]
+            file: &'a ml::model::persist::ModelFile,
+            #[serde(flatten)]
+            about: serde_json::Value,
+        }
+        let c = self.clusters(id).ok_or("aucun regroupement")?;
+        let file = c.file.as_deref().map_err(String::clone)?;
+        let about = serde_json::json!({
+            "training": {
+                "block": BlockType::KMeans.key(),
+                "k": c.centers.len(),
+                "n_init": c.n_init,
+                "inertia": c.inertia,
+                "silhouette": c.silhouette,
+                "sizes": c.sizes,
+                "n_train": c.x.len(),
+            },
+        });
+        serde_json::to_string_pretty(&Export { file, about }).map_err(|e| e.to_string())
     }
 
     /// L'évaluation du modèle du bloc `model`.
@@ -268,6 +308,66 @@ pub enum NodeOutput {
     /// « Validation croisée » : le score de chaque pli, sans modèle.
     Validation(ValidationOut),
     Eval(EvalOut),
+    /// « Choisir les colonnes » : colonnes gardées, et l'étiquette écartée s'il y en a une.
+    Features { features: usize, label: Option<String> },
+    /// « K-moyennes » : les groupes, leur bilan et la courbe des k.
+    Clusters(ClusterOut),
+    /// « Bilan des groupes » : le bilan des groupes du bloc `model`, sur les lignes reçues.
+    ClusterReport { model: usize, inertia: f32, silhouette: Option<f32>, sizes: Vec<usize> },
+}
+
+/// Résultat de « K-moyennes ».
+#[derive(Debug, Clone)]
+pub struct ClusterOut {
+    pub n_init: usize,
+    pub duration: Duration,
+    /// Noms des colonnes, dans l'ordre de `x` et des centres.
+    pub features: Vec<String>,
+    /// Les lignes regroupées et leurs centres, dans l'espace d'entrée du modèle (normalisé
+    /// si une normalisation précède : voir `scaling`).
+    pub x: Vec<Vec<f32>>,
+    pub centers: Vec<Vec<f32>>,
+    /// Le groupe de chaque ligne de `x`.
+    pub clusters: Vec<usize>,
+    pub sizes: Vec<usize>,
+    pub inertia: f32,
+    /// Silhouette moyenne (au plus 2 000 lignes), `None` si elle n'a pas de sens.
+    pub silhouette: Option<f32>,
+    /// Moyenne et écart-type de chaque colonne, si les données ont été normalisées : les
+    /// axes du nuage de points sont alors gradués en valeurs du fichier.
+    pub scaling: Option<(Vec<f32>, Vec<f32>)>,
+    /// Inertie et silhouette pour k = 2 à 10 (moins s'il y a peu de lignes différentes), ou
+    /// pourquoi la courbe manque.
+    pub curve: Result<Vec<ElbowPoint>, String>,
+    /// Groupes × étiquette connue ; `None` sans étiquette, `Some(Err)` si le tableau n'a pas
+    /// pu être fait.
+    pub labels: Option<Result<LabelTable, String>>,
+    /// Le modèle et sa préparation, prêts à enregistrer (fichier version 3).
+    pub file: Result<Arc<ModelFile>, String>,
+}
+
+impl ClusterOut {
+    pub fn k(&self) -> usize {
+        self.centers.len()
+    }
+
+    /// Un centre en valeurs du fichier (ramené de l'échelle normalisée s'il le faut).
+    pub fn unscaled(&self, row: &[f32]) -> Vec<f32> {
+        match &self.scaling {
+            Some((mean, std)) => row.iter().zip(mean).zip(std).map(|((v, m), s)| v * s + m).collect(),
+            None => row.to_vec(),
+        }
+    }
+}
+
+/// Combien de lignes de chaque étiquette dans chaque groupe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelTable {
+    pub column: String,
+    /// Les étiquettes, triées (texte), ou en ordre croissant (nombres).
+    pub names: Vec<String>,
+    /// `counts[groupe][étiquette]`.
+    pub counts: Vec<Vec<usize>>,
 }
 
 /// Résultat de « Validation croisée ».
@@ -405,6 +505,7 @@ pub fn param_name(name: &str) -> &str {
         LR => "lr",
         EPOCHS => "epochs",
         ALPHA => "alpha",
+        L1_RATIO => "part L1",
         K => "k",
         MAX_DEPTH => "profondeur",
         MIN_SAMPLES_SPLIT => "découpe dès",
@@ -441,7 +542,7 @@ pub fn settings_label(node: &Node) -> String {
     if kind == BlockType::RidgeRegression {
         params.push((ALPHA, ParamValue::F32(p.alpha)));
     }
-    if kind == BlockType::KNearestNeighbors {
+    if kind == BlockType::KNearestNeighbors || kind == BlockType::KMeans {
         params.push((K, ParamValue::Usize(p.k)));
     }
     if kind.is_tree() {
@@ -451,6 +552,13 @@ pub fn settings_label(node: &Node) -> String {
     let mut s = params_label(params.into_iter());
     if kind.is_tree() && p.deep {
         s.insert_str(0, "profondeur sans limite · ");
+    }
+    // sans pénalité, le libellé reste celui d'avant
+    if kind.has_penalty() && p.penalty != PenaltyChoice::None {
+        s.push_str(&format!(" · pénalité {}", crate::graph::penalty_text(p.model_penalty(kind))));
+    }
+    if kind == BlockType::KMeans {
+        s.push_str(&format!(" · essais {} · graine {}", crate::fmt::int(p.n_init), p.seed));
     }
     if kind.is_iterative()
         && let Some(tol) = p.tol()
@@ -529,6 +637,8 @@ impl StopReason {
 #[derive(Debug, Clone)]
 pub struct ModelOut {
     pub kind: BlockType,
+    /// La pénalité appliquée aux poids (`Penalty::None` pour les modèles sans pénalité).
+    pub penalty: Penalty,
     pub epochs: usize,
     pub max_epochs: usize,
     pub stop: StopReason,
@@ -1131,10 +1241,11 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
                 let all = dataset.headers().to_vec();
                 let all_texts: Vec<String> = dataset.text_columns().iter().map(|t| t.name().to_string()).collect();
                 // les cibles en aval (directement ou après « Encoder le texte ») ne sont jamais retirées
+                // (les étiquettes écartées par « Choisir les colonnes » non plus)
                 let targets: Vec<String> = graph
                     .nodes
                     .iter()
-                    .filter(|n| n.kind == BlockType::SelectTarget)
+                    .filter(|n| n.kind == BlockType::SelectTarget || (n.kind == BlockType::SelectFeatures && !n.params.target.is_empty()))
                     .filter(|n| graph.upstream(n.id, |k| k == BlockType::LoadCsv) == Some(node.id))
                     .map(|n| n.params.target.clone())
                     .collect();
@@ -1216,6 +1327,15 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         connect_raw_rows(graph, &mut p, &gui_to_lib, *id, prep)?;
     }
 
+    // l'étiquette connue doit exister dans le fichier
+    for node in graph.nodes.iter().filter(|n| n.kind == BlockType::SelectFeatures && !n.params.target.is_empty()) {
+        if let Some(load) = graph.upstream(node.id, |k| k == BlockType::LoadCsv)
+            && !texts[&load].contains(&node.params.target)
+            && !headers[&load].contains(&node.params.target)
+        {
+            return Err(format!("Colonne étiquette « {} » introuvable.", node.params.target));
+        }
+    }
     // la cible doit exister dans le fichier
     for node in graph
         .nodes
@@ -1238,7 +1358,7 @@ fn compile(graph: &Graph) -> Result<Compiled, String> {
         // « Évaluer » peut lire les réponses d'un second fichier
         let model = match node.kind {
             BlockType::Evaluate => graph.input_link(node.id, MODEL).and_then(|l| graph.model_kind(l.from)),
-            _ if node.kind.trains() => Some(node.model_kind()),
+            _ if node.kind.trains() && !node.kind.is_clustering() => Some(node.model_kind()),
             _ => None,
         };
         let (Some(model), Some(select)) = (model, graph.target_of(node.id)) else { continue };
@@ -1402,6 +1522,12 @@ pub fn run(graph: Graph, controls: Arc<Controls>, tx: UnboundedSender<RunEvent>)
     let parallelism = controls.parallelism.clone().with_pause({
         let c = controls.clone();
         Arc::new(move || c.paused.load(Ordering::Relaxed) && !c.stop.load(Ordering::Relaxed) && !c.cancel.load(Ordering::Relaxed))
+    })
+    // « Annuler » arrête aussi les entraînements parallèles en cours, sans attendre la fin
+    // de celui que les autres attendent
+    .with_cancel({
+        let c = controls.clone();
+        Arc::new(move || c.cancel.load(Ordering::Relaxed))
     });
     let last = match run_with_parallelism(&graph, &controls, parallelism, &|ev| {
         let _ = tx.unbounded_send(ev);
@@ -1572,6 +1698,26 @@ fn run_with_parallelism(graph: &Graph, controls: &Controls, parallelism: Paralle
                 test: ctx.value(lib, Y_TEST)?.as_target().map_err(err)?.len(),
             },
             BlockType::Normalisation => NodeOutput::Norm,
+            BlockType::SelectFeatures => NodeOutput::Features {
+                features: ctx.value(lib, X)?.as_features().map_err(err)?.first().map_or(0, Vec::len),
+                label: (!node.params.target.is_empty()).then(|| node.params.target.clone()),
+            },
+            BlockType::KMeans => {
+                let mut out = ctx.clusters(node.id, durations.get(&lib))?;
+                out.curve = ctx.curve(node, &parallelism, controls, send)?;
+                send(RunEvent::Finished(node.id));
+                NodeOutput::Clusters(out)
+            }
+            BlockType::ClusterReport => {
+                let report = ctx.value(lib, REPORT)?.as_cluster_report().map_err(err)?;
+                let model = graph.input_link(node.id, CLUSTERER).ok_or("Aucun regroupement relié")?;
+                NodeOutput::ClusterReport {
+                    model: model.from,
+                    inertia: report.inertia,
+                    silhouette: report.silhouette,
+                    sizes: report.sizes.clone(),
+                }
+            }
             BlockType::OneHotEncode => {
                 let before = ctx.input(node.id, DATASET)?.as_dataset().map_err(err)?;
                 let after = ctx.value(lib, DATASET)?.as_dataset().map_err(err)?;
@@ -1913,7 +2059,7 @@ impl Extract<'_> {
     /// Noms des `n` variables reçues par un bloc, dans l'ordre des colonnes de `x`.
     fn feature_names(&self, gui: usize, n: usize) -> Vec<String> {
         self.graph
-            .upstream(gui, |k| k == BlockType::SelectTarget)
+            .upstream(gui, |k| matches!(k, BlockType::SelectTarget | BlockType::SelectFeatures))
             .map(|s| self.features(s))
             .filter(|f| f.len() == n)
             .unwrap_or_else(|| (1..=n).map(|i| format!("x{i}")).collect())
@@ -1936,6 +2082,18 @@ impl Extract<'_> {
             if let Ok(v) = best.get_f32(ALPHA) {
                 params.alpha = v;
             }
+            // la pénalité de la meilleure combinaison (régressions multiple et logistique)
+            if matches!(params.search_model, crate::graph::SearchModel::Ridge | crate::graph::SearchModel::Logistic)
+                && let Ok(alpha) = best.get_f32(ALPHA)
+            {
+                let ratio = best.get_f32(L1_RATIO).ok();
+                params.penalty = PenaltyChoice::from_search(alpha, ratio);
+                params.l1_ratio = ratio.unwrap_or(0.0);
+                // alpha 0 sur une ridge : « aucune », pas la L2 par défaut du bloc
+                if params.penalty == PenaltyChoice::None && params.search_model == crate::graph::SearchModel::Ridge {
+                    params.penalty = PenaltyChoice::L2;
+                }
+            }
             if let Ok(v) = best.get_usize(K) {
                 params.k = v;
             }
@@ -1953,7 +2111,18 @@ impl Extract<'_> {
     /// Le fichier du modèle de `gui` : il reçoit des lignes telles que dans le CSV. Les
     /// étapes sont réapprises sur les mêmes lignes que leurs blocs, donc à l'identique.
     fn model_file(&self, gui: usize, model: &dyn Model, features: Vec<String>) -> Result<ModelFile, String> {
-        let mut file = ModelFile::new(model, features).map_err(err)?.with_class_names(self.input(gui, Y)?.class_names());
+        let file = ModelFile::new(model, features).map_err(err)?.with_class_names(self.input(gui, Y)?.class_names());
+        self.with_preparation(gui, file)
+    }
+
+    /// Le fichier d'un regroupement de `gui` (version 3), avec la même préparation.
+    fn clusterer_file(&self, gui: usize, model: &dyn Clusterer, features: Vec<String>) -> Result<ModelFile, String> {
+        let file = ModelFile::new_clusterer(model, features).map_err(err)?;
+        self.with_preparation(gui, file)
+    }
+
+    /// Ajoute au fichier de `gui` ses étapes de préparation, sa cible et ses encodeurs.
+    fn with_preparation(&self, gui: usize, mut file: ModelFile) -> Result<ModelFile, String> {
         for id in self.graph.fold_prep(gui).map(|p| p.steps).unwrap_or_default() {
             let node = self.graph.node(id).ok_or("Bloc introuvable")?;
             let x = self.input(id, X)?.as_features().map_err(err)?;
@@ -1967,8 +2136,9 @@ impl Extract<'_> {
                 file.with_step(&scaler)
             };
         }
-        let Some(select) = self.graph.upstream(gui, |k| k == BlockType::SelectTarget) else { return Ok(file) };
-        if let Some(n) = self.graph.node(select) {
+        let Some(select) = self.graph.upstream(gui, |k| matches!(k, BlockType::SelectTarget | BlockType::SelectFeatures)) else { return Ok(file) };
+        // une étiquette écartée par « Choisir les colonnes » n'est pas une cible
+        if let Some(n) = self.graph.node(select).filter(|n| n.kind == BlockType::SelectTarget) {
             file = file.with_target(n.params.target.clone());
         }
         // les blocs « Encoder le texte » entre le CSV et la cible
@@ -2024,7 +2194,7 @@ impl Extract<'_> {
                 }
                 (vec![0.0; if multi { 0 } else { n_features }], 0.0)
             } else {
-                let mut replay = LogisticRegression::new(params.lr, losses.len());
+                let mut replay = LogisticRegression::new(params.lr, losses.len()).with_penalty(params.model_penalty(kind));
                 replay.fit(x_train, y_train).map_err(err)?;
                 class_weights = replay.class_weights().to_vec();
                 class_biases = replay.class_biases().to_vec();
@@ -2079,6 +2249,7 @@ impl Extract<'_> {
 
         Ok(ModelOut {
             kind,
+            penalty: params.model_penalty(kind),
             epochs: if kind.is_iterative() {
                 losses.len()
             } else {
@@ -2111,6 +2282,135 @@ impl Extract<'_> {
         })
     }
 }
+
+impl Extract<'_> {
+    /// Les groupes d'un bloc « K-moyennes » : centres, bilan, étiquettes et fichier. La
+    /// courbe des k est calculée à part (`curve`).
+    fn clusters(&self, gui: usize, duration: Option<&Duration>) -> Result<ClusterOut, String> {
+        let lib = self.c.gui_to_lib[&gui];
+        let value = self.value(lib, CLUSTERER)?;
+        let model = value.as_clusterer().map_err(err)?;
+        let x = self.input(gui, X)?.as_features().map_err(err)?;
+        let report = evaluate_clusters(model, x).map_err(err)?;
+        let n_features = x.first().map_or(0, Vec::len);
+        let features = self.feature_names(gui, n_features);
+        let scaling = match self.graph.normalizer_of(gui, X) {
+            Some(norm) => Some(mean_std(self.input(norm, X)?.as_features().map_err(err)?)),
+            None => None,
+        };
+        let params = &self.graph.node(gui).ok_or("Bloc introuvable")?.params;
+        let labels = match self.graph.cluster_label(gui) {
+            Ok(None) => None,
+            Ok(Some((column, select))) => Some(self.label_table(select, &column, &report.clusters, report.sizes.len())),
+            Err(why) => Some(Err(why)),
+        };
+        let file = self.clusterer_file(gui, model, features.clone()).map(Arc::new);
+        Ok(ClusterOut {
+            n_init: params.n_init,
+            duration: duration.copied().unwrap_or_default(),
+            features,
+            x: x.to_vec(),
+            centers: model.centers().to_vec(),
+            clusters: report.clusters,
+            sizes: report.sizes,
+            inertia: report.inertia,
+            silhouette: report.silhouette,
+            scaling,
+            curve: Err(String::new()),
+            labels,
+            file,
+        })
+    }
+
+    /// Groupes × étiquette : la colonne `column` du dataset que reçoit `select`, ligne à
+    /// ligne avec les groupes (même nombre de lignes : rien ne les a séparées).
+    fn label_table(&self, select: usize, column: &str, clusters: &[usize], k: usize) -> Result<LabelTable, String> {
+        let dataset = self.input(select, DATASET)?.as_dataset().map_err(err)?;
+        let values: Vec<String> = match dataset.text_column(column) {
+            Ok(text) => text.values().iter().map(|v| v.trim().to_string()).collect(),
+            Err(_) => dataset.column(column).map_err(err)?.iter().map(|v| if v.is_nan() { String::new() } else { crate::fmt::exact(*v) }).collect(),
+        };
+        if values.len() != clusters.len() {
+            return Err(format!("« {column} » n'a pas autant de lignes que les groupes : le tableau ne peut pas les apparier."));
+        }
+        let numeric = dataset.text_column(column).is_err();
+        let mut names: Vec<String> = values.clone();
+        names.sort();
+        names.dedup();
+        // des nombres : dans l'ordre croissant (les cases vides en dernier)
+        if numeric {
+            let number = |s: &String| if s.is_empty() { f64::INFINITY } else { crate::fmt::parse(s).map_or(f64::INFINITY, f64::from) };
+            names.sort_by(|a, b| number(a).total_cmp(&number(b)));
+        }
+        const MAX_LABELS: usize = 30;
+        if names.len() > MAX_LABELS {
+            return Err(format!(
+                "« {column} » a {} valeurs différentes : le tableau en compare au plus {MAX_LABELS}.",
+                crate::fmt::int(names.len())
+            ));
+        }
+        let index: HashMap<&str, usize> = names.iter().enumerate().map(|(j, n)| (n.as_str(), j)).collect();
+        let mut counts = vec![vec![0; names.len()]; k];
+        for (v, &c) in values.iter().zip(clusters) {
+            if let (Some(row), Some(&j)) = (counts.get_mut(c), index.get(v.as_str())) {
+                row[j] += 1;
+            }
+        }
+        // les cases vides : nommées
+        let names = names.into_iter().map(|n| if n.is_empty() { "(vide)".to_string() } else { n }).collect();
+        Ok(LabelTable { column: column.to_string(), names, counts })
+    }
+
+    /// La courbe des k d'un bloc « K-moyennes » : mêmes réglages, k = 2 à 10 (jusqu'au k
+    /// choisi s'il est plus grand, 20 au plus), sans dépasser le nombre de lignes
+    /// différentes. Racontée par `RunEvent::Curve` ; la pause l'attend, « Arrêter » la
+    /// coupe (le reste du résultat est gardé), « Annuler » arrête tout.
+    fn curve(&self, node: &Node, parallelism: &Parallelism, controls: &Controls, send: &dyn Fn(RunEvent)) -> Result<Result<Vec<ElbowPoint>, String>, String> {
+        let x = self.input(node.id, X)?.as_features().map_err(err)?;
+        let distinct = {
+            let mut seen = std::collections::HashSet::new();
+            for r in x {
+                seen.insert(r.iter().map(|v| if *v == 0.0 { 0 } else { v.to_bits() }).collect::<Vec<u32>>());
+                if seen.len() > CURVE_K_MAX {
+                    break;
+                }
+            }
+            seen.len()
+        };
+        let p = &node.params;
+        let k_max = p.k.clamp(CURVE_K, CURVE_K_MAX).min(distinct);
+        if k_max < 2 {
+            return Ok(Err("Moins de deux lignes différentes : pas de courbe à tracer.".into()));
+        }
+        let ks: Vec<usize> = (2..=k_max).collect();
+        let template = KMeans::new(1).with_max_iter(p.max_iter).with_n_init(p.n_init).with_seed(p.seed).with_parallelism(parallelism.clone());
+        let mut stopped = false;
+        // un « Arrêter » resté levé visait l'entraînement, déjà fini : pas la courbe
+        controls.stop.store(false, Ordering::Relaxed);
+        let curve = elbow_curve(&template, x, &ks, &mut |done, total| {
+            send(RunEvent::Curve { node: node.id, done, total });
+            wait_while_paused(controls);
+            if controls.cancel.load(Ordering::Relaxed) {
+                return Control::Stop;
+            }
+            if controls.stop.swap(false, Ordering::Relaxed) {
+                stopped = true;
+                return Control::Stop;
+            }
+            Control::Continue
+        });
+        match curve {
+            Ok(points) => Ok(Ok(points)),
+            Err(e) if controls.cancel.load(Ordering::Relaxed) => Err(err(e)),
+            Err(_) if stopped => Ok(Err("Courbe arrêtée avant la fin : relancez l'entraînement pour la voir.".into())),
+            Err(e) => Ok(Err(err(e))),
+        }
+    }
+}
+
+/// La courbe des k va au moins jusqu'à 10 groupes, au plus jusqu'à 20.
+pub const CURVE_K: usize = 10;
+pub const CURVE_K_MAX: usize = 20;
 
 /// Moyenne et écart-type (population), comme `StandardScaler`.
 fn mean_std(x: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
@@ -3942,6 +4242,7 @@ mod tests {
         };
         let model = ModelOut {
             kind: BlockType::KNearestNeighbors,
+            penalty: Penalty::None,
             epochs: 1,
             max_epochs: 1,
             stop: StopReason::Direct,
@@ -4672,5 +4973,268 @@ mod tests {
         assert!(e.contains("Le découpage stratifié ne vaut que pour une catégorie"), "{e}");
         let e = fail(rare(), SearchModel::Knn, |p| p.k = 55);
         assert!(e.contains("55 voisins"), "{e}");
+    }
+
+    // ---------- k-moyennes ----------
+
+    /// Trois paquets de lignes bien séparés, une espèce en texte et un lot en nombre.
+    fn flowers_csv(name: &str) -> String {
+        let mut s = String::from("longueur,largeur,lot,espece\n");
+        for i in 0..60 {
+            let (cx, cy, name) = [(1.0, 1.0, "lys"), (6.0, 2.0, "rose"), (3.0, 8.0, "tulipe")][i % 3];
+            let jitter = (i as f32 * 0.37).sin() * 0.4;
+            s.push_str(&format!("{},{},{},{name}\n", cx + jitter, cy - jitter, i % 2));
+        }
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, s).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Charger → Choisir les colonnes (étiquette `label`) → Normaliser → K-moyennes → Bilan.
+    fn kmeans_graph(path: String, label: &str, k: usize) -> (Graph, usize, usize) {
+        use ml::pipelines::block::CLUSTERER;
+        let mut g = Graph::default();
+        let load = g.add(BlockType::LoadCsv, iced::Point::ORIGIN);
+        let select = g.add(BlockType::SelectFeatures, iced::Point::ORIGIN);
+        let norm = g.add(BlockType::Normalisation, iced::Point::ORIGIN);
+        let kmeans = g.add(BlockType::KMeans, iced::Point::ORIGIN);
+        let report = g.add(BlockType::ClusterReport, iced::Point::ORIGIN);
+        g.node_mut(load).unwrap().params.path = path;
+        g.node_mut(select).unwrap().params.target = label.into();
+        g.node_mut(kmeans).unwrap().params.k = k;
+        for (a, ap, b, bp) in [
+            (load, DATASET, select, DATASET),
+            (select, X, norm, X),
+            (norm, X, kmeans, X),
+            (kmeans, CLUSTERER, report, CLUSTERER),
+            (norm, X, report, X),
+        ] {
+            g.connect(a, ap, b, bp).unwrap();
+        }
+        (g, kmeans, report)
+    }
+
+    #[test]
+    fn kmeans_gives_groups_a_curve_a_label_table_and_a_version_3_file() {
+        let (g, kmeans, report) = kmeans_graph(flowers_csv("forge_studio_kmeans.csv"), "espece", 3);
+        let curve_events = Mutex::new(Vec::new());
+        let r = run_with(&g, &Controls::default(), &|e| {
+            if let RunEvent::Curve { node, done, total } = e {
+                curve_events.lock().unwrap().push((node, done, total));
+            }
+        })
+        .unwrap();
+        let c = r.clusters(kmeans).unwrap();
+        // l'étiquette texte n'entre pas dans le calcul : les deux colonnes et le lot
+        assert_eq!(c.features, ["longueur", "largeur", "lot"]);
+        assert_eq!((c.k(), c.x.len(), c.sizes.iter().sum::<usize>()), (3, 60, 60));
+        assert!(c.scaling.is_some());
+        // chaque groupe ne contient qu'une espèce
+        let t = c.labels.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((t.column.as_str(), t.names.clone()), ("espece", vec!["lys".to_string(), "rose".into(), "tulipe".into()]));
+        for row in &t.counts {
+            assert_eq!(row.iter().filter(|n| **n > 0).count(), 1, "{:?}", t.counts);
+        }
+        // la courbe : k = 2 à 10, mêmes réglages ; son point k = 3 est le modèle du bloc
+        let curve = c.curve.as_ref().unwrap();
+        assert_eq!(curve.iter().map(|p| p.k).collect::<Vec<_>>(), (2..=10).collect::<Vec<_>>());
+        let three = curve.iter().find(|p| p.k == 3).unwrap();
+        assert_eq!(three.inertia, c.inertia);
+        assert_eq!(three.silhouette, c.silhouette);
+        assert!(c.silhouette.unwrap() > curve[0].silhouette.unwrap(), "trois groupes valent mieux que deux");
+        // progression : 9 k × 10 essais, puis 9 silhouettes, dans l'ordre
+        let events = curve_events.into_inner().unwrap();
+        assert_eq!(events, (0..99).map(|d| (kmeans, d, 99)).collect::<Vec<_>>());
+        // le bilan relié dit la même chose
+        match r.nodes.get(&report) {
+            Some(NodeOutput::ClusterReport { model, inertia, silhouette, sizes }) => {
+                assert_eq!((*model, *inertia, *silhouette, sizes), (kmeans, c.inertia, c.silhouette, &c.sizes));
+            }
+            other => panic!("{other:?}"),
+        }
+        // le fichier : version 3, relu comme un regroupement, qui reprend les lignes brutes
+        let json = r.clusters_json(kmeans).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["version"].as_u64(), v["model"]["type"].as_str()), (Some(3), Some("k_means")));
+        assert_eq!(v["training"]["k"], 3);
+        let file = ModelFile::from_json(&json).unwrap();
+        assert!(file.target.is_none());
+        let ml::model::persist::LoadedEstimator::Clusterer(model) = file.build_estimator().unwrap() else { panic!("un regroupement") };
+        let prepared: Vec<Vec<f32>> = (0..60)
+            .map(|i| {
+                let (cx, cy) = [(1.0_f32, 1.0_f32), (6.0, 2.0), (3.0, 8.0)][i % 3];
+                let jitter = (i as f32 * 0.37).sin() * 0.4;
+                let record = HashMap::from([
+                    ("longueur".to_string(), (cx + jitter).to_string()),
+                    ("largeur".to_string(), (cy - jitter).to_string()),
+                    ("lot".to_string(), (i % 2).to_string()),
+                    ("espece".to_string(), "ignorée".to_string()),
+                ]);
+                file.row(&record).unwrap()
+            })
+            .collect();
+        assert_eq!(model.predict(&prepared).unwrap(), c.clusters);
+    }
+
+    #[test]
+    fn kmeans_labels_can_be_numbers_absent_or_unavailable_after_a_split() {
+        // le lot (0 / 1) comme étiquette : des nombres, triés
+        let (g, kmeans, _) = kmeans_graph(flowers_csv("forge_studio_kmeans_num.csv"), "lot", 3);
+        let r = run_sync(g).unwrap();
+        let c = r.clusters(kmeans).unwrap();
+        assert_eq!(c.features, ["longueur", "largeur"]);
+        let t = c.labels.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(t.names, ["0", "1"]);
+        assert_eq!(t.counts.iter().flatten().sum::<usize>(), 60);
+        // sans étiquette : pas de tableau ; l'étiquette texte reste hors des nombres
+        let (g, kmeans, _) = kmeans_graph(flowers_csv("forge_studio_kmeans_none.csv"), "", 2);
+        let r = run_sync(g).unwrap();
+        assert!(r.clusters(kmeans).unwrap().labels.is_none());
+        assert_eq!(r.clusters(kmeans).unwrap().features, ["longueur", "largeur", "lot"]);
+        // une étiquette absente du fichier : refusée avant tout calcul
+        let (g, ..) = kmeans_graph(flowers_csv("forge_studio_kmeans_missing.csv"), "couleur", 2);
+        assert_eq!(run_sync(g).unwrap_err(), "Colonne étiquette « couleur » introuvable.");
+        // après « Séparer », les lignes ne sont plus toutes là : le tableau le dit
+        let (mut g, kmeans, _) = kmeans_graph(flowers_csv("forge_studio_kmeans_split.csv"), "espece", 3);
+        let norm = g.first(|k| k == BlockType::Normalisation).unwrap();
+        let select = g.first(|k| k == BlockType::SelectFeatures).unwrap();
+        let split = g.add(BlockType::TrainTestSplit, iced::Point::ORIGIN);
+        // une cible pour « Séparer » : la même colonne, choisie à côté
+        let target = g.add(BlockType::SelectTarget, iced::Point::ORIGIN);
+        let load = g.first(|k| k == BlockType::LoadCsv).unwrap();
+        g.node_mut(target).unwrap().params.target = "lot".into();
+        g.connect(load, DATASET, target, DATASET).unwrap();
+        g.connect(select, X, split, X).unwrap();
+        g.connect(target, Y, split, Y).unwrap();
+        g.connect(split, ml::pipelines::block::X_TRAIN, norm, X).unwrap();
+        let r = run_sync(g).unwrap();
+        let why = r.clusters(kmeans).unwrap().labels.as_ref().unwrap().as_ref().unwrap_err();
+        assert!(why.contains("« Séparer » ne garde qu'une partie des lignes"), "{why}");
+    }
+
+    #[test]
+    fn kmeans_stop_keeps_the_best_restart_and_the_curve_can_be_stopped_or_cancelled() {
+        // « Arrêter » au 3e essai : le meilleur des deux premiers, et la courbe quand même
+        let (g, kmeans, _) = kmeans_graph(flowers_csv("forge_studio_kmeans_stop.csv"), "espece", 3);
+        let controls = Controls::default();
+        let r = run_with(&g, &controls, &|e| {
+            if let RunEvent::Progress { done: 2, .. } = e {
+                controls.request_stop();
+            }
+        })
+        .unwrap();
+        let c = r.clusters(kmeans).unwrap();
+        let mut two = KMeans::new(3).with_n_init(2).with_seed(42);
+        two.fit(&c.x).unwrap();
+        assert_eq!(c.inertia, two.inertia());
+        assert!(c.curve.is_ok(), "l'arrêt visait l'entraînement, pas la courbe");
+
+        // « Arrêter » pendant la courbe : le reste du résultat est gardé
+        let controls = Controls::default();
+        let r = run_with(&g, &controls, &|e| {
+            if let RunEvent::Curve { done: 5, .. } = e {
+                controls.request_stop();
+            }
+        })
+        .unwrap();
+        let why = r.clusters(kmeans).unwrap().curve.as_ref().unwrap_err();
+        assert!(why.starts_with("Courbe arrêtée"), "{why}");
+        assert_eq!(r.clusters(kmeans).unwrap().k(), 3);
+
+        // « Annuler » pendant la courbe : tout le run est annulé
+        let controls = Controls::default();
+        let cancelled = run_with(&g, &controls, &|e| {
+            if let RunEvent::Curve { done: 5, .. } = e {
+                controls.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn cancel_stops_running_kmeans_restarts_through_the_parallelism() {
+        let (g, _, _) = kmeans_graph(flowers_csv("forge_studio_kmeans_cancel.csv"), "espece", 3);
+        let controls = Arc::new(Controls::with_parallelism(Parallelism::new(4)));
+        let (tx, mut rx) = mpsc::unbounded();
+        let c = controls.clone();
+        // l'annulation arrive dès le premier essai
+        let watcher = std::thread::spawn(move || {
+            while let Some(e) = iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut rx)) {
+                if matches!(e, RunEvent::Progress { .. }) {
+                    c.cancel.store(true, Ordering::Relaxed);
+                }
+                if matches!(e, RunEvent::Done(_) | RunEvent::Failed(_) | RunEvent::Cancelled) {
+                    return e;
+                }
+            }
+            RunEvent::Failed("fin".into())
+        });
+        run(g, controls, tx);
+        assert!(matches!(watcher.join().unwrap(), RunEvent::Cancelled));
+    }
+
+    #[test]
+    fn a_penalized_logistic_regression_is_replayed_with_its_penalty() {
+        use crate::graph::PenaltyChoice;
+        for (choice, alpha, ratio) in [(PenaltyChoice::L1, 0.05, 0.5), (PenaltyChoice::L2, 0.2, 0.5), (PenaltyChoice::ElasticNet, 0.1, 0.3)] {
+            let mut g = logistic_demo(&format!("forge_studio_logistic_penalty_{}.csv", choice.label().len()), false);
+            let id = g.first(BlockType::is_model).unwrap();
+            let p = &mut g.node_mut(id).unwrap().params;
+            (p.penalty, p.alpha, p.l1_ratio, p.epochs) = (choice, alpha, ratio, 300);
+            let r = run_sync(g).unwrap();
+            let m = r.model(id).unwrap();
+            assert_eq!(m.penalty, choice.engine(alpha, ratio));
+            // les poids affichés sont ceux du modèle du moteur (enregistré dans le fichier)
+            let v: serde_json::Value = serde_json::from_str(&r.model_json(&Graph::default(), id).unwrap()).unwrap();
+            let saved: Vec<f32> = v["model"]["weights"].as_array().unwrap().iter().map(|w| w.as_f64().unwrap() as f32).collect();
+            assert_eq!(m.weights, saved, "{choice:?}");
+            assert!(settings_label(&Node { id, kind: BlockType::LogisticRegression, pos: iced::Point::ORIGIN, params: Params { penalty: choice, alpha, l1_ratio: ratio, ..Params::default() } }).contains("pénalité"));
+        }
+        // sans pénalité : le libellé d'avant
+        assert!(!settings_label(&Node { id: 1, kind: BlockType::LogisticRegression, pos: iced::Point::ORIGIN, params: Params::default() }).contains("pénalité"));
+    }
+
+    #[test]
+    fn a_multiple_regression_penalty_reaches_the_engine_and_shrinks_the_weights() {
+        use crate::graph::PenaltyChoice;
+        let mut g = demo("forge_studio_multiple_l1.csv");
+        let id = g.first(BlockType::is_model).unwrap();
+        let p = &mut g.node_mut(id).unwrap().params;
+        (p.penalty, p.alpha, p.epochs, p.early_stop) = (PenaltyChoice::L1, 1.0, 3_000, false);
+        let strong = run_sync(g.clone()).unwrap();
+        g.node_mut(id).unwrap().params.penalty = PenaltyChoice::None;
+        let free = run_sync(g).unwrap();
+        let (a, b) = (strong.model(id).unwrap(), free.model(id).unwrap());
+        assert_eq!(a.penalty, Penalty::L1 { alpha: 1.0 });
+        assert_eq!(b.penalty, Penalty::None);
+        let size = |w: &[f32]| w.iter().map(|v| v.abs()).sum::<f32>();
+        assert!(size(&a.weights) < size(&b.weights), "{:?} {:?}", a.weights, b.weights);
+    }
+
+    #[test]
+    fn grid_search_tunes_the_penalty_type_through_the_l1_part() {
+        use crate::graph::{PenaltyChoice, SearchModel};
+        let (mut g, gs, _) = search_demo(binary_csv("forge_studio_search_l1.csv"), SearchModel::Logistic);
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_lr = vec![0.5];
+        p.grid_epochs = vec![200];
+        p.grid_logistic_alpha = vec![0.0, 0.01];
+        p.grid_l1 = vec![0.0, 1.0];
+        assert_eq!(p.combinations(), 4);
+        let r = run_sync(g.clone()).unwrap();
+        let sr = r.search(gs).unwrap();
+        assert_eq!(sr.report.n_candidates, 4);
+        assert!(sr.best_params().contains("part L1") || sr.best_params().contains("alpha"), "{}", sr.best_params());
+        // la pénalité retenue est celle de la meilleure combinaison
+        let best = &sr.report.best_params;
+        let alpha = best.get_f32(ALPHA).unwrap();
+        let expected = PenaltyChoice::from_search(alpha, best.get_f32(L1_RATIO).ok());
+        assert_eq!(sr.model.penalty, expected.engine(alpha, best.get_f32(L1_RATIO).unwrap_or(0.0)));
+        // un ancien projet, qui n'a pas de forces pour la logistique : aucune pénalité cherchée
+        let p = &mut g.node_mut(gs).unwrap().params;
+        p.grid_logistic_alpha.clear();
+        p.grid_alpha = vec![0.0, 0.1, 1.0];
+        assert_eq!(p.combinations(), 1);
+        assert!(matches!(p.search_space(), ml::model_selection::search_space::SearchSpace::LogisticRegression { alpha: None, l1_ratio: None, .. }));
     }
 }

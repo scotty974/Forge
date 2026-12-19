@@ -2,6 +2,8 @@
 //!
 //! Seuls des travaux entiers sont répartis : les plis d'une validation croisée, les
 //! candidats × plis d'une recherche sur grille, les essais de k-means, les `k` du coude.
+//! Pause (`Parallelism::with_pause`) et annulation (`Parallelism::with_cancel`) sont lues
+//! par chaque travail à chaque epoch (itération de Lloyd pour k-means).
 //! Chaque entraînement reste sur un seul thread, et ses résultats sont rangés dans
 //! l'ordre des travaux puis combinés dans cet ordre : le résultat ne dépend donc pas du
 //! nombre de threads, et reste identique, bit pour bit, à celui d'un calcul sur un seul cœur.
@@ -50,25 +52,30 @@ pub struct Parallelism {
     // 0 : tous les cœurs
     limit: usize,
     pause: Option<PauseCheck>,
+    cancel: Option<PauseCheck>,
 }
 
 impl fmt::Debug for Parallelism {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Parallelism").field("limit", &self.limit).field("pause", &self.pause.is_some()).finish()
+        f.debug_struct("Parallelism")
+            .field("limit", &self.limit)
+            .field("pause", &self.pause.is_some())
+            .field("cancel", &self.cancel.is_some())
+            .finish()
     }
 }
 
 /// Même réglage demandé (pas forcément les threads réellement utilisés :
 /// `new(cores) != ALL_CORES`, et `new(100) != new(56)` même si les deux donnent 56 threads), et
-/// la même pause : deux pauses ne sont égales que si c'est le même `Arc`.
+/// la même pause et la même annulation : deux rappels ne sont égaux que si c'est le même `Arc`.
 impl PartialEq for Parallelism {
     fn eq(&self, other: &Self) -> bool {
-        self.limit == other.limit
-            && match (&self.pause, &other.pause) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
+        let same = |a: &Option<PauseCheck>, b: &Option<PauseCheck>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.limit == other.limit && same(&self.pause, &other.pause) && same(&self.cancel, &other.cancel)
     }
 }
 
@@ -76,14 +83,14 @@ impl Eq for Parallelism {}
 
 impl Parallelism {
     /// Tous les cœurs de la machine.
-    pub const ALL_CORES: Parallelism = Parallelism { limit: 0, pause: None };
+    pub const ALL_CORES: Parallelism = Parallelism { limit: 0, pause: None, cancel: None };
     /// Un seul thread : les travaux s'exécutent l'un après l'autre, sur le thread appelant.
-    pub const SEQUENTIAL: Parallelism = Parallelism { limit: 1, pause: None };
+    pub const SEQUENTIAL: Parallelism = Parallelism { limit: 1, pause: None, cancel: None };
 
     /// Au plus `threads` threads ; 0 veut dire tous les cœurs. Au-delà de
     /// `max_threads()`, c'est `max_threads()`.
     pub const fn new(threads: usize) -> Self {
-        Parallelism { limit: threads, pause: None }
+        Parallelism { limit: threads, pause: None, cancel: None }
     }
 
     /// Tous les cœurs sauf un, et au moins un : de quoi garder une fenêtre réactive.
@@ -98,14 +105,28 @@ impl Parallelism {
 
     /// Pause des entraînements : tant que `paused()` répond vrai, chacun attend à son
     /// prochain rappel d'epoch (et aucun nouveau ne démarre), sur un seul thread comme sur
-    /// plusieurs. Sans effet sur le résultat. Les modèles sans epochs (k plus proches voisins,
-    /// arbres) et les essais de k-means (`KMeans`, `elbow` : la pause y est ignorée) vont au
-    /// bout de l'entraînement en cours.
+    /// plusieurs. Sans effet sur le résultat. Les essais de k-means (`KMeans`, `elbow`,
+    /// `elbow_curve`) attendent à leur prochaine itération de Lloyd. Les modèles sans epochs
+    /// (k plus proches voisins, arbres) vont au bout de l'entraînement en cours.
     ///
     /// Les threads d'un calcul en pause restent occupés : un autre calcul avec le même
     /// réglage, lancé pendant ce temps, attend la fin de la pause pour en avoir.
     pub fn with_pause(mut self, paused: PauseCheck) -> Self {
         self.pause = Some(paused);
+        self
+    }
+
+    /// Annulation : dès que `cancelled()` répond vrai, les entraînements en cours s'arrêtent à
+    /// leur prochain rappel d'epoch (itération de Lloyd pour k-means), aucun nouveau ne
+    /// démarre, et le calcul renvoie `ForgeError::Cancelled` sans aucun résultat : même le
+    /// travail que les autres attendent s'arrête, au lieu d'aller au bout. Contrairement à un
+    /// `Control::Stop` (qui garde ce qui est fini), rien n'est gardé.
+    ///
+    /// Lu par les validations croisées, les recherches sur grille, `KMeans` et `elbow` /
+    /// `elbow_curve`. `map` l'ignore. Tant que `cancelled()` répond faux, le résultat n'en
+    /// dépend pas.
+    pub fn with_cancel(mut self, cancelled: PauseCheck) -> Self {
+        self.cancel = Some(cancelled);
         self
     }
 
@@ -138,6 +159,10 @@ impl Parallelism {
 
     fn paused(&self) -> bool {
         self.pause.as_ref().is_some_and(|p| p())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c())
     }
 
     /// `f` appliquée à chaque élément, les résultats dans l'ordre des éléments. Si `f`
@@ -231,13 +256,18 @@ pub(crate) struct StopSignal<'a> {
     from: &'a AtomicUsize,
     skipped: &'a [AtomicBool],
     pause: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    // l'annulation (`Parallelism::with_cancel`) : arrêt dur, rien n'est gardé
+    cancel: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     job: usize,
 }
 
 impl StopSignal<'_> {
-    /// Ce travail peut s'arrêter : son résultat ne sera pas gardé.
+    /// Ce travail peut s'arrêter : son résultat ne sera pas gardé (travail sauté, coupé par
+    /// `StopFrom`, ou calcul annulé).
     pub(crate) fn requested(&self) -> bool {
-        self.job >= self.from.load(Ordering::Relaxed) || self.skipped[self.job].load(Ordering::Relaxed)
+        self.job >= self.from.load(Ordering::Relaxed)
+            || self.skipped[self.job].load(Ordering::Relaxed)
+            || self.cancel.is_some_and(|c| c())
     }
 
     /// Attend tant que la pause est demandée, sauf si ce travail peut s'arrêter. Puis :
@@ -266,6 +296,10 @@ impl Drop for StopOnUnwind<'_> {
 // Intervalle de relecture de la pause
 const PAUSE_POLL: Duration = Duration::from_millis(5);
 
+/// Le calcul a été annulé (`Parallelism::with_cancel`) : aucun résultat n'est rendu.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Halted;
+
 /// Travaux numérotés de 0 à `n − 1`, au plus `width` à la fois, rendus exactement comme
 /// par une boucle.
 ///
@@ -284,23 +318,38 @@ const PAUSE_POLL: Duration = Duration::from_millis(5);
 /// travail n'est relancée sur le thread appelant que si une boucle l'aurait vue : le
 /// travail a été décidé `Run`, et la panique arrive après les décisions de tous ceux
 /// d'avant, comme dans une boucle. Les autres travaux sont alors priés de s'arrêter.
+///
+/// Annulé (`Parallelism::with_cancel`) : les travaux en cours, y compris celui que les
+/// décisions attendent, sont priés de s'arrêter (`StopSignal::requested`), aucun autre ne
+/// démarre et aucune décision n'est plus prise ; une fois ceux en cours revenus, `Halted`.
 pub(crate) fn run_ordered<T: Send>(
     parallelism: &Parallelism,
     n: usize,
     decide: &mut dyn FnMut(usize, &[Option<T>]) -> Step,
     job: &(dyn Fn(usize, StopSignal) -> T + Sync),
-) -> Vec<Option<T>> {
+) -> Result<Vec<Option<T>>, Halted> {
     let from = AtomicUsize::new(usize::MAX);
     let skipped: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
     let pause = parallelism.pause.as_deref();
-    let signal = |job| StopSignal { from: &from, skipped: &skipped, pause, job };
+    let cancel = parallelism.cancel.as_deref();
+    let signal = |job| StopSignal { from: &from, skipped: &skipped, pause, cancel, job };
     let mut results: Vec<Option<T>> = (0..n).map(|_| None).collect();
     let width = parallelism.width(n);
 
     if width == 1 {
         for i in 0..n {
+            if parallelism.cancelled() {
+                return Err(Halted);
+            }
             match decide(i, &results) {
-                Step::Run => results[i] = Some(job(i, signal(i))),
+                Step::Run => {
+                    let value = job(i, signal(i));
+                    // annulé pendant le travail : il a pu s'arrêter en route
+                    if parallelism.cancelled() {
+                        return Err(Halted);
+                    }
+                    results[i] = Some(value);
+                }
                 Step::Skip => {}
                 Step::StopFrom(k) => {
                     results[k.min(i)..].iter_mut().for_each(|r| *r = None);
@@ -308,7 +357,7 @@ pub(crate) fn run_ordered<T: Send>(
                 }
             }
         }
-        return results;
+        return Ok(results);
     }
 
     let (tx, rx) = mpsc::channel::<(usize, std::thread::Result<T>)>();
@@ -318,6 +367,7 @@ pub(crate) fn run_ordered<T: Send>(
     let mut early: Vec<Option<std::thread::Result<T>>> = (0..n).map(|_| None).collect();
     let (mut started, mut decided, mut in_flight) = (0, 0, 0);
     let mut stopped = false;
+    let mut halted = false;
     // une panique qu'une boucle aurait vue : relancée une fois tout arrêté
     let mut panic = None;
 
@@ -335,6 +385,13 @@ pub(crate) fn run_ordered<T: Send>(
             }
         };
         loop {
+            // annulé : tout s'arrête, rien n'est gardé ; on attend ceux qui tournent encore
+            if !halted && parallelism.cancelled() {
+                halted = true;
+                stopped = true;
+                from.store(0, Ordering::Relaxed);
+                early.iter_mut().for_each(|r| *r = None);
+            }
             // décider dans l'ordre, tant que tous les travaux d'avant sont réglés
             while !stopped && decided < n && (decided == 0 || arrived[decided - 1] || skipped[decided - 1].load(Ordering::Relaxed)) {
                 let i = decided;
@@ -398,7 +455,10 @@ pub(crate) fn run_ordered<T: Send>(
     if let Some(p) = panic {
         resume_unwind(p);
     }
-    results
+    if halted {
+        return Err(Halted);
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -462,7 +522,7 @@ mod tests {
                 }
                 finished.fetch_add(1, Ordering::SeqCst);
                 i
-            });
+            }).unwrap();
             (results, watcher.join().unwrap())
         });
         assert_eq!(results, (0..12).map(Some).collect::<Vec<_>>());
@@ -513,7 +573,7 @@ mod tests {
                     slow(i);
                     i * 10
                 },
-            );
+            ).unwrap();
             assert_eq!(seen, (0..20).collect::<Vec<_>>());
             let expected: Vec<Option<usize>> = (0..20).map(|i| (i % 5 != 4).then_some(i * 10)).collect();
             assert_eq!(results, expected, "{threads} threads");
@@ -528,7 +588,7 @@ mod tests {
             peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(2));
             running.fetch_sub(1, Ordering::SeqCst);
-        });
+        }).unwrap();
         assert!(peak.load(Ordering::SeqCst) <= 3, "{}", peak.load(Ordering::SeqCst));
     }
 
@@ -553,7 +613,7 @@ mod tests {
                     }
                     i
                 },
-            );
+            ).unwrap();
             let expected: Vec<Option<usize>> = (0..12).map(|i| (i < 3).then_some(i)).collect();
             assert_eq!(results, expected, "{threads} threads");
             // sur un thread, rien n'a démarré après la décision ; sinon, les travaux partis
@@ -585,7 +645,7 @@ mod tests {
                 }
                 i
             },
-        );
+        ).unwrap();
         assert_eq!(results, vec![Some(0), None, None, None]);
         assert_eq!(told.load(Ordering::SeqCst), 3);
     }
@@ -612,7 +672,7 @@ mod tests {
                     }
                     i
                 },
-            )
+            ).unwrap()
         });
         assert!(r.is_err());
         assert!(start.elapsed() < Duration::from_millis(1_000), "{:?}", start.elapsed());
@@ -623,9 +683,64 @@ mod tests {
         let r = catch_unwind(|| {
             run_ordered(&Parallelism::new(3), 8, &mut |_, _: &[Option<()>]| Step::Run, &|i, _| {
                 assert!(i != 5, "travail 5");
-            })
+            }).unwrap()
         });
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn a_cancel_stops_every_running_job_even_the_awaited_one_and_keeps_nothing() {
+        for threads in [1, 4] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let check = cancel.clone();
+            let setting = Parallelism::new(threads).with_cancel(Arc::new(move || check.load(Ordering::Relaxed)));
+            let (decided, started) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let begin = std::time::Instant::now();
+            let r = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while started.load(Ordering::SeqCst) == 0 {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    cancel.store(true, Ordering::SeqCst);
+                });
+                run_ordered(
+                    &setting,
+                    12,
+                    &mut |_, _: &[Option<usize>]| {
+                        decided.fetch_add(1, Ordering::SeqCst);
+                        Step::Run
+                    },
+                    &|i, signal| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        // 3 s chacun, sauf arrêt : le premier (celui qu'on attend) aussi
+                        for _ in 0..3_000 {
+                            if signal.requested() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        i
+                    },
+                )
+            });
+            assert_eq!(r, Err(Halted), "{threads} threads");
+            assert!(begin.elapsed() < Duration::from_millis(1_500), "{threads} threads : {:?}", begin.elapsed());
+            // plus aucune décision après l'annulation : seulement celles d'avant
+            assert!(decided.load(Ordering::SeqCst) <= threads.max(1), "{}", decided.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn without_a_cancel_the_check_changes_nothing() {
+        let setting = Parallelism::new(3).with_cancel(Arc::new(|| false));
+        let results = run_ordered(&setting, 9, &mut |_, _: &[Option<usize>]| Step::Run, &|i, s| {
+            assert!(!s.requested());
+            i * 2
+        });
+        assert_eq!(results, Ok((0..9).map(|i| Some(i * 2)).collect()));
+        assert_ne!(setting, Parallelism::new(3));
+        assert_eq!(setting.clone(), setting);
     }
 
     #[test]

@@ -280,7 +280,9 @@ where
             Step::Run
         },
         &|i, stop| score_fold(factory, x, target, &folds[i], scoring, &stop),
-    );
+    )
+    // annulé (`Parallelism::with_cancel`) : rien n'est gardé
+    .map_err(|_| ForgeError::Cancelled { context: CONTEXT })?;
     // dans l'ordre des plis : le premier qui manque est celui où tout s'est arrêté
     let mut scores = Vec::with_capacity(folds.len());
     for result in results {

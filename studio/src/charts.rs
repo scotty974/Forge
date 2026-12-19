@@ -146,6 +146,30 @@ pub fn draw_icon_in(frame: &mut Frame, kind: BlockType, c: Point, side: f32, col
                 frame.fill(&Path::rounded_rectangle(side, Size::new(4.33 * k, 3.0 * k), border::Radius::from(1.0 * k)), color);
             }
         }
+        BlockType::SelectFeatures => {
+            // trois colonnes gardées, une mise de côté (en pointillé)
+            for x in [-6.0, -2.5, 1.0] {
+                frame.fill(&Path::rounded_rectangle(p(x, -6.0), Size::new(2.4 * k, 12.0 * k), border::Radius::from(1.0 * k)), color);
+            }
+            let mut aside = Stroke::default().with_color(color).with_width(1.0 * k);
+            let dash = [1.5 * k, 1.5 * k];
+            aside.line_dash = LineDash { segments: &dash, offset: 0 };
+            frame.stroke(&Path::rounded_rectangle(p(4.3, -6.0), Size::new(2.4 * k, 12.0 * k), border::Radius::from(1.0 * k)), aside);
+        }
+        BlockType::KMeans => {
+            // trois paquets de points, chacun autour de son centre
+            for (cx, cy) in [(-3.5, -3.0), (3.8, -2.0), (0.0, 4.0)] {
+                frame.stroke(&Path::circle(p(cx, cy), 2.8 * k), Stroke::default().with_color(Color { a: 0.5, ..color }).with_width(1.0 * k));
+                frame.fill(&Path::circle(p(cx, cy), 1.3 * k), color);
+            }
+        }
+        BlockType::ClusterReport => {
+            // des barres de tailles de groupes, et la silhouette en trait
+            for (x, h) in [(-5.5, 9.0), (-1.25, 6.0), (3.0, 10.5)] {
+                frame.stroke(&Path::rounded_rectangle(p(x, 5.5 - h), Size::new(2.6 * k, h * k), border::Radius::from(0.6 * k)), s);
+            }
+            frame.stroke(&Path::line(p(-6.5, 6.0), p(6.5, 6.0)), Stroke::default().with_color(color).with_width(1.0 * k));
+        }
         BlockType::Evaluate => {
             for (x, h) in [(-5.5, 4.0), (-1.25, 7.5), (3.0, 11.0)] {
                 frame.fill_rectangle(p(x, 5.5 - h), Size::new(2.6 * k, h * k), color);
@@ -945,6 +969,193 @@ impl<Message> canvas::Program<Message> for KnnPlaneChart<'_> {
             }
         }
         vec![regions, frame.into_geometry()]
+    }
+}
+
+// ---------- k-moyennes ----------
+
+/// Couleur et forme d'un groupe, les mêmes dans le nuage, la légende et le tableau.
+pub fn cluster_look(cluster: usize) -> (Color, usize) {
+    (style::CLASSES[cluster % style::CLASSES.len()], cluster % SHAPES)
+}
+
+/// Le repère d'un groupe en tant que widget (légende, tableau).
+pub struct ClusterMark(pub usize);
+
+impl<Message> canvas::Program<Message> for ClusterMark {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (color, shape) = cluster_look(self.0);
+        frame.fill(&shape_path(shape, Point::new(bounds.width / 2.0, bounds.height / 2.0), bounds.width.min(bounds.height) / 2.6), color);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Courbe des k : l'inertie en haut, la silhouette en bas, le k choisi marqué.
+pub struct ElbowChart<'a> {
+    /// Par k croissant.
+    pub points: &'a [ml::cluster::kmeans::ElbowPoint],
+    pub k: usize,
+}
+
+impl<Message> canvas::Program<Message> for ElbowChart<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let pts = self.points;
+        if pts.is_empty() {
+            return vec![frame.into_geometry()];
+        }
+        let (k0, k1) = (pts[0].k, pts[pts.len() - 1].k);
+        let left = 62.0;
+        let width = (bounds.width - left - 16.0).max(10.0);
+        let gap = 34.0;
+        // 18 px au-dessus pour le titre, 24 en dessous pour les valeurs de k
+        let h = ((bounds.height - 18.0 - 24.0 - gap) / 2.0).max(20.0);
+        let top = Rectangle::new(Point::new(left, 18.0), Size::new(width, h));
+        let bottom = Rectangle::new(Point::new(left, 18.0 + h + gap), Size::new(width, h));
+        let to_x = |k: usize| left + if k1 > k0 { (k - k0) as f32 / (k1 - k0) as f32 * width } else { width / 2.0 };
+        let grid = Stroke::default().with_color(style::LINE).with_width(1.0);
+
+        // le k choisi, sur les deux courbes
+        if (k0..=k1).contains(&self.k) {
+            let mut mark = Stroke::default().with_color(style::COPPER).with_width(1.5);
+            mark.line_dash = LineDash { segments: &[4.0, 4.0], offset: 0 };
+            let x = to_x(self.k);
+            for plot in [top, bottom] {
+                frame.stroke(&Path::line(Point::new(x, plot.y), Point::new(x, plot.y + plot.height)), mark);
+            }
+        }
+        for k in k0..=k1 {
+            frame.fill_text(small(k.to_string(), Point::new(to_x(k), bottom.y + bottom.height + 14.0), alignment::Horizontal::Center));
+        }
+
+        // une courbe dans son cadre, ses valeurs extrêmes en graduations
+        let mut panel = |plot: Rectangle, title: &str, values: Vec<(usize, f32)>, lo: f32, hi: f32, digits: usize| {
+            frame.fill_text(Text { color: style::INK, ..small(title.to_string(), Point::new(plot.x, plot.y - 10.0), alignment::Horizontal::Left) });
+            let span = (hi - lo).max(1e-6);
+            let to_y = |v: f32| plot.y + (1.0 - (v - lo) / span) * plot.height;
+            for v in [lo, (lo + hi) / 2.0, hi] {
+                let y = to_y(v);
+                frame.stroke(&Path::line(Point::new(plot.x, y), Point::new(plot.x + plot.width, y)), grid);
+                frame.fill_text(small(fmt::num(v, digits), Point::new(plot.x - 8.0, y), alignment::Horizontal::Right));
+            }
+            if values.is_empty() {
+                return;
+            }
+            let line = Path::new(|b| {
+                b.move_to(Point::new(to_x(values[0].0), to_y(values[0].1)));
+                for (k, v) in &values[1..] {
+                    b.line_to(Point::new(to_x(*k), to_y(*v)));
+                }
+            });
+            frame.stroke(&line, Stroke::default().with_color(style::INK).with_width(2.0));
+            for (k, v) in &values {
+                let p = Point::new(to_x(*k), to_y(*v));
+                if *k == self.k {
+                    frame.fill(&Path::circle(p, 8.0), style::COPPER_SOFT);
+                    frame.fill(&Path::circle(p, 4.5), style::COPPER);
+                } else {
+                    frame.fill(&Path::circle(p, 3.0), style::INK);
+                }
+            }
+        };
+        let inertia: Vec<(usize, f32)> = pts.iter().map(|p| (p.k, p.inertia)).collect();
+        let (ilo, ihi) = inertia.iter().fold((f32::MAX, f32::MIN), |(a, b), (_, v)| (a.min(*v), b.max(*v)));
+        let digits = if ihi >= 100.0 { 0 } else if ihi >= 10.0 { 1 } else { 2 };
+        panel(top, "Inertie (plus bas = groupes plus serrés)", inertia, ilo.min(ihi), ihi.max(ilo), digits);
+        let sil: Vec<(usize, f32)> = pts.iter().filter_map(|p| Some((p.k, p.silhouette?))).collect();
+        let (slo, shi) = sil.iter().fold((f32::MAX, f32::MIN), |(a, b), (_, v)| (a.min(*v), b.max(*v)));
+        let (slo, shi) = if sil.is_empty() { (0.0, 1.0) } else { ((slo * 10.0).floor() / 10.0, (shi * 10.0).ceil() / 10.0) };
+        panel(bottom, "Silhouette (plus haut = groupes mieux séparés)", sil, slo, shi.max(slo + 0.1), 1);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Les lignes regroupées sur deux colonnes, colorées par groupe, et les centres.
+pub struct ClusterScatterChart<'a> {
+    pub x: &'a [Vec<f32>],
+    pub clusters: &'a [usize],
+    pub centers: &'a [Vec<f32>],
+    pub axes: (usize, usize),
+    pub names: (&'a str, &'a str),
+    /// Moyennes et écarts-types : graduations en valeurs du fichier.
+    pub scaling: Option<&'a (Vec<f32>, Vec<f32>)>,
+}
+
+/// Points dessinés au plus : au-delà, une ligne sur n.
+pub const SCATTER_MAX_POINTS: usize = 3_000;
+
+impl<Message> canvas::Program<Message> for ClusterScatterChart<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (ax, ay) = self.axes;
+        let dims = self.x.first().map_or(0, Vec::len);
+        if ax >= dims || ay >= dims || self.x.is_empty() {
+            return vec![frame.into_geometry()];
+        }
+        let plot = Rectangle::new(Point::new(58.0, 22.0), Size::new((bounds.width - 70.0).max(10.0), (bounds.height - 64.0).max(10.0)));
+        let range = |i: usize| {
+            let (lo, hi) = self
+                .x
+                .iter()
+                .chain(self.centers)
+                .map(|r| r[i])
+                .filter(|v| v.is_finite())
+                .fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            let pad = ((hi - lo) * 0.06).max(1e-3);
+            (lo - pad, hi + pad)
+        };
+        let (x0, x1) = range(ax);
+        let (y0, y1) = range(ay);
+        let to_p = |x: f32, y: f32| Point::new(plot.x + (x - x0) / (x1 - x0) * plot.width, plot.y + (1.0 - (y - y0) / (y1 - y0)) * plot.height);
+
+        let axis = Stroke::default().with_color(style::LINE).with_width(1.0);
+        let bottom = plot.y + plot.height;
+        frame.stroke(&Path::line(Point::new(plot.x, plot.y), Point::new(plot.x, bottom)), axis);
+        frame.stroke(&Path::line(Point::new(plot.x, bottom), Point::new(plot.x + plot.width, bottom)), axis);
+        let raw = |i: usize, v: f32| match self.scaling {
+            Some((mean, std)) => v * std[i] + mean[i],
+            None => v,
+        };
+        let tick = |v: f32| fmt::num(v, if v.abs() >= 100.0 { 0 } else if v.abs() >= 10.0 { 1 } else { 2 });
+        for t in [0.0_f32, 0.5, 1.0] {
+            let vx = x0 + t * (x1 - x0);
+            let px = to_p(vx, y0).x;
+            frame.stroke(&Path::line(Point::new(px, bottom), Point::new(px, bottom + 4.0)), axis);
+            frame.fill_text(small(tick(raw(ax, vx)), Point::new(px, bottom + 14.0), alignment::Horizontal::Center));
+            let vy = y0 + t * (y1 - y0);
+            let py = to_p(x0, vy).y;
+            frame.stroke(&Path::line(Point::new(plot.x - 4.0, py), Point::new(plot.x, py)), axis);
+            frame.fill_text(small(tick(raw(ay, vy)), Point::new(plot.x - 8.0, py), alignment::Horizontal::Right));
+        }
+        let name = |s: &str, p: Point, a| Text { color: style::INK, ..small(s.to_string(), p, a) };
+        frame.fill_text(name(self.names.1, Point::new(plot.x, plot.y - 12.0), alignment::Horizontal::Left));
+        frame.fill_text(name(self.names.0, Point::new(plot.x + plot.width, bottom + 34.0), alignment::Horizontal::Right));
+
+        let step = self.x.len().div_ceil(SCATTER_MAX_POINTS).max(1);
+        for (r, c) in self.x.iter().zip(self.clusters).step_by(step) {
+            if !(r[ax].is_finite() && r[ay].is_finite()) {
+                continue;
+            }
+            let (color, shape) = cluster_look(*c);
+            frame.fill(&shape_path(shape, to_p(r[ax], r[ay]), 3.0), Color { a: 0.55, ..color });
+        }
+        // les centres : grands, cerclés, numérotés
+        for (i, c) in self.centers.iter().enumerate() {
+            let p = to_p(c[ax], c[ay]);
+            let (color, shape) = cluster_look(i);
+            frame.fill(&Path::circle(p, 11.0), style::PANEL);
+            frame.stroke(&Path::circle(p, 11.0), Stroke::default().with_color(style::INK).with_width(2.0));
+            frame.fill(&shape_path(shape, p, 6.0), color);
+            frame.fill_text(Text { color: style::INK, ..small(format!("{}", i + 1), p + Vector::new(15.0, -10.0), alignment::Horizontal::Left) });
+        }
+        vec![frame.into_geometry()]
     }
 }
 

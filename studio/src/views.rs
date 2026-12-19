@@ -14,13 +14,13 @@ use iced::{Alignment, Color, Fill, FillPortion, Length, Padding, mouse};
 use ml::metrics::classification::class_matrix::ClassScore;
 use ml::model::explain::Explanation;
 
-use crate::charts::{ClassMark, ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, MATRIX_CLASSES, MatrixChart, Minimap, Play, RocChart, ScatterChart, TreeBox, TreeChart, class_look, matrix_height, tree_height};
+use crate::charts::{ClassMark, ClusterMark, ClusterScatterChart, ElbowChart, ConfusionChart, Icon, KCurveChart, KnnPlaneChart, Logo, LossChart, MATRIX_CLASSES, MatrixChart, Minimap, Play, RocChart, ScatterChart, TreeBox, TreeChart, class_look, matrix_height, tree_height};
 use crate::classes::Classes;
 use crate::runner::{KCurve, Lean, TreePath};
 use ml::tree::decision_tree::{DecisionTree, Node as TreeNode};
 use crate::editor::Editor;
-use crate::graph::{BlockType, Category, Node, Params, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
-use crate::runner::{EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Votes, Why, score_pm, score_text, split_text};
+use crate::graph::{BlockType, Category, Node, Params, PenaltyChoice, Preset, ScoreChoice, ScoreOption, SearchModel, SplitChoice, SplitOption};
+use crate::runner::{ClusterOut, EvalOut, Metrics, ModelOut, NodeOutput, SearchOut, ValidationOut, Votes, Why, score_pm, score_text, split_text};
 use crate::style::{self, BOLD};
 use crate::{App, ClassOption, Draft, El, LRS, Message, NodeRun, Page, SEARCH_ID, fmt, lr_index};
 
@@ -592,7 +592,9 @@ fn run_panel(app: &App) -> El<'_> {
     let validating = app.run_progress().2.filter(|id| app.is_running() && app.graph.kind(*id) == Some(BlockType::CrossValidate)).and_then(|id| app.fold_progress(id));
     // seulement une « Validation croisée » : pas de courbe d'erreur à montrer
     let only_folds = model.is_none() && app.graph.first(|k| k == BlockType::CrossValidate).is_some();
+    let clustering = kmeans_progress(app);
     let summary = match (searching, losses.last()) {
+        _ if clustering.is_some() => clustering.unwrap_or_default(),
         _ if validating.is_some() => format!("validation croisée : {}", validating.as_deref().unwrap_or_default()),
         (Some((done, total)), _) => format!("recherche : entraînement {} / {}", fmt::int(done + 1), fmt::int(*total)),
         (None, Some(l)) => format!("epoch {} · loss {}", fmt::int(n), fmt::num(*l, digits)),
@@ -787,7 +789,23 @@ fn run_inspector(app: &App) -> El<'_> {
         None => app.graph.nodes.iter().find(|n| n.kind == BlockType::CrossValidate),
     });
 
+    // « K-moyennes » en cours : ses essais, puis la courbe des k
+    let kmeans = current.filter(|n| n.kind == BlockType::KMeans);
     let mut body = match searching {
+        _ if kmeans.is_some() => {
+            let n = kmeans.expect("testé juste au-dessus");
+            let tried = match (app.curve_progress.get(&n.id), app.search_progress.get(&n.id)) {
+                (Some(_), _) => format!("{} / {}", fmt::int(n.params.n_init), fmt::int(n.params.n_init)),
+                (None, Some((done, total))) => format!("{} / {}", fmt::int(done + 1), fmt::int(*total)),
+                _ => "—".into(),
+            };
+            let curve = app.curve_progress.get(&n.id).map_or("à venir".into(), |(done, total)| format!("{} / {}", fmt::int(done + 1), fmt::int(*total)));
+            column![
+                row![mini_card("Essais", tried), mini_card("Courbe des k", curve)].spacing(10),
+                gap(4.0),
+                text(format!("{} groupes, puis l'inertie et la silhouette de k = 2 à 10 pour vous aider à choisir", n.params.k)).size(12).color(style::MUTED),
+            ]
+        }
         _ if validating.is_some() => {
             let n = validating.expect("testé juste au-dessus");
             let fold = app.search_progress.get(&n.id).map_or("—".into(), |(done, total)| format!("{} / {total}", done + 1));
@@ -933,7 +951,16 @@ fn defaults_of(kind: BlockType) -> Vec<(&'static str, String)> {
             ("Learning rate", fmt::short(d.lr)),
             ("Epochs max", fmt::int(d.epochs)),
             ("Early stopping", "non".into()),
+            ("Pénalité", d.penalty.label().into()),
         ],
+        BlockType::SelectFeatures => vec![("Colonnes", "toutes les colonnes numériques".into()), ("Étiquette écartée", "aucune".into())],
+        BlockType::KMeans => vec![
+            ("Groupes (k)", d.k.to_string()),
+            ("Essais", fmt::int(d.n_init)),
+            ("Itérations max", fmt::int(d.max_iter)),
+            ("Graine", d.seed.to_string()),
+        ],
+        BlockType::ClusterReport => vec![("Mesures", "inertie, silhouette, tailles".into())],
         BlockType::RidgeRegression => vec![
             ("Learning rate", fmt::short(d.lr)),
             ("Epochs max", fmt::int(d.epochs)),
@@ -982,6 +1009,17 @@ fn preview_inspector<'a>(kind: BlockType) -> El<'a> {
 }
 
 /// « Terminé après 789 passes : le modèle ne progressait plus, il s'est arrêté tout seul. »
+/// « L1 », « alpha 0,1 » : le nom de la pénalité, et sa force.
+fn penalty_card_text(p: ml::model::penalty::Penalty) -> (String, String) {
+    use ml::model::penalty::Penalty;
+    match p {
+        Penalty::L1 { alpha } if alpha > 0.0 => ("L1".into(), format!("alpha {}", fmt::exact(alpha))),
+        Penalty::L2 { alpha } if alpha > 0.0 => ("L2".into(), format!("alpha {}", fmt::exact(alpha))),
+        Penalty::ElasticNet { alpha, l1_ratio } if alpha > 0.0 => ("Elastic Net".into(), format!("alpha {} · part L1 {}", fmt::exact(alpha), fmt::exact(l1_ratio))),
+        _ => ("Aucune".into(), "poids libres".into()),
+    }
+}
+
 fn training_sentence(m: &ModelOut) -> String {
     match m.stop {
         crate::runner::StopReason::Tolerance => {
@@ -1048,6 +1086,8 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             | BlockType::KNearestNeighbors
             | BlockType::TrainTestSplit
             | BlockType::SelectTarget
+            | BlockType::SelectFeatures
+            | BlockType::KMeans
             | BlockType::Impute
             | BlockType::GridSearch
             | BlockType::CrossValidate
@@ -1099,6 +1139,42 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
                     .push(muted("Les autres colonnes servent de base à la prédiction."))
             };
         }
+        BlockType::SelectFeatures => {
+            let mut choices = vec![LabelOption(None)];
+            choices.extend(app.target_choices(node.id).into_iter().map(|c| LabelOption(Some(c))));
+            body = body.push(field("Étiquette connue à écarter (facultatif)"));
+            body = if choices.len() == 1 {
+                body.push(muted("Reliez d'abord un bloc « Charger CSV » contenant un fichier."))
+            } else {
+                body.push(
+                    pick_list(choices, Some(LabelOption(d.target.clone())), |o: LabelOption| Message::DraftLabel(o.0)).padding(10).width(Fill).style(style::select),
+                )
+                .push(muted("Elle n'entre pas dans le regroupement : la page Résultats compte, pour chaque groupe, les lignes de chaque étiquette. Les colonnes à ne pas utiliser du tout s'excluent dans la page Données."))
+            };
+        }
+        BlockType::KMeans => {
+            body = kmeans_settings(d, body);
+            let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
+            let hint = if normalized {
+                "Les colonnes sont à la même échelle : chacune pèse autant dans la distance entre deux lignes."
+            } else {
+                "Ajoutez « Normaliser » en amont : sans cela, les colonnes aux grandes valeurs décident seules des groupes."
+            };
+            let note = format!(
+                "{hint} Après l'entraînement, la page Résultats trace l'inertie et la silhouette de k = 2 à 10 pour vous aider à choisir k. « {} » et « {} » ne s'appliquent pas : sans réponse connue, il n'y a pas de score à comparer.",
+                BlockType::GridSearch.title(),
+                BlockType::CrossValidate.title()
+            );
+            body = body.push(gap(4.0)).push(container(text(note).size(13)).padding([12, 14]).width(Fill).style(style::soft_card));
+        }
+        BlockType::ClusterReport => {
+            body = body.push(
+                container(text(format!("Reliez la sortie clusterer de « {} » et les lignes regroupées (x). Le bilan est aussi affiché, avec la courbe des k, sur la page Résultats.", BlockType::KMeans.title())).size(13))
+                    .padding([12, 14])
+                    .width(Fill)
+                    .style(style::soft_card),
+            );
+        }
         BlockType::OneHotEncode => {
             let texts = app.text_columns_for(node.id);
             body = body.push(field("Colonnes de texte du fichier"));
@@ -1144,6 +1220,9 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
         BlockType::MultipleRegression | BlockType::RidgeRegression | BlockType::LogisticRegression => {
             let normalized = app.graph.normalizer_of(node.id, ml::pipelines::block::X).is_some();
             body = training_settings(d, node.kind == BlockType::RidgeRegression, body);
+            if node.kind.has_penalty() {
+                body = penalty_settings(d, body);
+            }
             let hint = match (node.kind.is_classifier(), normalized) {
                 (false, true) => "Les colonnes sont à la même échelle : un learning rate entre 0,001 et 0,05 est recommandé.",
                 (false, false) => {
@@ -1222,6 +1301,22 @@ fn node_inspector<'a>(app: &'a App, node: &'a Node) -> El<'a> {
             NodeOutput::OneHot { columns, added, skipped } => one_hot_sentence(*columns, *added, *skipped),
             NodeOutput::Impute { filled: 0 } => "Aucune case vide : les données passent telles quelles.".into(),
             NodeOutput::Impute { filled } => format!("{} cases vides complétées.", fmt::int(*filled)),
+            NodeOutput::Features { features, label: None } => format!("{features} colonnes gardées pour le regroupement."),
+            NodeOutput::Features { features, label: Some(l) } => format!("{features} colonnes gardées pour le regroupement ; « {l} » est écartée pour la comparaison."),
+            NodeOutput::Clusters(c) => format!(
+                "{} groupes de {} lignes, inertie {}{}. Durée : {}.",
+                c.k(),
+                c.sizes.iter().map(|s| fmt::int(*s)).collect::<Vec<_>>().join(", "),
+                fmt::compact(c.inertia, 3),
+                c.silhouette.map_or(String::new(), |s| format!(", silhouette {}", fmt::num(s, 2))),
+                fmt::duration_ms(c.duration)
+            ),
+            NodeOutput::ClusterReport { inertia, silhouette, sizes, .. } => format!(
+                "Inertie {}{} ; tailles {}.",
+                fmt::compact(*inertia, 3),
+                silhouette.map_or(String::new(), |s| format!(", silhouette {}", fmt::num(s, 2))),
+                sizes.iter().map(|s| fmt::int(*s)).collect::<Vec<_>>().join(", ")
+            ),
         };
         let mut info = column![].spacing(6);
         if let NodeOutput::Validation(v) = out {
@@ -1307,6 +1402,64 @@ fn training_settings<'a>(d: &'a Draft, ridge: bool, mut body: iced::widget::Colu
             );
     }
     body
+}
+
+/// La pénalité d'une régression multiple ou logistique : le type, sa force et, pour
+/// Elastic Net, sa part L1.
+fn penalty_settings<'a>(d: &'a Draft, mut body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    body = body
+        .push(gap(6.0))
+        .push(text("Pénalité").size(13).color(style::MUTED))
+        .push(pick_list(PenaltyChoice::ALL, Some(d.penalty), Message::DraftPenalty).padding(10).width(Fill).style(style::select))
+        .push(text(d.penalty.sentence()).size(12).color(style::MUTED));
+    if d.penalty != PenaltyChoice::None {
+        body = body
+            .push(text("Alpha (force de la pénalité)").size(13).color(style::MUTED))
+            .push(text_input("0,1", &d.alpha).on_input(Message::DraftAlpha).padding(10).size(14).style(style::input));
+    }
+    if d.penalty == PenaltyChoice::ElasticNet {
+        body = body
+            .push(text("Part L1 (0 = tout L2, 1 = tout L1)").size(13).color(style::MUTED))
+            .push(text_input("0,5", &d.l1_ratio).on_input(Message::DraftL1Ratio).padding(10).size(14).style(style::input));
+    }
+    if d.penalty != PenaltyChoice::None {
+        body = body.push(text("Plus alpha est fort, plus les poids restent petits. Learning rate × alpha doit rester sous 1, sinon l'apprentissage diverge.").size(12).color(style::MUTED));
+    }
+    body
+}
+
+/// Réglages de « K-moyennes ».
+fn kmeans_settings<'a>(d: &'a Draft, body: iced::widget::Column<'a, Message>) -> iced::widget::Column<'a, Message> {
+    let k = d.k.trim().parse::<usize>().unwrap_or(3).clamp(2, 10);
+    body.push(field("Réglages"))
+        .push(text("Nombre de groupes (k)").size(13).color(style::MUTED))
+        .push(text_input("3", &d.k).on_input(Message::DraftK).padding(10).size(14).style(style::input))
+        .push(slider(2.0..=10.0, k as f32, |v| Message::DraftK((v.round() as usize).to_string())).step(1.0_f32).style(style::range))
+        .push(text("La courbe des k, sur la page Résultats, montre l'inertie et la silhouette de chaque k : à vous de choisir.").size(12).color(style::MUTED))
+        .push(gap(6.0))
+        .push(text("Essais").size(13).color(style::MUTED))
+        .push(text_input("10", &d.n_init).on_input(Message::DraftNInit).padding(10).size(14).style(style::input))
+        .push(text("Chaque essai part de centres différents ; le meilleur (inertie la plus faible) est gardé.").size(12).color(style::MUTED))
+        .push(gap(6.0))
+        .push(text("Itérations max par essai").size(13).color(style::MUTED))
+        .push(text_input("300", &d.max_iter).on_input(Message::DraftMaxIter).padding(10).size(14).style(style::input))
+        .push(gap(6.0))
+        .push(text("Graine").size(13).color(style::MUTED))
+        .push(text_input("42", &d.seed).on_input(Message::DraftSeed).padding(10).size(14).style(style::input))
+        .push(text("La même graine redonne les mêmes groupes.").size(12).color(style::MUTED))
+}
+
+/// Une étiquette à écarter, ou aucune (liste déroulante de « Choisir les colonnes »).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelOption(pub Option<String>);
+
+impl std::fmt::Display for LabelOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(name) => f.write_str(name),
+            None => f.write_str("Aucune"),
+        }
+    }
 }
 
 /// Réglage des plus proches voisins.
@@ -2140,7 +2293,19 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
             .push(list_field("Epochs", "500 ; 1000", &d.grid_epochs, Message::DraftGridEpochs, ints(&grid.epochs)));
     }
     if model == SearchModel::Ridge {
-        body = body.push(list_field("Alphas (pénalité L2)", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
+        body = body.push(list_field("Alphas (force de la pénalité)", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
+    }
+    if model == SearchModel::Logistic {
+        body = body.push(list_field("Alphas (force de la pénalité, 0 = aucune)", "0 ; 0,1 ; 1", &d.grid_alpha, Message::DraftGridAlpha, floats(&grid.alpha)));
+    }
+    if matches!(model, SearchModel::Ridge | SearchModel::Logistic) {
+        let l1_note = match &grid.l1 {
+            Ok(v) if v.is_empty() => Ok(vec!["aucune : pénalité L2 seulement".to_string()]),
+            r => floats(r),
+        };
+        body = body
+            .push(list_field("Parts L1 à essayer (facultatif)", "0 ; 0,5 ; 1", &d.grid_l1, Message::DraftGridL1, l1_note))
+            .push(text("Le type de pénalité se cherche par sa part L1 : 0 = L2, 1 = L1, entre les deux = Elastic Net. Laissé vide, seule L2 est essayée.").size(12).color(style::MUTED));
     }
     if model == SearchModel::Knn {
         body = body.push(list_field("Valeurs de k", "1 ; 3 ; 5", &d.grid_k, Message::DraftGridK, ints(&grid.k)));
@@ -2192,11 +2357,16 @@ fn grid_search_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::widget
         "À placer après « Séparer », sur x_train / y_train. Les lignes de vérification restent pour « Évaluer » : elles ne servent ni à entraîner ni à choisir le réglage.",
     );
     hint.push_str(folds_note(app, node.id));
+    hint.push_str(KMEANS_NOT_HERE);
     if classifier {
         hint.push_str(CLASSES_NOTE);
     }
     body.push(gap(4.0)).push(container(text(hint).size(13)).padding([12, 14]).width(Fill).style(style::soft_card))
 }
+
+/// Pourquoi « K-moyennes » n'est pas dans la liste des modèles d'une recherche ou d'une
+/// validation croisée.
+const KMEANS_NOT_HERE: &str = " « K-moyennes » n'est pas proposé ici : sans réponse connue, aucun score ne départage deux réglages. Pour choisir le nombre de groupes, lisez la courbe des k sur la page Résultats.";
 
 /// Comment la préparation en amont se combine aux plis.
 fn folds_note(app: &App, id: usize) -> &'static str {
@@ -2265,6 +2435,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
     body = match model {
         SearchModel::Knn => neighbors_settings(d, body),
         m if m.is_tree() => tree_settings(d, body),
+        SearchModel::Logistic => penalty_settings(d, training_settings(d, false, body)),
         _ => training_settings(d, model == SearchModel::Ridge, body),
     };
     body = fold_settings(
@@ -2277,6 +2448,7 @@ fn cross_validation_settings<'a>(app: &'a App, node: &'a Node, mut body: iced::w
         "Pour comparer des réglages, placez ce bloc après « Séparer », sur x_train / y_train : les lignes de vérification restent pour « Évaluer ». Pour simplement estimer un score, reliez-le directement à toutes les lignes.",
     );
     hint.push_str(folds_note(app, node.id));
+    hint.push_str(KMEANS_NOT_HERE);
     if model.is_classifier() {
         hint.push_str(CLASSES_NOTE);
     }
@@ -2417,6 +2589,248 @@ fn validation_page<'a>(app: &'a App, validations: Vec<(usize, &'a ValidationOut)
     ]
     .spacing(8);
     page_frame(main, side.into())
+}
+
+/// La page Résultats d'un regroupement : mesures, courbe des k, nuage, étiquettes.
+fn clusters_page<'a>(app: &'a App, _id: usize, c: &'a ClusterOut) -> El<'a> {
+    let k = c.k();
+    let n = c.x.len();
+    let quality = match c.silhouette {
+        Some(s) if s >= 0.5 => "des groupes nettement séparés",
+        Some(s) if s >= 0.25 => "des groupes assez distincts, qui se touchent par endroits",
+        Some(_) => "des groupes qui se chevauchent beaucoup",
+        None => "une séparation impossible à mesurer",
+    };
+    let detail = format!("{} lignes rangées en {k} groupes, sans colonne à prédire. La silhouette indique {quality}.", fmt::int(n));
+    let mut intro = column![
+        kicker(format!("{} · {}", BlockType::KMeans.title(), fmt::count(c.features.len(), "colonne"))),
+        h1(format!("{k} groupes trouvés")),
+        text(detail).size(15).color(style::MUTED)
+    ]
+    .spacing(6);
+    if app.dirty {
+        intro = intro.push(stale_note());
+    }
+    let largest = c.sizes.iter().copied().max().unwrap_or(0);
+    let smallest = c.sizes.iter().copied().min().unwrap_or(0);
+    let scores = row![
+        stat_card("Silhouette", c.silhouette.map_or("—".into(), |s| fmt::num(s, 2)), "de −1 à 1, plus haut = mieux séparés".into()),
+        stat_card("Inertie", fmt::compact(c.inertia, 3), "écart des lignes à leur centre".into()),
+        stat_card("Tailles", format!("{} à {}", fmt::int(smallest), fmt::int(largest)), "lignes par groupe".into()),
+    ]
+    .spacing(12)
+    .wrap();
+
+    // la courbe des k
+    let curve: El = match &c.curve {
+        Ok(points) => {
+            let best = points.iter().filter_map(|p| Some((p.k, p.silhouette?))).fold(None, |b: Option<(usize, f32)>, (k, s)| match b {
+                Some((_, bs)) if bs >= s => b,
+                _ => Some((k, s)),
+            });
+            let mine = points.iter().find(|p| p.k == k);
+            let note = match (mine.and_then(|p| p.silhouette), best) {
+                (Some(s), Some((bk, bs))) if bk != k => format!(
+                    "Avec k = {k}, la silhouette vaut {} ; elle est la plus haute pour k = {bk} ({}). L'inertie baisse toujours quand k augmente : cherchez le « coude », là où elle cesse de baisser vite.",
+                    fmt::num(s, 2),
+                    fmt::num(bs, 2)
+                ),
+                (Some(s), _) => format!(
+                    "Avec k = {k}, la silhouette vaut {} : c'est la plus haute de la courbe. L'inertie baisse toujours quand k augmente : cherchez le « coude », là où elle cesse de baisser vite.",
+                    fmt::num(s, 2)
+                ),
+                _ => "L'inertie baisse toujours quand k augmente : cherchez le « coude », là où elle cesse de baisser vite.".into(),
+            };
+            let range = match (points.first(), points.last()) {
+                (Some(a), Some(b)) => format!("k = {} à {}, mêmes réglages que le bloc", a.k, b.k),
+                _ => String::new(),
+            };
+            column![
+                row![section("Combien de groupes ?"), fill_x(), muted(range).size(12)].align_y(Alignment::Center),
+                canvas(ElbowChart { points, k }).width(Fill).height(300),
+                text(note).size(13).color(style::MUTED),
+            ]
+            .spacing(10)
+            .into()
+        }
+        Err(why) => column![section("Combien de groupes ?"), text(why.as_str()).size(13).color(style::MUTED)].spacing(10).into(),
+    };
+
+    // le nuage, sur deux colonnes au choix
+    let dims = c.features.len();
+    let scatter: El = if dims >= 2 {
+        let (mut ax, mut ay) = app.cluster_axes;
+        if ax >= dims {
+            ax = 0;
+        }
+        if ay >= dims || ay == ax {
+            ay = if ax == 0 { 1 } else { 0 };
+        }
+        let pick = |label: &'static str, i: usize, on: fn(String) -> Message| {
+            column![
+                text(label).size(12).color(style::MUTED),
+                pick_list(c.features.clone(), Some(c.features[i].clone()), on).padding([6, 10]).text_size(13).style(style::select),
+            ]
+            .spacing(4)
+        };
+        let mut legend: Vec<El> = (0..k)
+            .map(|g| {
+                row![canvas(ClusterMark(g)).width(12).height(12), muted(format!("groupe {} · {}", g + 1, fmt::int(c.sizes.get(g).copied().unwrap_or(0)))).size(12)]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+            })
+            .collect();
+        legend.push(muted("cerclé : le centre du groupe").size(12).into());
+        let scale = if c.scaling.is_some() {
+            "Graduations en valeurs du fichier, avant « Normaliser »."
+        } else {
+            "Graduations en valeurs reçues par le bloc (aucune normalisation en amont)."
+        };
+        let more = if dims > 2 { " Les groupes sont calculés sur toutes les colonnes : sur deux d'entre elles, ils peuvent sembler se chevaucher." } else { "" };
+        let thin = if n > charts_max_points() { format!(" Une ligne sur {} est dessinée.", n.div_ceil(charts_max_points())) } else { String::new() };
+        column![
+            section("Les groupes sur deux colonnes"),
+            row(legend).spacing(12).wrap(),
+            row![pick("Abscisse", ax, Message::ClusterAxisX), pick("Ordonnée", ay, Message::ClusterAxisY)].spacing(12).wrap(),
+            canvas(ClusterScatterChart {
+                x: &c.x,
+                clusters: &c.clusters,
+                centers: &c.centers,
+                axes: (ax, ay),
+                names: (&c.features[ax], &c.features[ay]),
+                scaling: c.scaling.as_ref(),
+            })
+            .width(Fill)
+            .height(340),
+            text(format!("{scale}{more}{thin}")).size(12).color(style::MUTED),
+        ]
+        .spacing(10)
+        .into()
+    } else {
+        column![section("Les groupes"), muted("Une seule colonne : pas de nuage à deux dimensions.")].spacing(10).into()
+    };
+
+    // groupes × étiquette connue
+    let labels: Option<El> = c.labels.as_ref().map(|t| match t {
+        Ok(t) => label_table(t),
+        Err(why) => column![section("Groupes et étiquette connue"), text(why.as_str()).size(13).color(style::MUTED)].spacing(10).into(),
+    });
+
+    // les centres, en valeurs du fichier
+    let mut centres = column![
+        row![
+            text("Groupe").size(12).color(style::MUTED).width(FillPortion(2)),
+            text("Lignes").size(12).color(style::MUTED).width(FillPortion(2)),
+        ]
+        .extend(c.features.iter().take(6).map(|f| text(fmt::clip(f, 14)).size(12).color(style::MUTED).width(FillPortion(3)).into()))
+        .spacing(6)
+        .padding([6, 0]),
+    ]
+    .spacing(2);
+    for (g, centre) in c.centers.iter().enumerate() {
+        let raw = c.unscaled(centre);
+        centres = centres.push(
+            row![
+                row![canvas(ClusterMark(g)).width(12).height(12), text(format!("{}", g + 1)).size(13)].spacing(6).align_y(Alignment::Center).width(FillPortion(2)),
+                text(fmt::int(c.sizes.get(g).copied().unwrap_or(0))).size(13).width(FillPortion(2)),
+            ]
+            .extend(raw.iter().take(6).map(|v| text(fmt::num(*v, if v.abs() >= 100.0 { 0 } else { 2 })).size(13).font(BOLD).width(FillPortion(3)).into()))
+            .spacing(6)
+            .padding([6, 0]),
+        );
+    }
+    let centres_note = if c.features.len() > 6 { format!("Les 6 premières colonnes sur {}.", c.features.len()) } else { "La ligne moyenne de chaque groupe, en valeurs du fichier.".into() };
+    let centres = column![section("Centre de chaque groupe"), centres, muted(centres_note).size(12)].spacing(10);
+
+    let mut main = column![intro, scores, card(curve), card(scatter)].spacing(24);
+    if let Some(l) = labels {
+        main = main.push(card(l));
+    }
+    main = main.push(card(centres));
+
+    let file_note = match &c.file {
+        Ok(_) => "Le fichier (format version 3) se relit avec `forge serve`, qui donne le groupe de chaque ligne envoyée.",
+        Err(_) => "Ce regroupement ne peut pas être exporté.",
+    };
+    let side = column![
+        section("Réglages"),
+        kv("Groupes (k)", val(k.to_string())),
+        kv("Essais", val(fmt::int(c.n_init))),
+        kv("Temps de calcul", val(fmt::duration_ms(c.duration))),
+        kv("Lignes", val(fmt::int(n))),
+        gap(16.0),
+        section("Conserver ce regroupement"),
+        pill_wide("Exporter le modèle", Pill::Dark).on_press(Message::ExportModel),
+        pill_wide("Exporter le rapport", Pill::Outline).on_press(Message::ExportReport),
+        pill_wide("Copier le rapport", Pill::Outline).on_press(Message::CopyReport),
+        gap(4.0),
+        text(file_note).size(12).color(style::MUTED),
+        text("Calculé sur cet ordinateur. Vos données ne le quittent jamais.").size(12).color(style::MUTED),
+    ]
+    .spacing(8);
+    page_frame(main, side.into())
+}
+
+/// « K-moyennes » en cours : « k-moyennes : essai 3 / 10 », puis la courbe des k.
+fn kmeans_progress(app: &App) -> Option<String> {
+    let id = app.run_progress().2.filter(|id| app.is_running() && app.graph.kind(*id) == Some(BlockType::KMeans))?;
+    match (app.curve_progress.get(&id), app.search_progress.get(&id)) {
+        (Some((done, total)), _) => Some(format!("courbe des k : {} / {}", fmt::int(done + 1), fmt::int(*total))),
+        (None, Some((done, total))) => Some(format!("k-moyennes : essai {} / {}", fmt::int(done + 1), fmt::int(*total))),
+        _ => Some("k-moyennes".into()),
+    }
+}
+
+fn charts_max_points() -> usize {
+    crate::charts::SCATTER_MAX_POINTS
+}
+
+/// Combien de lignes de chaque étiquette dans chaque groupe : la part la plus forte de
+/// chaque groupe en gras.
+fn label_table<'a>(t: &crate::runner::LabelTable) -> El<'a> {
+    const SHOWN: usize = 8;
+    let names = &t.names;
+    let head = row![text("Groupe").size(12).color(style::MUTED).width(FillPortion(2))]
+        .extend(names.iter().take(SHOWN).map(|n| text(fmt::clip(n, 14)).size(12).color(style::MUTED).width(FillPortion(2)).into()))
+        .push(text("Total").size(12).color(style::MUTED).width(FillPortion(2)))
+        .spacing(6)
+        .padding([6, 0]);
+    let mut table = column![head].spacing(2);
+    for (g, counts) in t.counts.iter().enumerate() {
+        let total: usize = counts.iter().sum();
+        let top = counts.iter().copied().max().unwrap_or(0);
+        let line = row![
+            row![canvas(ClusterMark(g)).width(12).height(12), text(format!("{}", g + 1)).size(13)].spacing(6).align_y(Alignment::Center).width(FillPortion(2))
+        ]
+        .extend(counts.iter().take(SHOWN).map(|v| {
+            let cell = text(fmt::int(*v)).size(13).width(FillPortion(2));
+            if *v == top && *v > 0 { cell.font(BOLD).color(style::COPPER).into() } else if *v == 0 { cell.color(style::FAINT).into() } else { cell.into() }
+        }))
+        .push(text(fmt::int(total)).size(13).color(style::MUTED).width(FillPortion(2)))
+        .spacing(6)
+        .padding([6, 0]);
+        table = table.push(line);
+    }
+    // à quel point chaque groupe tient à une seule étiquette
+    let all: usize = t.counts.iter().flatten().sum();
+    let majority: usize = t.counts.iter().map(|c| c.iter().copied().max().unwrap_or(0)).sum();
+    let purity = if all > 0 { majority as f32 / all as f32 } else { 0.0 };
+    let mut note = format!(
+        "En gras, l'étiquette la plus fréquente de chaque groupe. Prise comme réponse de son groupe, elle serait juste pour {} des lignes. « {} » n'a pas servi au regroupement.",
+        format!("{} %", fmt::num(purity * 100.0, 0)),
+        t.column
+    );
+    if names.len() > SHOWN {
+        note.push_str(&format!(" Les {SHOWN} premières étiquettes sur {} sont affichées ; le total les compte toutes.", names.len()));
+    }
+    column![
+        column![section(format!("Groupes et « {} »", t.column)), muted("Lignes de chaque étiquette dans chaque groupe").size(12)].spacing(2),
+        table,
+        text(note).size(12).color(style::MUTED),
+    ]
+    .spacing(12)
+    .into()
 }
 
 fn stale_note<'a>() -> text::Text<'a> {
@@ -2727,6 +3141,9 @@ fn runs_page(app: &App) -> El<'_> {
 
 fn results_page(app: &App) -> El<'_> {
     let (Some(m), Some(e)) = (app.model_out(), app.eval_out()) else {
+        if let Some((id, c)) = app.clusters_out() {
+            return clusters_page(app, id, c);
+        }
         let validations = app.validations();
         if !validations.is_empty() {
             return validation_page(app, validations);
@@ -2868,7 +3285,7 @@ fn results_page(app: &App) -> El<'_> {
         (_, Some(t)) => stat_card("Profondeur", t.depth().to_string(), format!("{} au bout des questions", fmt::count(leaves(t), "groupe"))),
         _ => stat_card("Epochs", fmt::int(m.epochs), passes_sub),
     };
-    let stats = row![
+    let mut stats = row![
         first_stat,
         stat_card("Temps de calcul", fmt::duration_ms(m.duration), "sur cet ordinateur".into()),
         stat_card(
@@ -2878,6 +3295,12 @@ fn results_page(app: &App) -> El<'_> {
         ),
     ]
     .spacing(16);
+    // la pénalité appliquée aux poids, pour les modèles qui en ont une
+    if m.kind.has_penalty() || m.kind == BlockType::RidgeRegression {
+        let (name, detail) = penalty_card_text(m.penalty);
+        stats = stats.push(stat_card("Pénalité", name, detail));
+    }
+    let stats = stats.wrap();
 
     // détails techniques, repliés par défaut
     let toggle = button(
@@ -3529,6 +3952,26 @@ fn guide_panel<'a>(app: &'a App, columns: Vec<String>, target: &str) -> El<'a> {
                 .push(pill_wide("Construire et entraîner", Pill::Primary).on_press(Message::BuildGuide(true)))
                 .push(pill_wide("Construire sans entraîner", Pill::Outline).on_press(Message::BuildGuide(false)));
         }
+    }
+    // sans rien à prédire : des groupes de lignes qui se ressemblent
+    if let Some(groups) = app.guide_groups() {
+        let mut card_col = column![field("Rien à prédire ? Chercher des groupes")].spacing(8);
+        match groups {
+            Err(e) => card_col = card_col.push(text(keep_quotes(&e)).size(13)),
+            Ok(g) => {
+                let lead = match &g.label {
+                    Some(l) => format!("Range les lignes en groupes qui se ressemblent, avec toutes les colonnes sauf « {l} », gardée pour comparer."),
+                    None => "Range les lignes en groupes qui se ressemblent, avec toutes les colonnes cochées. Cliquez sur une colonne pour la garder de côté et comparer les groupes à ses valeurs.".into(),
+                };
+                card_col = card_col.push(text(keep_quotes(&lead)).size(13).color(style::MUTED));
+                for (i, step) in g.steps().into_iter().enumerate() {
+                    let number = text(format!("{}", i + 1)).size(13).font(BOLD).color(style::COPPER).width(14);
+                    card_col = card_col.push(row![number, text(keep_quotes(&step)).size(13).width(Fill)].spacing(8));
+                }
+                card_col = card_col.push(pill_wide("Chercher des groupes", Pill::Outline).on_press(Message::BuildGroups(true)));
+            }
+        }
+        col = col.push(container(card_col).padding(14).width(Fill).style(style::card));
     }
     col.into()
 }
